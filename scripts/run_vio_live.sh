@@ -6,11 +6,13 @@
 #   ./scripts/run_vio_live.sh --duration 60    60 秒后自动退出（默认一直跑到按 q）
 #   ./scripts/run_vio_live.sh --fly            正式运行：向飞控发送位姿（默认自动启停 camera_server）
 #   ./scripts/run_vio_live.sh --out DIR        指定输出目录（默认 src/vio/out/live_<时间戳>；相对路径以 src/vio 为基准）
+#   ./scripts/run_vio_live.sh --debug          调试：同步录制数据集 out/rec_<时间戳> + 保存全量参数/配置快照（可与 --fly 等叠加）
 #   默认相机配置为 640x480；1920x1080 用 -- --camera-config config/camera_1920x1080.yaml
 #   ./scripts/run_vio_live.sh -- --no-send     "--" 之后的参数原样传给 vio_live
 #
 # 每次都会记录：pose.csv（位姿+零偏）、traj.tum（全部估计位姿）、
 #               traj_safe.tum（只含健康门限通过的 = 实际发出去的，给 RViz 看这个）、imu.csv。
+# src/vio/out/ 下按时间戳命名的日志与录制共享 5 GB 磁盘预算，超限按日期清理。
 # 跑完用：python3 src/vio/scripts/analyze_live.py <输出目录>
 #
 # 窗口里按 q 或 Esc 退出。
@@ -23,17 +25,20 @@ cd "$ROOT"
 MODE=demo
 DURATION=0
 STATIC=0
+DEBUG=0
 OUTDIR=""
 PIN_CPUS=1
 EXTRA=()
+TS="$(date +%Y%m%d_%H%M%S)"
 
-usage() { sed -n '2,16p' "$SCRIPT_PATH" | sed 's/^# \{0,1\}//'; exit 0; }
+usage() { sed -n '2,18p' "$SCRIPT_PATH" | sed 's/^# \{0,1\}//'; exit 0; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --static)   STATIC=1; shift ;;
     --fly)      MODE=fly; shift ;;
     --demo)     MODE=demo; shift ;;
+    --debug)    DEBUG=1; shift ;;
     --no-pin)   PIN_CPUS=0; shift ;;
     --duration) DURATION="${2:?--duration 需要一个秒数}"; shift 2 ;;
     --out)      OUTDIR="${2:?--out 需要一个目录}"; shift 2 ;;
@@ -62,8 +67,191 @@ EOF
 fi
 echo "[run] 二进制: $BIN  ($(date -d @"$BIN_MTIME" '+%m-%d %H:%M'))"
 
-[[ -z "$OUTDIR" ]] && OUTDIR="out/live_$(date +%Y%m%d_%H%M%S)"
-mkdir -p "$OUTDIR"
+CONFIG_YAML="config/camera.yaml"
+DRIVER_YAML="config/driver.yaml"
+REC_DIR=""
+RECORD_EXPLICIT=0
+for ((i=0; i<${#EXTRA[@]}; i++)); do
+  case "${EXTRA[i]}" in
+    --camera-config|--driver-config|--record)
+      flag="${EXTRA[i]}"
+      i=$((i + 1))
+      if (( i == ${#EXTRA[@]} )); then
+        echo "[run] $flag 需要一个路径" >&2
+        exit 2
+      fi
+      case "$flag" in
+        --camera-config) CONFIG_YAML="${EXTRA[i]}" ;;
+        --driver-config) DRIVER_YAML="${EXTRA[i]}" ;;
+        --record) REC_DIR="${EXTRA[i]}"; RECORD_EXPLICIT=1 ;;
+      esac
+      ;;
+  esac
+done
+
+# 与 vio_live 一样，先在工作目录查找，再从实际二进制位置向上查找。
+BIN_DIR="$(dirname "$(realpath -e -- "$BIN")")"
+locate_config() {
+  local path="$1" dir="$BIN_DIR"
+  if [[ -n "$path" && "$path" != /* && ! -e "$path" ]]; then
+    while [[ "$dir" != / ]]; do
+      if [[ -e "$dir/$path" ]]; then
+        path="$dir/$path"
+        break
+      fi
+      dir="$(dirname "$dir")"
+    done
+  fi
+  printf '%s\n' "$path"
+}
+CONFIG_YAML="$(locate_config "$CONFIG_YAML")"
+DRIVER_YAML="$(locate_config "$DRIVER_YAML")"
+
+VIO_CFG_DIR=""
+if [[ -f "$CONFIG_YAML" ]]; then
+  VIO_CFG_RAW="$(sed -nE '/^[[:space:]]*vio_config_dir[[:space:]]*:/ { s/^[^:]*:[[:space:]]*//; p; q; }' "$CONFIG_YAML")"
+  # 保留引号内的空格和 #，去掉普通标量末尾的注释和空白。
+  case "$VIO_CFG_RAW" in
+    \"*) VIO_CFG_RAW="${VIO_CFG_RAW:1}"; VIO_CFG_RAW="${VIO_CFG_RAW%%\"*}" ;;
+    \'*) VIO_CFG_RAW="${VIO_CFG_RAW:1}"; VIO_CFG_RAW="${VIO_CFG_RAW%%\'*}" ;;
+    *) VIO_CFG_RAW="${VIO_CFG_RAW%%#*}"; VIO_CFG_RAW="${VIO_CFG_RAW%"${VIO_CFG_RAW##*[![:space:]]}"}" ;;
+  esac
+  VIO_CFG_DIR="$(locate_config "$VIO_CFG_RAW")"
+fi
+VIO_CFG_DIR_DISP="src/vio/config/gemini_640x480"
+if [[ -d "$VIO_CFG_DIR" ]]; then
+  VIO_CFG_DIR="$(realpath -e -- "$VIO_CFG_DIR")"
+  VIO_CFG_DIR_DISP="${VIO_CFG_DIR#"$REPO_ROOT/"}"
+fi
+
+# 只管理 out/ 下标准命名的一级目录（含旧版本产生的日志）。
+LOG_LIMIT_BYTES=5000000000
+LOG_NAME_RE='^(live|rec)_([0-9]{8}_[0-9]{6}(_[0-9]{3,})?)$'
+mkdir -p out
+LOG_ROOT="$(realpath -e -- out)"
+declare -A OUTPUT_LOCKS=()
+
+lock_managed_output() {
+  local path name fd
+  path="$(realpath -m -- "$1")"
+  [[ "$path" == "$LOG_ROOT/"* ]] || return 0
+  name="${path#"$LOG_ROOT/"}"
+  name="${name%%/*}"
+  [[ "$name" =~ $LOG_NAME_RE ]] || return 0
+  [[ -z "${OUTPUT_LOCKS[$name]:-}" ]] || return 0
+  exec {fd}< "$LOG_ROOT/$name"
+  if ! flock -nx "$fd"; then
+    echo "[run] 输出目录正在使用：$LOG_ROOT/$name" >&2
+    exit 1
+  fi
+  OUTPUT_LOCKS[$name]=$fd
+}
+
+prune_logs() (
+  cd "$LOG_ROOT" || return 1
+  exec 9< . || return 1
+  flock -x 9 || return 1
+  shopt -s nullglob
+  local dir tag size sizes total=0 removed
+  local -a dirs=() group=()
+  local -A run_sizes=()
+  for dir in live_* rec_*; do
+    if [[ "$dir" =~ $LOG_NAME_RE && -d "$dir" && ! -L "$dir" ]]; then
+      dirs+=( "$dir" )
+    fi
+  done
+  (( ${#dirs[@]} > 0 )) || return 0
+
+  # 统计实际分配的磁盘块。同一时间戳的 live/rec 一起回收，保持回放配套文件完整。
+  sizes="$(nice -n 10 du -x -s -B1 --count-links -- "${dirs[@]}")" || return 1
+  while IFS=$'\t' read -r size dir; do
+    tag="${dir#*_}"
+    run_sizes[$tag]=$(( ${run_sizes[$tag]:-0} + size ))
+    total=$(( total + size ))
+  done <<< "$sizes"
+  (( total > LOG_LIMIT_BYTES )) || return 0
+
+  while IFS= read -r tag; do
+    group=()
+    for dir in "live_$tag" "rec_$tag"; do
+      [[ -d "$dir" && ! -L "$dir" ]] && group+=( "$dir" )
+    done
+    if (
+      for dir in "${group[@]}"; do
+        # 不跨挂载点，也不碰仍被其他 vio_live 启动脚本持有的目录。
+        if mountpoint -q -- "$dir"; then exit 1; fi
+        exec {fd}< "$dir" || exit 1
+        flock -nx "$fd" || exit 1
+      done
+      rm -rf --one-file-system -- "${group[@]}"
+    ); then
+      removed="${group[*]}"
+      echo "[run] 超过 5 GB，已清理旧记录：$removed"
+      total=$(( total - run_sizes[$tag] ))
+      (( total > LOG_LIMIT_BYTES )) || return 0
+    fi
+  done < <(printf '%s\n' "${!run_sizes[@]}" | LC_ALL=C sort -V)
+  return 2
+)
+
+check_log_budget() {
+  local result=0
+  prune_logs || result=$?
+  case "$result" in
+    1) echo "[run] 无法检查 VIO 日志磁盘用量：$LOG_ROOT" >&2 ;;
+    2) echo "[run] 日志超过 5 GB，剩余目录正在写入或无法清理，稍后重查" >&2 ;;
+  esac
+}
+
+# 分配名字及持有输出目录锁要和清理互斥。目录锁会随写入进程退出而释放。
+exec {budget_fd}< "$LOG_ROOT"
+flock -x "$budget_fd"
+base_ts="$TS"
+seq=0
+while [[ -e "$LOG_ROOT/live_$TS" || -L "$LOG_ROOT/live_$TS" ||
+         -e "$LOG_ROOT/rec_$TS" || -L "$LOG_ROOT/rec_$TS" ]]; do
+  seq=$(( seq + 1 ))
+  printf -v TS '%s_%03d' "$base_ts" "$seq"
+done
+[[ -n "$OUTDIR" ]] || OUTDIR="out/live_$TS"
+AUTO_RECORD=0
+if [[ "$DEBUG" == "1" && "$RECORD_EXPLICIT" == "0" ]]; then
+  REC_DIR="out/rec_$TS"
+  AUTO_RECORD=1
+fi
+if [[ -n "$REC_DIR" && "$(realpath -m -- "$OUTDIR")" == "$(realpath -m -- "$REC_DIR")" ]]; then
+  echo "[run] --out 和 --record 需要使用不同的目录，两种 IMU 日志的格式不同" >&2
+  exit 2
+fi
+mkdir -p -- "$OUTDIR"
+lock_managed_output "$OUTDIR"
+if [[ -n "$REC_DIR" ]]; then
+  mkdir -p -- "$REC_DIR"
+  lock_managed_output "$REC_DIR"
+fi
+exec {budget_fd}<&-
+
+release_output_locks() {
+  local fd
+  for fd in "${OUTPUT_LOCKS[@]}"; do
+    exec {fd}<&-
+  done
+  OUTPUT_LOCKS=()
+}
+
+BUDGET_PID=''
+finish_log_budget() {
+  if [[ -n "$BUDGET_PID" ]]; then
+    kill "$BUDGET_PID" 2>/dev/null || true
+    wait "$BUDGET_PID" 2>/dev/null || true
+    BUDGET_PID=''
+  fi
+  release_output_locks
+  check_log_budget
+}
+trap finish_log_budget EXIT
+check_log_budget
+
 OUTDIR_DISP="$OUTDIR"
 [[ "$OUTDIR" != /* ]] && OUTDIR_DISP="src/vio/$OUTDIR"
 
@@ -93,6 +281,14 @@ else
 fi
 
 [[ "$DURATION" != "0" ]] && ARGS+=( --duration "$DURATION" )
+
+[[ "$AUTO_RECORD" == "0" ]] || ARGS+=( --record "$REC_DIR" )
+REC_DIR_DISP="$REC_DIR"
+[[ -n "$REC_DIR" && "$REC_DIR" != /* ]] && REC_DIR_DISP="src/vio/$REC_DIR"
+if [[ "$DEBUG" == "1" ]]; then
+  echo "[run] 调试模式：全量参数快照见 $OUTDIR_DISP/params/"
+  [[ -z "$REC_DIR" ]] || echo "[run] 录制数据集到 $REC_DIR_DISP"
+fi
 
 echo "[run] 默认自动启停 camera_server（复用外部服务请加 -- --external-camera）；曝光、增益、测光和深度流由 config/camera.yaml 管理"
 echo "[run] 输出目录: $OUTDIR_DISP"
@@ -180,8 +376,52 @@ if [[ "$PIN_CPUS" == "1" && "$(uname -s)" == "Linux" ]]; then
   fi
 fi
 
-echo "[run] 命令: $BIN ${ARGS[*]} ${EXTRA[*]}"
+CMD=( "$BIN" "${ARGS[@]}" "${EXTRA[@]}" )
+printf -v CMD_DISPLAY '%q ' "${CMD[@]}"
+CMD_DISPLAY="${CMD_DISPLAY% }"
+echo "[run] 命令: $CMD_DISPLAY"
 echo
+
+snapshot_params() {
+  local dest="$1"
+  mkdir -p "$dest"
+
+  [[ ! -f "$CONFIG_YAML" ]] || cp -- "$CONFIG_YAML" "$dest/camera.yaml"
+  [[ ! -f "$DRIVER_YAML" ]] || cp -- "$DRIVER_YAML" "$dest/driver.yaml"
+
+  if [[ -n "$VIO_CFG_DIR" && -d "$VIO_CFG_DIR" ]]; then
+    mkdir -p "$dest/vio_config"
+    cp -rL -- "$VIO_CFG_DIR/." "$dest/vio_config/"
+  else
+    echo "[run] 未找到估计器配置目录，检查 $CONFIG_YAML 中的 vio_config_dir" >&2
+  fi
+
+  {
+    echo "# git rev-parse HEAD"
+    git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo "unknown"
+    echo "# git status --short"
+    git -C "$REPO_ROOT" status --short 2>/dev/null || true
+    echo "# git diff HEAD"
+    git -C "$REPO_ROOT" diff --no-ext-diff HEAD 2>/dev/null || true
+  } > "$dest/git_state.txt" || true
+
+  {
+    echo "# uname -a"
+    uname -a || true
+    echo "# nproc"
+    nproc 2>/dev/null || true
+    echo "# scaling_governor"
+    if compgen -G '/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor' >/dev/null; then
+      cat /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor 2>/dev/null | sort | uniq -c || true
+    fi
+    echo "# env (PURE_ / OMP_ / OPENCV_)"
+    (env | grep -E '^(PURE_|OMP_|OPENCV_)' || true) | sort || true
+  } > "$dest/env.txt" || true
+
+  "$BIN" --help > "$dest/vio_live_help.txt" 2>&1 || true
+
+  printf '%s\n' "$CMD_DISPLAY" > "$dest/cmdline.txt"
+}
 
 #=============================================================================
 # 【2026-10-23】运行条件留痕。教训：ver1 与 ver2 只差"走得多快"，但 ver2 当时
@@ -189,22 +429,23 @@ echo
 # 现在把参数、二进制时间戳、配置指纹一起写进 run_meta.txt，
 # 并**强制** tee 到 $OUTDIR/console.log —— 不再依赖手打重定向。
 #=============================================================================
-CONFIG_YAML="$REPO_ROOT/config/camera.yaml"
-REC_DIR=""
-prev=""
-for tok in "${EXTRA[@]}"; do
-  [[ "$prev" == "--record" ]] && REC_DIR="$tok"
-  [[ "$prev" == "--camera-config" ]] && CONFIG_YAML="$tok"
-  prev="$tok"
-done
-if [[ ! -f "$CONFIG_YAML" && "$CONFIG_YAML" != /* ]]; then
-  CONFIG_YAML="$REPO_ROOT/$CONFIG_YAML"
+REC_PROTECTED=0
+[[ -z "$REC_DIR" || ! -e "$REC_DIR/images.csv" ]] || REC_PROTECTED=1
+
+if [[ "$DEBUG" == "1" ]]; then
+  snapshot_params "$OUTDIR/params"
+  if [[ -n "$REC_DIR" && "$REC_PROTECTED" == "0" ]]; then
+    mkdir -p -- "$REC_DIR/params"
+    cp -r -- "$OUTDIR/params/." "$REC_DIR/params/"
+  fi
 fi
+
 META="$OUTDIR/run_meta.txt"
 {
   echo "started: $(date -Is)"
-  echo "argv: $BIN ${ARGS[*]} ${EXTRA[*]}"
+  echo "argv: $CMD_DISPLAY"
   echo "mode: $MODE"
+  echo "debug: $DEBUG"
   echo "binary: $BIN"
   echo "binary_mtime: $(date -d @"$BIN_MTIME" -Is)"
   echo "binary_md5: $(md5sum "$BIN" | awk '{print $1}')"
@@ -213,13 +454,36 @@ META="$OUTDIR/run_meta.txt"
     echo "config_md5: $(md5sum "$CONFIG_YAML" | awk '{print $1}')"
     echo "config_mtime: $(date -r "$CONFIG_YAML" -Is)"
   fi
+  echo "driver_config: $DRIVER_YAML"
+  if [[ -f "$DRIVER_YAML" ]]; then
+    echo "driver_config_md5: $(md5sum "$DRIVER_YAML" | awk '{print $1}')"
+    echo "driver_config_mtime: $(date -r "$DRIVER_YAML" -Is)"
+  fi
   echo "record_dir: ${REC_DIR:--}"
-  echo "host: $(hostname)  user: ${USER}"
+  echo "host: $(hostname)  user: ${USER:-unknown}"
 } > "$META"
-if [[ -n "$REC_DIR" ]]; then cp "$META" "$REC_DIR/run_meta.txt" 2>/dev/null || true; fi
+if [[ -n "$REC_DIR" && "$REC_PROTECTED" == "0" ]]; then
+  cp "$META" "$REC_DIR/run_meta.txt" 2>/dev/null || true
+fi
+
+# 录制长时间运行时也回收旧记录，退出时再按最终占用检查一次。
+run_pid=$BASHPID
+(
+  trap - EXIT
+  trap 'kill "${sleep_pid:-}" 2>/dev/null || true; exit 0' TERM
+  release_output_locks
+  while true; do
+    sleep 15 >/dev/null 2>&1 &
+    sleep_pid=$!
+    wait "$sleep_pid" || exit 0
+    kill -0 "$run_pid" 2>/dev/null || exit 0
+    check_log_budget
+  done
+) &
+BUDGET_PID=$!
 
 set +e
-"$BIN" "${ARGS[@]}" "${EXTRA[@]}" 2>&1 | tee "$OUTDIR/console.log" \
+"${CMD[@]}" 2>&1 | tee "$OUTDIR/console.log" \
   | grep -vE '^\[[0-9]{2}/[0-9]{2} [0-9:.]+\]'
 RC=${PIPESTATUS[0]}
 set -e
@@ -232,13 +496,30 @@ set -e
   grep -aoE '平移上限 ≈ [0-9.]+×Z m/s' "$OUTDIR/console.log" | tail -1 || true
   echo "deperr_collapse_hits: $(grep -ac '深度一致性崩塌' "$OUTDIR/console.log" || true)"
 } >> "$META"
-if [[ -n "$REC_DIR" ]]; then cp "$META" "$REC_DIR/run_meta.txt" 2>/dev/null || true; fi
+if [[ -n "$REC_DIR" && "$REC_PROTECTED" == "0" ]]; then
+  cp "$META" "$REC_DIR/run_meta.txt" 2>/dev/null || true
+fi
+
+trap - EXIT
+finish_log_budget
 
 echo
-if [[ -s "$OUTDIR/pose.csv" ]]; then
+if [[ ! -d "$OUTDIR" ]]; then
+  echo "[run] 本次日志已按 5 GB 磁盘预算清理"
+elif [[ -s "$OUTDIR/pose.csv" ]]; then
   echo "[run] 完事。分析这次的数据："
   echo "      python3 src/vio/scripts/analyze_live.py $OUTDIR_DISP"
 else
   echo "[run] 没生成位姿文件（没初始化成功？）检查上面的 [CAM]/[VIO] 日志和 camera_server 状态" >&2
+fi
+if [[ -n "$REC_DIR" && "$REC_PROTECTED" == "0" && -s "$REC_DIR/images.csv" ]]; then
+  if [[ -d "$REC_DIR/params/vio_config" ]]; then
+    REPLAY_CFG_DISP="$REC_DIR_DISP/params/vio_config"
+  else
+    REPLAY_CFG_DISP="$VIO_CFG_DIR_DISP"
+  fi
+  echo "[run] 离线回放录制数据集："
+  printf '      ./bin/vio_offline --dataset %q --config-dir %q --init-threads 1 --tum-out %q\n' \
+    "$REC_DIR_DISP" "$REPLAY_CFG_DISP" "$OUTDIR_DISP/replay.tum"
 fi
 exit "$RC"
