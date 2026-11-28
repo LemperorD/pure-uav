@@ -172,6 +172,8 @@ VioManager::VioManager(VioManagerOptions &params_) : thread_init_running(false),
 VioManager::~VioManager() {
   if (updaterMSCKF)
     updaterMSCKF->set_depth_lookup({});
+  if (updaterSLAM)
+    updaterSLAM->set_depth_lookup({});
 }
 
 void VioManager::set_zupt_enabled(bool enable) {
@@ -185,8 +187,11 @@ void VioManager::set_zupt_enabled(bool enable) {
 
 void VioManager::set_use_depth_init(bool enable) {
   use_depth_init_ = enable;
-  if (!enable && updaterMSCKF) {
-    updaterMSCKF->set_depth_lookup({});
+  if (!enable) {
+    if (updaterMSCKF)
+      updaterMSCKF->set_depth_lookup({});
+    if (updaterSLAM)
+      updaterSLAM->set_depth_lookup({});
   }
 }
 
@@ -428,7 +433,9 @@ void VioManager::set_depth_image(const cv::Mat &depth_mm, double timestamp, doub
     return static_cast<float>(z_m);
   };
   if (updaterMSCKF)
-    updaterMSCKF->set_depth_lookup(std::move(lookup_fn));
+    updaterMSCKF->set_depth_lookup(lookup_fn);
+  if (updaterSLAM)
+    updaterSLAM->set_depth_lookup(std::move(lookup_fn));
 }
 
 double VioManager::get_camera_timeoffset() const {

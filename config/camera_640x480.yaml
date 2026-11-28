@@ -13,10 +13,11 @@ camera:
   white_balance: 4600
   warmup_frames: 15
   auto_tune_exposure: true
+  retune_interval_s: 2.0  # 运行中曝光/增益调整的最短间隔（秒）
   tune_expected_rate_dps: 100
   tune_blur_budget_px: 3.0
   tune_max_exposure_ms: 15.0
-  tune_max_gain: 40
+  tune_max_gain: 64
   tune_allow_dark: false
 
 # 两条独立的 POSIX 共享内存通道。VIO 为 gray+depth，检测为 depth+MJPG 且限频。

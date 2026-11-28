@@ -357,6 +357,24 @@ add_executable(test_zupt_stationary tests/test_zupt_stationary.cpp)
 target_link_libraries(test_zupt_stationary PRIVATE openvins_core)
 add_test(NAME zupt_stationary COMMAND test_zupt_stationary)
 
+add_executable(test_exposure_retune tests/test_exposure_retune.cpp)
+target_include_directories(
+  test_exposure_retune PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+add_test(NAME exposure_retune COMMAND test_exposure_retune)
+
+add_executable(test_slam_depth_init tests/test_slam_depth_init.cpp)
+target_link_libraries(test_slam_depth_init PRIVATE openvins_core)
+add_test(NAME slam_depth_init COMMAND test_slam_depth_init)
+
+add_executable(test_imu_vibration_noise tests/test_imu_vibration_noise.cpp)
+target_link_libraries(test_imu_vibration_noise PRIVATE openvins_core)
+add_test(NAME imu_vibration_noise COMMAND test_imu_vibration_noise)
+
+add_executable(test_klt_lowlight_fallback tests/test_klt_lowlight_fallback.cpp)
+target_link_libraries(test_klt_lowlight_fallback PRIVATE openvins_core)
+add_test(NAME klt_lowlight_fallback COMMAND test_klt_lowlight_fallback)
+
 # 离线"飞控时间基变化"恢复测试：需要已录数据集，没给 --dataset 时返回 77（ctest=skip）。 手动跑：
 # ./bin/test_timebase_recovery --dataset datasets/loop5 --config-dir
 # config/gemini_1920x1080

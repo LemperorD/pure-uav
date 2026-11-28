@@ -8,6 +8,10 @@
 #include <mutex>
 #include <utility>
 
+#if defined(__linux__)
+#include <sched.h>
+#endif
+
 #include "core/VioManager.h"
 #include "core/VioManagerOptions.h"
 #include "state/State.h"
@@ -195,6 +199,17 @@ VioEstimator::VioEstimator(const Options& options) : impl_(new Impl()) {
         if (options.init_threads > 0) {
             params.init_options.init_dyn_mle_max_threads = options.init_threads;
             impl_->log("[VIO] 动态初始化线程数覆盖为 %d（可复现性）\n", options.init_threads);
+        } else {
+#if defined(__linux__)
+            cpu_set_t cpuset;
+            CPU_ZERO(&cpuset);
+            if (sched_getaffinity(0, sizeof(cpuset), &cpuset) == 0) {
+                const int avail_cpus = CPU_COUNT(&cpuset);
+                if (avail_cpus > 0) {
+                    params.init_options.init_dyn_mle_max_threads = std::max(1, std::min(params.init_options.init_dyn_mle_max_threads, avail_cpus));
+                }
+            }
+#endif
         }
         params.use_multi_threading_subs = false;
         if (options.estimate_camera_timeoffset) {

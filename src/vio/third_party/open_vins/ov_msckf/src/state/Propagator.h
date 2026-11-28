@@ -164,6 +164,26 @@ public:
   }
 
   /**
+   * @brief Estimates effective continuous-time IMU white noise densities inflated by rotor vibration.
+   *
+   * Uses second-order finite differences over a short rolling window ending at end_time, which rejects
+   * gravity and low-frequency body motion while preserving high-frequency motor vibration. Falls back to
+   * base_noises unless measured >20 Hz noise clears a deadband (e.g., idle/handheld stays unchanged).
+   */
+  static void estimate_vibration_noise(const std::vector<ov_core::ImuData> &imu_data, double end_time, const NoiseManager &base_noises,
+                                       double &sigma_w_eff, double &sigma_a_eff);
+
+  /**
+   * @brief Asymmetric fast-attack / slow-decay envelope on vibration noise density (C++14).
+   *
+   * Attacks immediately when rotor/impact vibration clears deadband, then decays with tau=4.0s
+   * so post-landing MEMS bias/accel ringdown does not collapse EKF process uncertainty prematurely.
+   */
+  static void update_vibration_envelope(double instant_sigma_w, double instant_sigma_a, double now_time, const NoiseManager &base_noises,
+                                        double &env_sigma_w, double &env_sigma_a, double &env_time, double &sigma_w_eff,
+                                        double &sigma_a_eff);
+
+  /**
    * @brief compute the Jacobians for Dw
    *
    * See @ref analytical_linearization_imu for details.
@@ -237,7 +257,7 @@ protected:
    * @param Qd Discrete-time noise covariance over the interval
    */
   void predict_and_compute(std::shared_ptr<State> state, const ov_core::ImuData &data_minus, const ov_core::ImuData &data_plus,
-                           Eigen::MatrixXd &F, Eigen::MatrixXd &Qd);
+                           Eigen::MatrixXd &F, Eigen::MatrixXd &Qd, double sigma_w_override = -1.0, double sigma_a_override = -1.0);
 
   /**
    * @brief Discrete imu mean propagation.
@@ -451,6 +471,11 @@ protected:
   Eigen::MatrixXd cache_state_est;
   Eigen::MatrixXd cache_state_covariance;
   double cache_t_off;
+
+  // Vibration noise envelope state (guarded by imu_data_mtx)
+  double vib_env_sigma_w_ = 0.0;
+  double vib_env_sigma_a_ = 0.0;
+  double vib_env_time_ = -1.0;
 };
 
 } // namespace ov_msckf

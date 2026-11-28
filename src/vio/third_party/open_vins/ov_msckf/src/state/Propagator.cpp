@@ -21,6 +21,9 @@
 
 #include "Propagator.h"
 
+#include <algorithm>
+#include <cmath>
+
 #include "state/State.h"
 #include "state/StateHelper.h"
 #include "utils/print.h"
@@ -29,6 +32,97 @@
 using namespace ov_core;
 using namespace ov_type;
 using namespace ov_msckf;
+
+void Propagator::estimate_vibration_noise(const std::vector<ov_core::ImuData> &imu_data, double end_time, const NoiseManager &base_noises,
+                                          double &sigma_w_eff, double &sigma_a_eff) {
+  sigma_w_eff = base_noises.sigma_w;
+  sigma_a_eff = base_noises.sigma_a;
+  if (imu_data.size() < 8) {
+    return;
+  }
+
+  constexpr double kWindowSec = 0.25;
+  constexpr double kMinDt = 5e-4;
+  constexpr double kMaxDt = 0.05;
+  constexpr size_t kMinTriples = 6;
+  constexpr double kActivateRatio = 4.0;
+  constexpr double kMaxVibSigmaW = 0.05;
+  constexpr double kMaxVibSigmaA = 0.50;
+
+  const double window_start = end_time - kWindowSec;
+  const double window_end = end_time + 1e-6;
+  double sum_var_w = 0.0;
+  double sum_var_a = 0.0;
+  size_t count = 0;
+
+  for (size_t i = 2; i < imu_data.size(); ++i) {
+    const double t0 = imu_data[i - 2].timestamp;
+    const double t1 = imu_data[i - 1].timestamp;
+    const double t2 = imu_data[i].timestamp;
+    if (t0 < window_start || t2 > window_end) {
+      continue;
+    }
+    const double dt1 = t1 - t0;
+    const double dt2 = t2 - t1;
+    if (dt1 < kMinDt || dt1 > kMaxDt || dt2 < kMinDt || dt2 > kMaxDt || std::max(dt1, dt2) > 2.0 * std::min(dt1, dt2)) {
+      continue;
+    }
+    const double dt_avg = 0.5 * (dt1 + dt2);
+    const Eigen::Vector3d d2w = imu_data[i].wm - 2.0 * imu_data[i - 1].wm + imu_data[i - 2].wm;
+    const Eigen::Vector3d d2a = imu_data[i].am - 2.0 * imu_data[i - 1].am + imu_data[i - 2].am;
+    sum_var_w += (dt_avg * d2w.squaredNorm()) / 18.0;
+    sum_var_a += (dt_avg * d2a.squaredNorm()) / 18.0;
+    ++count;
+  }
+
+  if (count < kMinTriples) {
+    return;
+  }
+
+  const double sigma_w_vib = std::sqrt(sum_var_w / static_cast<double>(count));
+  const double sigma_a_vib = std::sqrt(sum_var_a / static_cast<double>(count));
+  if (std::isfinite(sigma_w_vib) && sigma_w_vib > kActivateRatio * base_noises.sigma_w) {
+    sigma_w_eff = std::max(base_noises.sigma_w, std::min(sigma_w_vib, kMaxVibSigmaW));
+  }
+  if (std::isfinite(sigma_a_vib) && sigma_a_vib > kActivateRatio * base_noises.sigma_a) {
+    sigma_a_eff = std::max(base_noises.sigma_a, std::min(sigma_a_vib, kMaxVibSigmaA));
+  }
+}
+
+void Propagator::update_vibration_envelope(double instant_sigma_w, double instant_sigma_a, double now_time,
+                                           const NoiseManager &base_noises, double &env_sigma_w, double &env_sigma_a, double &env_time,
+                                           double &sigma_w_eff, double &sigma_a_eff) {
+  constexpr double kDecayTauSec = 4.0;
+  double dec_w = 0.0;
+  double dec_a = 0.0;
+  if (env_time >= 0.0 && now_time >= env_time) {
+    const double dt = now_time - env_time;
+    const double decay = std::exp(-dt / kDecayTauSec);
+    dec_w = env_sigma_w * decay;
+    dec_a = env_sigma_a * decay;
+  } else if (env_time >= 0.0 && now_time < env_time) {
+    dec_w = env_sigma_w;
+    dec_a = env_sigma_a;
+  }
+
+  const double inst_w = (instant_sigma_w > base_noises.sigma_w) ? instant_sigma_w : 0.0;
+  const double inst_a = (instant_sigma_a > base_noises.sigma_a) ? instant_sigma_a : 0.0;
+
+  env_sigma_w = std::max(inst_w, dec_w);
+  env_sigma_a = std::max(inst_a, dec_a);
+  if (env_sigma_w <= base_noises.sigma_w) {
+    env_sigma_w = 0.0;
+  }
+  if (env_sigma_a <= base_noises.sigma_a) {
+    env_sigma_a = 0.0;
+  }
+  if (env_time < 0.0 || now_time >= env_time) {
+    env_time = now_time;
+  }
+
+  sigma_w_eff = std::max(base_noises.sigma_w, env_sigma_w);
+  sigma_a_eff = std::max(base_noises.sigma_a, env_sigma_a);
+}
 
 void Propagator::propagate_and_clone(std::shared_ptr<State> state, double timestamp) {
 
@@ -63,9 +157,16 @@ void Propagator::propagate_and_clone(std::shared_ptr<State> state, double timest
   double time0 = state->_timestamp + last_prop_time_offset;
   double time1 = timestamp + t_off_new;
   std::vector<ov_core::ImuData> prop_data;
+  double sigma_w_eff = _noises.sigma_w;
+  double sigma_a_eff = _noises.sigma_a;
   {
     std::lock_guard<std::mutex> lck(imu_data_mtx);
     prop_data = Propagator::select_imu_readings(imu_data, time0, time1);
+    double inst_w = _noises.sigma_w;
+    double inst_a = _noises.sigma_a;
+    Propagator::estimate_vibration_noise(imu_data, time1, _noises, inst_w, inst_a);
+    Propagator::update_vibration_envelope(inst_w, inst_a, time1, _noises, vib_env_sigma_w_, vib_env_sigma_a_, vib_env_time_, sigma_w_eff,
+                                          sigma_a_eff);
   }
 
   // We are going to sum up all the state transition matrices, so we can do a single large multiplication at the end
@@ -84,7 +185,7 @@ void Propagator::propagate_and_clone(std::shared_ptr<State> state, double timest
 
       // Get the next state Jacobian and noise Jacobian for this IMU reading
       Eigen::MatrixXd F, Qdi;
-      predict_and_compute(state, prop_data.at(i), prop_data.at(i + 1), F, Qdi);
+      predict_and_compute(state, prop_data.at(i), prop_data.at(i + 1), F, Qdi, sigma_w_eff, sigma_a_eff);
 
       // Next we should propagate our IMU covariance
       // Pii' = F*Pii*F.transpose() + G*Q*G.transpose()
@@ -153,9 +254,18 @@ bool Propagator::fast_state_propagate(std::shared_ptr<State> state, double times
   double time0 = cache_state_time + cache_t_off;
   double time1 = timestamp + cache_t_off;
   std::vector<ov_core::ImuData> prop_data;
+  double sigma_w_eff = _noises.sigma_w;
+  double sigma_a_eff = _noises.sigma_a;
   {
     std::lock_guard<std::mutex> lck(imu_data_mtx);
     prop_data = Propagator::select_imu_readings(imu_data, time0, time1, false);
+    double inst_w = _noises.sigma_w;
+    double inst_a = _noises.sigma_a;
+    Propagator::estimate_vibration_noise(imu_data, time1, _noises, inst_w, inst_a);
+    double tmp_w = vib_env_sigma_w_;
+    double tmp_a = vib_env_sigma_a_;
+    double tmp_t = vib_env_time_;
+    Propagator::update_vibration_envelope(inst_w, inst_a, time1, _noises, tmp_w, tmp_a, tmp_t, sigma_w_eff, sigma_a_eff);
   }
   if (prop_data.size() < 2)
     return false;
@@ -222,8 +332,8 @@ bool Propagator::fast_state_propagate(std::shared_ptr<State> state, double times
     // Equations (129) amd (130) of Trawny tech report
     Eigen::Matrix<double, 15, 15> Qd = Eigen::Matrix<double, 15, 15>::Zero();
     Eigen::Matrix<double, 12, 12> Qc = Eigen::Matrix<double, 12, 12>::Zero();
-    Qc.block(0, 0, 3, 3) = _noises.sigma_w_2 / dt * Eigen::Matrix3d::Identity();
-    Qc.block(3, 3, 3, 3) = _noises.sigma_a_2 / dt * Eigen::Matrix3d::Identity();
+    Qc.block(0, 0, 3, 3) = (sigma_w_eff * sigma_w_eff) / dt * Eigen::Matrix3d::Identity();
+    Qc.block(3, 3, 3, 3) = (sigma_a_eff * sigma_a_eff) / dt * Eigen::Matrix3d::Identity();
     Qc.block(6, 6, 3, 3) = _noises.sigma_wb_2 * dt * Eigen::Matrix3d::Identity();
     Qc.block(9, 9, 3, 3) = _noises.sigma_ab_2 * dt * Eigen::Matrix3d::Identity();
     Qd = G * Qc * G.transpose();
@@ -262,7 +372,7 @@ bool Propagator::fast_state_propagate(std::shared_ptr<State> state, double times
   Eigen::MatrixXd covariance_tmp = Phi * cache_state_covariance * Phi.transpose();
   covariance.block(0, 0, 9, 9) = covariance_tmp.block(0, 0, 9, 9);
   double dt = prop_data.at(prop_data.size() - 1).timestamp - prop_data.at(prop_data.size() - 2).timestamp;
-  covariance.block(9, 9, 3, 3) = _noises.sigma_w_2 / dt * Eigen::Matrix3d::Identity();
+  covariance.block(9, 9, 3, 3) = (sigma_w_eff * sigma_w_eff) / dt * Eigen::Matrix3d::Identity();
   return true;
 }
 
@@ -393,7 +503,7 @@ std::vector<ov_core::ImuData> Propagator::select_imu_readings(const std::vector<
 }
 
 void Propagator::predict_and_compute(std::shared_ptr<State> state, const ov_core::ImuData &data_minus, const ov_core::ImuData &data_plus,
-                                     Eigen::MatrixXd &F, Eigen::MatrixXd &Qd) {
+                                     Eigen::MatrixXd &F, Eigen::MatrixXd &Qd, double sigma_w_override, double sigma_a_override) {
 
   // Time elapsed over interval
   double dt = data_plus.timestamp - data_minus.timestamp;
@@ -459,9 +569,11 @@ void Propagator::predict_and_compute(std::shared_ptr<State> state, const ov_core
   // Construct our discrete noise covariance matrix
   // Note that we need to convert our continuous time noises to discrete
   // Equations (129) amd (130) of Trawny tech report
+  const double sw = (sigma_w_override > 0.0) ? sigma_w_override : _noises.sigma_w;
+  const double sa = (sigma_a_override > 0.0) ? sigma_a_override : _noises.sigma_a;
   Eigen::Matrix<double, 12, 12> Qc = Eigen::Matrix<double, 12, 12>::Zero();
-  Qc.block(0, 0, 3, 3) = std::pow(_noises.sigma_w, 2) / dt * Eigen::Matrix3d::Identity();
-  Qc.block(3, 3, 3, 3) = std::pow(_noises.sigma_a, 2) / dt * Eigen::Matrix3d::Identity();
+  Qc.block(0, 0, 3, 3) = (sw * sw) / dt * Eigen::Matrix3d::Identity();
+  Qc.block(3, 3, 3, 3) = (sa * sa) / dt * Eigen::Matrix3d::Identity();
   Qc.block(6, 6, 3, 3) = std::pow(_noises.sigma_wb, 2) / dt * Eigen::Matrix3d::Identity();
   Qc.block(9, 9, 3, 3) = std::pow(_noises.sigma_ab, 2) / dt * Eigen::Matrix3d::Identity();
 

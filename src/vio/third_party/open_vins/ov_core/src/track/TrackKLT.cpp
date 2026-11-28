@@ -526,37 +526,62 @@ void TrackKLT::perform_detection_monocular(const std::vector<cv::Mat> &img0pyr, 
   std::vector<cv::KeyPoint> pts0_ext;
   Grider_GRID::perform_griding(img0pyr.at(0), mask0_updated, valid_locs, pts0_ext, num_features, grid_x, grid_y, threshold, true);
 
-  // Now, reject features that are close a current feature
-  std::vector<cv::KeyPoint> kpts0_new;
-  std::vector<cv::Point2f> pts0_new;
-  for (auto &kpt : pts0_ext) {
-    // Check that it is in bounds
-    int x_grid = (int)(kpt.pt.x / (float)min_px_dist);
-    int y_grid = (int)(kpt.pt.y / (float)min_px_dist);
-    if (x_grid < 0 || x_grid >= size_close.width || y_grid < 0 || y_grid >= size_close.height)
-      continue;
-    // See if there is a point at this location
-    if (grid_2d_close.at<uint8_t>(y_grid, x_grid) > 127)
-      continue;
-    // Else lets add it!
-    kpts0_new.push_back(kpt);
-    pts0_new.push_back(kpt.pt);
-    grid_2d_close.at<uint8_t>(y_grid, x_grid) = 255;
-  }
+  // Now, reject features that are close to a current feature (shared helper for pass 1 & low-contrast fallback)
+  auto append_filtered = [&](const std::vector<cv::KeyPoint> &candidates, std::vector<cv::KeyPoint> *added_out) {
+    for (auto kpt : candidates) {
+      int x_close = (int)(kpt.pt.x / (float)min_px_dist);
+      int y_close = (int)(kpt.pt.y / (float)min_px_dist);
+      if (x_close < 0 || x_close >= size_close.width || y_close < 0 || y_close >= size_close.height)
+        continue;
+      if (grid_2d_close.at<uint8_t>(y_close, x_close) > 127)
+        continue;
+      grid_2d_close.at<uint8_t>(y_close, x_close) = 255;
+      pts0.push_back(kpt);
+      size_t temp = ++currid;
+      ids0.push_back(temp);
+      if (added_out != nullptr) {
+        added_out->push_back(kpt);
+      }
+    }
+  };
 
-  // Loop through and record only ones that are valid
-  // NOTE: if we multi-thread this atomic can cause some randomness due to multiple thread detecting features
-  // NOTE: this is due to the fact that we select update features based on feat id
-  // NOTE: thus the order will matter since we try to select oldest (smallest id) to update with
-  // NOTE: not sure how to remove... maybe a better way?
-  for (size_t i = 0; i < pts0_new.size(); i++) {
-    // update the uv coordinates
-    kpts0_new.at(i).pt = pts0_new.at(i);
-    // append the new uv coordinate
-    pts0.push_back(kpts0_new.at(i));
-    // move id foward and append this new point
-    size_t temp = ++currid;
-    ids0.push_back(temp);
+  std::vector<cv::KeyPoint> pts0_added_pass1;
+  append_filtered(pts0_ext, &pts0_added_pass1);
+
+  // 二次低对比度补提：仅当常规 FAST 阈值下特征不足时，按一半阈值（下限 8）在欠饱和网格补提，避免暗场景触发特征饥饿 LOST
+  const int low_feat_target = std::min(120, std::max(60, num_features / 2));
+  const int fallback_threshold = std::max(8, threshold / 2);
+  if ((int)pts0.size() < low_feat_target && fallback_threshold < threshold) {
+    for (const auto &kpt : pts0_added_pass1) {
+      int x = (int)kpt.pt.x;
+      int y = (int)kpt.pt.y;
+      if (x - min_px_dist >= 0 && x + min_px_dist < img0pyr.at(0).cols && y - min_px_dist >= 0 &&
+          y + min_px_dist < img0pyr.at(0).rows) {
+        cv::Point pt1(x - min_px_dist, y - min_px_dist);
+        cv::Point pt2(x + min_px_dist, y + min_px_dist);
+        cv::rectangle(mask0_updated, pt1, pt2, cv::Scalar(255), -1);
+      }
+      int x_grid = std::floor(kpt.pt.x / size_x);
+      int y_grid = std::floor(kpt.pt.y / size_y);
+      if (x_grid >= 0 && x_grid < size_grid.width && y_grid >= 0 && y_grid < size_grid.height &&
+          grid_2d_grid.at<uint8_t>(y_grid, x_grid) < 255) {
+        grid_2d_grid.at<uint8_t>(y_grid, x_grid) += 1;
+      }
+    }
+    std::vector<std::pair<int, int>> fallback_locs;
+    for (int x = 0; x < grid_2d_grid.cols; x++) {
+      for (int y = 0; y < grid_2d_grid.rows; y++) {
+        if ((int)grid_2d_grid.at<uint8_t>(y, x) < num_features_grid_req && (int)mask0_grid.at<uint8_t>(y, x) != 255) {
+          fallback_locs.emplace_back(x, y);
+        }
+      }
+    }
+    if (!fallback_locs.empty()) {
+      std::vector<cv::KeyPoint> pts0_ext_low;
+      Grider_GRID::perform_griding(img0pyr.at(0), mask0_updated, fallback_locs, pts0_ext_low, num_features, grid_x, grid_y,
+                                   fallback_threshold, true);
+      append_filtered(pts0_ext_low, nullptr);
+    }
   }
 }
 

@@ -5,11 +5,13 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 #include <string>
 #include <thread>
 
+#include "exposure_retune.hpp"
 #include "libobsensor/ObSensor.hpp"
 #include "libobsensor/hpp/Error.hpp"
 
@@ -143,7 +145,7 @@ struct OrbbecCamera::Impl {
     int blur_cap = 104;   // 模糊预算允许的最大曝光（0.1ms 单位）
     int light_cap = 150;  // 现场光允许的最大曝光
     int gain_cap = 40;
-    bool auto_retune = true;
+    bool warned_dark = false;
 };
 
 OrbbecCamera::OrbbecCamera() = default;
@@ -552,8 +554,8 @@ bool OrbbecCamera::startWithFrames(const Config& cfg, FramesCallback callback, s
                 impl->exp_step = std::max(1, er.step);
                 impl->gain_min = gr.min;
                 impl->gain_max = gr.max;
-                impl->blur_cap = blur_cap;
-                impl->light_cap = light_cap;
+                impl->blur_cap = exp_cap;
+                impl->light_cap = exp_cap_dark;
                 impl->gain_cap = gain_cap;
                 std::printf(
                     "[Orbbec] 自动测光：目标灰度 %d｜先试 %.2f ms（模糊预算 %.1f px @ %.0f°/s）"
@@ -569,9 +571,9 @@ bool OrbbecCamera::startWithFrames(const Config& cfg, FramesCallback callback, s
                     }
                 }
 
-                // 测光阶段每档丢 3 帧过渡（覆盖 UVC 1..3 帧生效延迟），采 2 帧求平均。
-                constexpr int kTuneSettleFrames = 3;
-                constexpr int kTuneSampleFrames = 2;
+                // 测光阶段每档丢 8 帧过渡（覆盖 Orbbec UVC 切曝光 >5 帧的生效延迟），采 3 帧求平均。
+                constexpr int kTuneSettleFrames = 8;
+                constexpr int kTuneSampleFrames = 3;
                 int last_exp = -1;
                 int last_gain = -1;
                 auto probe_gain = [&](int exp_units, int want, bool& set_ok) -> double {
@@ -736,6 +738,7 @@ bool OrbbecCamera::startWithFrames(const Config& cfg, FramesCallback callback, s
         // 运行中重测光的统计量（见上面的说明）
         double retune_sum = 0.0;
         int retune_n = 0;
+        const std::chrono::duration<double> retune_interval(impl->cfg.retune_interval_s);
         int64_t last_retune_ns = 0;
         long long retune_over_blur = 0;
 
@@ -869,12 +872,10 @@ bool OrbbecCamera::startWithFrames(const Config& cfg, FramesCallback callback, s
                 }
                 cv::Mat color_encoded(1, static_cast<int>(color->dataSize()), CV_8UC1, color->data());
                 //---------------------------------------------------------------
-                // 运行中重测光：滞回 + 限速（最多每 2 s 调一次）
-                //   过曝（mean>170）：先砍曝光
-                //   过暗（mean<45）：先加增益，增益顶了再加曝光（到现场光上限）
-                // 每帧只统计，决策每 15 帧（≈0.25 s）一次
+                // 运行中重测光：每 15 帧评估一次亮度（30 fps 下约 0.5 秒）。
+                // 达到配置间隔后，过亮优先缩短曝光，过暗优先增加增益。
                 //---------------------------------------------------------------
-                if (impl->auto_retune && impl->cfg.auto_tune_exposure) {
+                if (impl->cfg.auto_tune_exposure) {
                     const double m_now = cv::mean(gray)[0];
                     retune_sum += m_now;
                     ++retune_n;
@@ -882,70 +883,53 @@ bool OrbbecCamera::startWithFrames(const Config& cfg, FramesCallback callback, s
                         const double mean_now = retune_sum / retune_n;
                         retune_sum = 0.0;
                         retune_n = 0;
-                        const int64_t now_ns2 = host_ns;
-                        const bool cooled = (now_ns2 - last_retune_ns) > 2000000000LL;
-                        int cur_exp = impl->cfg.exposure;
-                        int cur_gain = impl->cfg.gain;
-                        int new_exp = cur_exp;
-                        int new_gain = cur_gain;
+                        const auto since_retune = std::chrono::nanoseconds(host_ns - last_retune_ns);
+                        const bool interval_elapsed = last_retune_ns == 0 || since_retune >= retune_interval;
+                        const int cur_exp = impl->cfg.exposure;
+                        const int cur_gain = impl->cfg.gain;
                         // 阈值可用环境变量压窄，用来在亮/暗场景里验证这条路径真的会触发
-                        static const double hi_thr = getenv("OV_RETUNE_HI") ? atof(getenv("OV_RETUNE_HI")) : 170.0;
-                        static const double lo_thr = getenv("OV_RETUNE_LO") ? atof(getenv("OV_RETUNE_LO")) : 45.0;
-                        // 【2026-10-25】有富余就把曝光往模糊预算收回：亮度够却还烧着长曝光 =
-                        // 白送模糊。这条只降不升，不会和"太暗"分支打架。
-                        if (mean_now > 140.0 && impl->cfg.exposure > impl->blur_cap) {
-                            new_exp = std::max(impl->blur_cap, std::min(static_cast<int>(cur_exp * 2.0 / 3.0), impl->cfg.exposure));
-                        } else if (mean_now > hi_thr) {
-                            // 过曝：优先砍曝光（也顺带减小模糊）
-                            new_exp = std::max(impl->exp_min, static_cast<int>(cur_exp * 2.0 / 3.0));
-                            if (new_exp == cur_exp) {
-                                new_gain = std::max(impl->gain_min, cur_gain - 8);
-                            }
-                        } else if (mean_now < lo_thr) {
-                            // 过暗：先加增益，噪声换亮度；增益顶了再放曝光
-                            //=================================================================
-                            // 【2026-10-25】运行中**不再把曝光放到"现场光上限"**，只到模糊预算。
-                            //
-                            // long2 实测：晚上房间灰度只有 17-73（白天 99-160），启动测光
-                            // 把曝光顶到 15 ms（比 10.4 ms 的模糊预算多 44%），而人还在走
-                            // 1.5-1.9 m/s —— 结果是"又糊又暗"：deperr 9-22 px，深度一致性直接
-                            // 报了崩塌。既然暗到这个程度，多放的曝光换不来可用特征，只会加糊。
-                            // 现在：增益顶了也只放到 blur_cap，并且一次性提醒操作员"光不够，降速/补光"。
-                            //=================================================================
-                            if (cur_gain < impl->gain_cap) {
-                                new_gain = std::min(impl->gain_cap, cur_gain + 8);
-                            } else {
-                                new_exp = std::min(impl->blur_cap, static_cast<int>(cur_exp * 4.0 / 3.0));
-                            }
+                        static const double hi_thr = std::getenv("OV_RETUNE_HI") != nullptr ? std::atof(std::getenv("OV_RETUNE_HI")) : 170.0;
+                        static const double lo_thr = std::getenv("OV_RETUNE_LO") != nullptr ? std::atof(std::getenv("OV_RETUNE_LO")) : 45.0;
+                        ExposureRetuneLimits lim;
+                        lim.exp_min = impl->exp_min;
+                        lim.exp_step = impl->exp_step;
+                        lim.blur_cap = impl->blur_cap;
+                        lim.light_cap = impl->light_cap;
+                        lim.gain_min = impl->gain_min;
+                        lim.gain_cap = impl->gain_cap;
+                        lim.strict_blur = impl->cfg.tune_strict_blur;
+                        lim.hi_thr = hi_thr;
+                        lim.lo_thr = lo_thr;
+                        const ExposureRetuneDecision decision = computeExposureRetune(cur_exp, cur_gain, mean_now, lim);
+                        if (!impl->warned_dark && decision.dark_capped) {
+                            impl->warned_dark = true;
+                            const int eff_exp = decision.exposure;
+                            const double t_cap_s = eff_exp * 1e-4;
+                            const double f_px = impl->color_fx > 1.0 ? impl->color_fx : impl->cfg.tune_focal_px;
+                            const double v_cap = (t_cap_s > 1e-6 && f_px > 1.0) ? impl->cfg.tune_blur_budget_px / (f_px * t_cap_s) : 0.0;
+                            std::printf(
+                                "[Orbbec] ⚠️ 现场光不足（灰度 %.0f，目标 %.0f）：曝光 %.1f ms、增益已到上限 %d。"
+                                "建议补光或降速——本场地上限约 %.2f×Z m/s（1m→%.2f 2m→%.2f）\n",
+                                mean_now, static_cast<double>(impl->cfg.tune_target_mean), eff_exp * 0.1, impl->gain_cap, v_cap, v_cap, v_cap * 2.0);
+                            std::fflush(stdout);
                         }
-                        if (cooled && (new_exp != cur_exp || new_gain != cur_gain)) {
+                        if (interval_elapsed && decision.changed) {
                             try {
-                                impl->pipe->getDevice()->setIntProperty(OB_PROP_COLOR_EXPOSURE_INT, new_exp);
-                                impl->pipe->getDevice()->setIntProperty(OB_PROP_COLOR_GAIN_INT, new_gain);
-                                impl->cfg.exposure = new_exp;
-                                impl->cfg.gain = new_gain;
-                                last_retune_ns = now_ns2;
-                                const double t_exp_s2 = new_exp * 1e-4;
-                                const double om2 = (t_exp_s2 > 1e-6 && impl->color_fx > 1.0) ? (impl->cfg.tune_blur_budget_px / (impl->color_fx * t_exp_s2)) * 180.0 / M_PI : 0.0;
-                                if (new_exp > impl->blur_cap) {
+                                impl->pipe->getDevice()->setIntProperty(OB_PROP_COLOR_EXPOSURE_INT, decision.exposure);
+                                impl->pipe->getDevice()->setIntProperty(OB_PROP_COLOR_GAIN_INT, decision.gain);
+                                impl->cfg.exposure = decision.exposure;
+                                impl->cfg.gain = decision.gain;
+                                last_retune_ns = steadyNowNs();
+                                const double t_exp_s2 = decision.exposure * 1e-4;
+                                const double f_px = impl->color_fx > 1.0 ? impl->color_fx : impl->cfg.tune_focal_px;
+                                const double om2 = (t_exp_s2 > 1e-6 && f_px > 1.0) ? (impl->cfg.tune_blur_budget_px / (f_px * t_exp_s2)) * 180.0 / M_PI : 0.0;
+                                if (decision.exposure > impl->blur_cap) {
                                     ++retune_over_blur;
-                                }
-                                static bool warned_dark = false;
-                                if (!warned_dark && mean_now < 60.0 && new_exp >= impl->blur_cap && new_gain >= impl->gain_cap) {
-                                    warned_dark = true;
-                                    const double t_cap_s = impl->blur_cap * 1e-4;
-                                    const double v_cap = (t_cap_s > 1e-6 && impl->color_fx > 1.0) ? impl->cfg.tune_blur_budget_px / (impl->color_fx * t_cap_s) : 0.0;
-                                    std::printf(
-                                        "[Orbbec] ⚠️ 现场光不足（灰度 %.0f，目标 %.0f）：曝光已到模糊预算"
-                                        " %.1f ms、增益已到上限 %d。建议补光或降速——"
-                                        "本场地上限约 %.2f×Z m/s（1m→%.2f 2m→%.2f）\n",
-                                        mean_now, static_cast<double>(impl->cfg.tune_target_mean), impl->blur_cap * 0.1, impl->gain_cap, v_cap, v_cap, v_cap * 2.0);
-                                    std::fflush(stdout);
                                 }
                                 std::printf(
                                     "[Orbbec] 重测光：灰度 %.0f → 曝光 %.1f ms 增益 %d"
                                     "（运动上限 %.1f°/s%s）\n",
-                                    mean_now, new_exp * 0.1, new_gain, om2, new_exp > impl->blur_cap ? "，已超模糊预算" : "");
+                                    mean_now, decision.exposure * 0.1, decision.gain, om2, decision.exposure > impl->blur_cap ? "，已超模糊预算" : "");
                                 std::fflush(stdout);
                             } catch (const ob::Error&) {
                             }

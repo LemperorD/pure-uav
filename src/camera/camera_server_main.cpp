@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -78,11 +79,17 @@ bool loadConfig(const YAML::Node& root, ServerConfig& out, std::string& error) {
         read(cam, "white_balance", out.camera.white_balance);
         read(cam, "warmup_frames", out.camera.warmup_frames);
         read(cam, "auto_tune_exposure", out.camera.auto_tune_exposure);
+        read(cam, "retune_interval_s", out.camera.retune_interval_s);
         read(cam, "tune_expected_rate_dps", out.camera.tune_expected_rate_dps);
         read(cam, "tune_blur_budget_px", out.camera.tune_blur_budget_px);
         read(cam, "tune_max_exposure_ms", out.camera.tune_max_exposure_ms);
         read(cam, "tune_max_gain", out.camera.tune_max_gain);
         read(cam, "tune_allow_dark", out.camera.tune_allow_dark);
+
+        if (!std::isfinite(out.camera.retune_interval_s) || out.camera.retune_interval_s <= 0.0) {
+            error = "config/camera.yaml: camera.retune_interval_s must be finite and > 0";
+            return false;
+        }
 
         const YAML::Node channels = root["channels"];
         read(channels, "vio_name", out.publisher.vio_name);
@@ -225,7 +232,8 @@ int main(int argc, char** argv) {
         cfg.publisher.color_max_hz = hz_override;
     }
     if (check_config) {
-        std::printf("[camera_server] 配置有效: %dx%d@%d depth=%d vio=%s color=%s color_hz=%d\n", cfg.camera.width, cfg.camera.height, cfg.camera.fps, cfg.camera.use_depth ? 1 : 0, cfg.publisher.vio_name.c_str(), cfg.publisher.color_name.c_str(), cfg.publisher.color_max_hz);
+        std::printf("[camera_server] 配置有效: %dx%d@%d depth=%d vio=%s color=%s color_hz=%d retune_interval_s=%g\n", cfg.camera.width, cfg.camera.height, cfg.camera.fps, cfg.camera.use_depth ? 1 : 0,
+                    cfg.publisher.vio_name.c_str(), cfg.publisher.color_name.c_str(), cfg.publisher.color_max_hz, cfg.camera.retune_interval_s);
         return 0;
     }
 

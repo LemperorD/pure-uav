@@ -23,6 +23,7 @@
 #define OV_MSCKF_UPDATER_SLAM_H
 
 #include <Eigen/Eigen>
+#include <functional>
 #include <memory>
 
 #include "feat/FeatureInitializerOptions.h"
@@ -86,6 +87,11 @@ public:
    */
   void change_anchors(std::shared_ptr<State> state);
 
+  /// 设置深度查询回调（弱视差/零视差阶段特征三角化失败时回退到深度初始化）
+  void set_depth_lookup(std::function<float(double t, float u, float v)> fn) { depth_lookup_ = std::move(fn); }
+
+  long long diag_slam_depth_init = 0;
+
 protected:
   /**
    * @brief Shifts landmark anchor to new clone
@@ -108,6 +114,9 @@ protected:
 
   /// Chi squared 95th percentile table (lookup would be size of residual)
   std::map<int, double> chi_squared_table;
+
+  /// Optional depth callback for zero/low-parallax SLAM feature initialization
+  std::function<float(double t, float u, float v)> depth_lookup_;
 };
 
 } // namespace ov_msckf

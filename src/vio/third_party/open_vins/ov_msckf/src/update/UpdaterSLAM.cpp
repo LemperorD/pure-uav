@@ -23,6 +23,7 @@
 
 #include "UpdaterHelper.h"
 
+#include "cam/CamBase.h"
 #include "feat/Feature.h"
 #include "feat/FeatureInitializer.h"
 #include "state/State.h"
@@ -33,8 +34,12 @@
 #include "utils/print.h"
 #include "utils/quat_ops.h"
 
+#include <algorithm>
 #include <boost/date_time/posix_time/posix_time.hpp>
 #include <boost/math/distributions/chi_squared.hpp>
+#include <cmath>
+#include <unordered_map>
+#include <vector>
 
 using namespace ov_core;
 using namespace ov_type;
@@ -118,6 +123,7 @@ void UpdaterSLAM::delayed_init(std::shared_ptr<State> state, std::vector<std::sh
   }
 
   // 3. Try to triangulate all MSCKF or new SLAM features that have measurements
+  std::unordered_map<size_t, double> depth_inits;
   auto it1 = feature_vec.begin();
   while (it1 != feature_vec.end()) {
 
@@ -133,6 +139,72 @@ void UpdaterSLAM::delayed_init(std::shared_ptr<State> state, std::vector<std::sh
     bool success_refine = true;
     if (initializer_feat->config().refine_features) {
       success_refine = initializer_feat->single_gaussnewton(*it1, clones_cam);
+    }
+
+    // 弱视差/零视差时回退到深度初始化（与 MSCKF 一致：>=3 帧观测、深度 [0.30, 4.5]m、折算 640p 中位重投影误差 <= 2.0 px）
+    if ((!success_tri || !success_refine) && depth_lookup_ && !(*it1)->timestamps.empty() &&
+        static_cast<int>((*it1)->featid) >= state->_options.max_aruco_features &&
+        (state->_options.feat_rep_slam == LandmarkRepresentation::Representation::ANCHORED_MSCKF_INVERSE_DEPTH ||
+         state->_options.feat_rep_slam == LandmarkRepresentation::Representation::ANCHORED_INVERSE_DEPTH_SINGLE)) {
+      const size_t cam_id0 = (*it1)->timestamps.begin()->first;
+      const auto &ts0 = (*it1)->timestamps.begin()->second;
+      const auto &uv_list = (*it1)->uvs.at(cam_id0);
+      if (ts0.size() >= 3 && ts0.size() == uv_list.size()) {
+        const double t_anchor = ts0.back();
+        const float u0 = uv_list.back()(0);
+        const float v0 = uv_list.back()(1);
+        const float z_meas = depth_lookup_(t_anchor, u0, v0);
+        if (std::isfinite(z_meas) && z_meas >= 0.30f && z_meas <= 4.5f) {
+          auto it_cam = clones_cam.find(cam_id0);
+          auto it_intr = state->_cam_intrinsics_cameras.find(cam_id0);
+          if (it_cam != clones_cam.end() && it_intr != state->_cam_intrinsics_cameras.end()) {
+            auto it_clone = it_cam->second.find(t_anchor);
+            if (it_clone != it_cam->second.end()) {
+              const Eigen::Vector2d uv_n = it_intr->second->undistort_d(Eigen::Vector2d(u0, v0));
+              const Eigen::Vector3d b(uv_n(0), uv_n(1), 1.0);
+              const Eigen::Vector3d p_FinA_depth = b * static_cast<double>(z_meas);
+              const Eigen::Vector3d p_FinG_depth = it_clone->second.pos() + it_clone->second.Rot().transpose() * p_FinA_depth;
+              std::vector<double> errs;
+              for (const auto &pair : (*it1)->timestamps) {
+                const size_t cid = pair.first;
+                auto itc = clones_cam.find(cid);
+                auto iti = state->_cam_intrinsics_cameras.find(cid);
+                if (itc == clones_cam.end() || iti == state->_cam_intrinsics_cameras.end())
+                  continue;
+                const double scale_ref = 640.0 / static_cast<double>(std::max(1, iti->second->w()));
+                const auto &uvs_c = (*it1)->uvs.at(cid);
+                const auto &ts_c = pair.second;
+                for (size_t k = 0; k < ts_c.size() && k < uvs_c.size(); ++k) {
+                  auto itcl = itc->second.find(ts_c[k]);
+                  if (itcl == itc->second.end())
+                    continue;
+                  const Eigen::Vector3d P_C = itcl->second.Rot() * (p_FinG_depth - itcl->second.pos());
+                  if (P_C.z() < 0.1)
+                    continue;
+                  const Eigen::Vector2d uv_norm = P_C.head<2>() / P_C.z();
+                  const Eigen::Vector2d uv_projected = iti->second->distort_d(uv_norm);
+                  const double du = (uv_projected(0) - uvs_c[k](0)) * scale_ref;
+                  const double dv = (uv_projected(1) - uvs_c[k](1)) * scale_ref;
+                  errs.push_back(std::sqrt(du * du + dv * dv));
+                }
+              }
+              if (errs.size() >= 3) {
+                std::nth_element(errs.begin(), errs.begin() + errs.size() / 2, errs.end());
+                const double med = errs[errs.size() / 2];
+                if (std::isfinite(med) && med >= 0.0 && med <= 2.0) {
+                  (*it1)->anchor_cam_id = cam_id0;
+                  (*it1)->anchor_clone_timestamp = t_anchor;
+                  (*it1)->p_FinA = p_FinA_depth;
+                  (*it1)->p_FinG = p_FinG_depth;
+                  depth_inits[(*it1)->featid] = static_cast<double>(z_meas);
+                  success_tri = true;
+                  success_refine = true;
+                }
+              }
+            }
+          }
+        }
+      }
     }
 
     // Remove the feature if not a success
@@ -184,6 +256,22 @@ void UpdaterSLAM::delayed_init(std::shared_ptr<State> state, std::vector<std::sh
     // Get the Jacobian for this feature
     UpdaterHelper::get_feature_jacobian_full(state, feat, H_f, H_x, res, Hx_order);
 
+    // 深度初始化的特征追加白化后的锚点逆深度观测行（满足 StateHelper::initialize 的各向同性方差要求并保证零视差满秩）
+    auto it_dep = depth_inits.find(feat.featid);
+    if (it_dep != depth_inits.end()) {
+      const double z_meas = it_dep->second;
+      const double sigma_z = std::max(0.03, 0.04 * z_meas);
+      const double sigma_rho = sigma_z / (z_meas * z_meas);
+      const double sigma_pix = std::sqrt(_options_slam.sigma_pix_sq);
+      const double w = sigma_pix / sigma_rho;
+      const Eigen::Index old_rows = res.rows();
+      H_x.conservativeResizeLike(Eigen::MatrixXd::Zero(old_rows + 1, H_x.cols()));
+      H_f.conservativeResizeLike(Eigen::MatrixXd::Zero(old_rows + 1, H_f.cols()));
+      res.conservativeResizeLike(Eigen::VectorXd::Zero(old_rows + 1));
+      H_f(old_rows, H_f.cols() - 1) = w;
+      res(old_rows) = w * ((1.0 / z_meas) - (1.0 / feat.p_FinA(2)));
+    }
+
     // If we are doing the single feature representation, then we need to remove the bearing portion
     // To do so, we project the bearing portion onto the state and depth Jacobians and the residual.
     // This allows us to directly initialize the feature as a depth-old feature
@@ -231,6 +319,13 @@ void UpdaterSLAM::delayed_init(std::shared_ptr<State> state, std::vector<std::sh
     double chi2_multipler =
         ((int)feat.featid < state->_options.max_aruco_features) ? _options_aruco.chi2_multipler : _options_slam.chi2_multipler;
     if (StateHelper::initialize(state, landmark, Hx_order, H_x, H_f, R, res, chi2_multipler)) {
+      if (it_dep != depth_inits.end()) {
+        ++diag_slam_depth_init;
+        const Eigen::Vector3d xyz = landmark->get_xyz(false);
+        if (!xyz.allFinite() || xyz(2) < 0.15 || xyz(2) > 25.0) {
+          landmark->should_marg = true;
+        }
+      }
       state->_features_SLAM.insert({(*it2)->featid, landmark});
       (*it2)->to_delete = true;
       it2++;
