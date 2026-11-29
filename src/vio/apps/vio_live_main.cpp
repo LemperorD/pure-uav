@@ -606,6 +606,7 @@ int main(int argc, char** argv) {
         std::deque<int64_t> cam_off_us;
         uint64_t prev_fed_us = 0;
         std::deque<double> fed_dt_ms;
+        std::deque<double> vio_compute_ms;  // feedImage only, including GPU synchronization/readback.
         int64_t last_status_ns = steadyNowNs();
         uint64_t last_received_imu = link.receivedImu();
         int64_t last_status_sent = stats_sent.load();
@@ -661,6 +662,7 @@ int main(int argc, char** argv) {
             pending_since_ns = 0;
             prev_fed_us = 0;  // 图像时间戳平滑状态
             fed_dt_ms.clear();
+            vio_compute_ms.clear();
             cam_off_us.clear();
             last_sent_ts = 0;  // 恢复后第一帧必须发出去
             pose_age_ms.clear();
@@ -857,7 +859,10 @@ int main(int argc, char** argv) {
                         if (opt.use_depth_init && depth_time_valid && !pending->depth.empty() && cam_depth.valid()) {
                             estimator.setDepthImage(pending->depth, depth_unix_us, cam_depth.fx, cam_depth.fy, cam_depth.cx, cam_depth.cy, cam_depth.R_c2d, depth_t_m);
                         }
+                        const int64_t compute_start_ns = steadyNowNs();
                         estimator.feedImage(pending->gray, image_unix_us);
+                        vio_compute_ms.push_back(static_cast<double>(steadyNowNs() - compute_start_ns) * 1e-6);
+                        if (vio_compute_ms.size() > 600) vio_compute_ms.pop_front();
                         if (rec_images_csv) {
                             std::scoped_lock lk(rec_mtx);
                             if (rec_q.size() < 300) {
@@ -1058,6 +1063,14 @@ int main(int argc, char** argv) {
                     estimator.initialized() ? 1 : 0, estimator.imageCount(), static_cast<long long>(stats_poses.load()), static_cast<long long>(sent_now), static_cast<long long>(stats_blocked.load()), pure_uav::toString(estimator.healthState()), qual_now, rc_now,
                     estimator.healthReport().features, tiltStr.c_str(), estimator.linAccelDev(), estimator.triangulationRate(), estimator.depthUsed(), depBuf, spdBuf, tsjBuf, static_cast<unsigned long long>(rx), static_cast<unsigned long long>(rx - last_received_imu), link.imuQueueSize(), off_ms,
                     age_p50, age_p95, dvel_med, estimator.cameraTimeOffsetSec() * 1e3);
+                if (!vio_compute_ms.empty()) {
+                    std::vector<double> times(vio_compute_ms.begin(), vio_compute_ms.end());
+                    double sum = 0.0;
+                    for (double ms : times) sum += ms;
+                    std::sort(times.begin(), times.end());
+                    std::printf("[VIO perf] feedImage window=%zu mean=%.2f p50=%.2f p95=%.2f ms\n",
+                                times.size(), sum / times.size(), times[times.size() / 2], times[times.size() * 95 / 100]);
+                }
                 std::fflush(stdout);
                 last_received_imu = rx;
             }

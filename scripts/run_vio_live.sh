@@ -3,7 +3,9 @@
 #
 #   ./scripts/run_vio_live.sh                  默认飞行模式（等效 --fly）：动态初始化 + 不开窗口 + 向飞控发送位姿（自动启停 camera_server）
 #   ./scripts/run_vio_live.sh --fly            显式指定飞行模式（与默认相同）：向飞控发送位姿，不开预览窗口
-#   ./scripts/run_vio_live.sh --gpu            可选：尝试用 OpenCL GPU 做 CLAHE 图像增强（默认 CPU，不可用时回退 CPU）
+#   ./scripts/run_vio_live.sh --cpu            纯 CPU（默认），覆盖环境里遗留的 GPU 开关
+#   ./scripts/run_vio_live.sh --gpu            GPU 金字塔 + 双向光流，CLAHE 保持 CPU；不可用时回退
+#   ./scripts/run_vio_live.sh --gpu-clahe      GPU 光流并额外尝试 GPU CLAHE，供单独对比
 #   ./scripts/run_vio_live.sh --demo           手持演示：动态初始化 + 开预览窗口 + 不向飞控发送位姿
 #   ./scripts/run_vio_live.sh --static         改为静态初始化（先静止 ≥2 秒，再动一下触发）
 #   ./scripts/run_vio_live.sh --duration 60    60 秒后自动退出（默认一直跑到手动退出）
@@ -30,12 +32,13 @@ DURATION=0
 STATIC=0
 DEBUG=0
 GPU=0
+GPU_CLAHE=0
 OUTDIR=""
 PIN_CPUS=1
 EXTRA=()
 TS="$(date +%Y%m%d_%H%M%S)"
 
-usage() { sed -n '2,21p' "$SCRIPT_PATH" | sed 's/^# \{0,1\}//'; exit 0; }
+usage() { sed -n '2,/^set -/{ /^set -/d; p; }' "$SCRIPT_PATH" | sed 's/^# \{0,1\}//'; exit 0; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -43,7 +46,9 @@ while [[ $# -gt 0 ]]; do
     --fly)      MODE=fly; shift ;;
     --demo)     MODE=demo; shift ;;
     --debug)    DEBUG=1; shift ;;
-    --gpu)      GPU=1; shift ;;
+    --cpu)      GPU=0; GPU_CLAHE=0; shift ;;
+    --gpu)      GPU=1; GPU_CLAHE=0; shift ;;
+    --gpu-clahe) GPU=1; GPU_CLAHE=1; shift ;;
     --no-pin)   PIN_CPUS=0; shift ;;
     --duration) DURATION="${2:?--duration 需要一个秒数}"; shift 2 ;;
     --out)      OUTDIR="${2:?--out 需要一个目录}"; shift 2 ;;
@@ -72,8 +77,9 @@ EOF
 fi
 echo "[run] 二进制: $BIN  ($(date -d @"$BIN_MTIME" '+%m-%d %H:%M'))"
 
+export PURE_VIO_OPENCL_KLT="$GPU"
+export PURE_VIO_OPENCL_CLAHE="$GPU_CLAHE"
 if [[ "$GPU" == "1" ]]; then
-  export PURE_VIO_OPENCL_CLAHE=1
   export OPENCV_OPENCL_DEVICE=':GPU:'
   # 显式 --gpu 覆盖先前 CPU 测试留下的禁用设置。
   if [[ "${OPENCV_OPENCL_RUNTIME:-}" == "disabled" ]]; then
@@ -99,8 +105,12 @@ if [[ "$GPU" == "1" ]]; then
     opencl_libdir="$(dirname "$(realpath -e -- "$OPENCV_OPENCL_RUNTIME")")"
     export LD_LIBRARY_PATH="$opencl_libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
   fi
-  echo "[run] CLAHE=请求使用 OpenCL GPU（不可用时回退 CPU）"
+  echo "[run] KLT=请求使用 OpenCL GPU（金字塔 + 双向光流；不可用时回退 CPU）"
+  echo "[run] CLAHE=$([[ "$GPU_CLAHE" == 1 ]] && echo GPU请求 || echo CPU)"
   echo "[run] OpenCL 运行库: ${OPENCV_OPENCL_RUNTIME:-系统默认}"
+else
+  export OPENCV_OPENCL_RUNTIME=disabled
+  echo "[run] KLT=CPU，CLAHE=CPU（OpenCL 已禁用）"
 fi
 
 CONFIG_YAML="config/camera.yaml"
@@ -480,6 +490,7 @@ META="$OUTDIR/run_meta.txt"
   echo "argv: $CMD_DISPLAY"
   echo "mode: $MODE"
   echo "debug: $DEBUG"
+  echo "opencl_klt: ${PURE_VIO_OPENCL_KLT:-0}"
   echo "opencl_clahe: ${PURE_VIO_OPENCL_CLAHE:-0}"
   echo "opencl_runtime: ${OPENCV_OPENCL_RUNTIME:-default}"
   echo "opencl_device: ${OPENCV_OPENCL_DEVICE:-default}"

@@ -23,6 +23,7 @@
 #define OV_CORE_TRACK_KLT_H
 
 #include "TrackBase.h"
+#include "OpenClKlt.h"
 
 namespace ov_core {
 
@@ -156,6 +157,8 @@ protected:
   // How many pyramid levels to track (4 -> 0..4 共 5 层，配合 15x15 窗口与陀螺旋转初值兼顾大位移捕获与嵌入式实时性)
   int pyr_levels = 4;
   cv::Size win_size = cv::Size(15, 15);
+
+  OpenClKlt gpu_klt;
 
   // Last set of image pyramids
   std::map<size_t, std::vector<cv::Mat>> img_pyramid_last;

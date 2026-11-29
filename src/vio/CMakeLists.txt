@@ -394,6 +394,20 @@ add_executable(test_klt_lowlight_fallback tests/test_klt_lowlight_fallback.cpp)
 target_link_libraries(test_klt_lowlight_fallback PRIVATE openvins_core)
 add_test(NAME klt_lowlight_fallback COMMAND test_klt_lowlight_fallback)
 
+# The same tracking regression must pass if a requested GPU is unavailable.
+add_test(NAME klt_opencl_unavailable COMMAND test_klt_lowlight_fallback)
+set_tests_properties(klt_opencl_unavailable PROPERTIES
+  ENVIRONMENT "PURE_VIO_OPENCL_KLT=1;OPENCV_OPENCL_RUNTIME=disabled")
+add_executable(test_opencl_klt tests/test_opencl_klt.cpp)
+target_link_libraries(test_opencl_klt PRIVATE openvins_core)
+add_test(NAME opencl_klt COMMAND test_opencl_klt)
+set_tests_properties(opencl_klt PROPERTIES SKIP_RETURN_CODE 77)
+find_package(Python3 QUIET COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+  add_test(NAME vio_compute_flags COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_run_vio_compute_flags.py")
+endif()
+
 # 离线"飞控时间基变化"恢复测试：需要已录数据集，没给 --dataset 时返回 77（ctest=skip）。 手动跑：
 # ./bin/test_timebase_recovery --dataset datasets/loop5 --config-dir
 # config/gemini_1920x1080

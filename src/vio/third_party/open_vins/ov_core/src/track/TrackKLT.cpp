@@ -101,6 +101,9 @@ void TrackKLT::feed_new_camera(const CameraData &message) {
   // NOTE: These seem to be much slower if you parallelize them...
   rT1 = boost::posix_time::microsec_clock::local_time();
   size_t num_images = message.images.size();
+  if (gpu_klt.requested() && (num_images != 1 || use_stereo)) {
+    gpu_klt.disable("GPU KLT currently supports the single-camera mono path");
+  }
   for (size_t msg_id = 0; msg_id < num_images; msg_id++) {
 
     // Lock this data feed for this camera
@@ -122,7 +125,13 @@ void TrackKLT::feed_new_camera(const CameraData &message) {
 
     // Extract image pyramid
     std::vector<cv::Mat> imgpyr;
-    cv::buildOpticalFlowPyramid(img, imgpyr, win_size, pyr_levels);
+    if (gpu_klt.prepare(cam_id, img, pyr_levels, win_size)) {
+      // FAST and RANSAC stay on the CPU. Only level zero is needed by FAST;
+      // persistent GPU pyramids/gradients serve both directions of LK.
+      imgpyr.push_back(img);
+    } else {
+      cv::buildOpticalFlowPyramid(img, imgpyr, win_size, pyr_levels);
+    }
 
     // Save!
     img_curr[cam_id] = img;
@@ -963,89 +972,102 @@ void TrackKLT::perform_matching(const std::vector<cv::Mat> &img0pyr, const std::
     return;
   }
 
-  // Now do KLT tracking to get the valid new points
   std::vector<uchar> mask_klt;
-  std::vector<float> error;
-  cv::TermCriteria term_crit = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 15, 0.01);
-  cv::calcOpticalFlowPyrLK(img0pyr, img1pyr, pts0, pts1, mask_klt, error, win_size, pyr_levels, term_crit, cv::OPTFLOW_USE_INITIAL_FLOW);
+  static const double gpu_fb_base = std::getenv("OV_FB_THRESH") ? std::atof(std::getenv("OV_FB_THRESH")) : 1.2;
+  static const double gpu_fb_k = std::getenv("OV_FB_K") ? std::atof(std::getenv("OV_FB_K")) : 0.15;
+  const double gpu_res_scale = img0pyr.at(0).cols > 640 ? std::sqrt(static_cast<double>(img0pyr.at(0).cols) / 640.0) : 1.0;
+  const bool gpu_tracked = id0 == id1 && gpu_klt.track(id0, img0pyr.at(0), img1pyr.at(0), pts0, pts1, mask_klt,
+                                                     win_size, gpu_fb_base * gpu_res_scale, gpu_fb_k);
+  if (!gpu_tracked) {
+    std::vector<cv::Mat> rebuilt0, rebuilt1;
+    if (img0pyr.size() == 1) cv::buildOpticalFlowPyramid(img0pyr.at(0), rebuilt0, win_size, pyr_levels);
+    if (img1pyr.size() == 1) cv::buildOpticalFlowPyramid(img1pyr.at(0), rebuilt1, win_size, pyr_levels);
+    const auto &cpu0 = rebuilt0.empty() ? img0pyr : rebuilt0;
+    const auto &cpu1 = rebuilt1.empty() ? img1pyr : rebuilt1;
+    // Now do KLT tracking to get the valid new points
+    std::vector<float> error;
+    cv::TermCriteria term_crit = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 15, 0.01);
+    cv::calcOpticalFlowPyrLK(cpu0, cpu1, pts0, pts1, mask_klt, error, win_size, pyr_levels, term_crit, cv::OPTFLOW_USE_INITIAL_FLOW);
 
-  //===========================================================================
-  // 【2026-10-25】正反向光流一致性检查（针对条形格栅天花板这类**重复纹理**）
-  //
-  // 重复结构下 KLT 会把一根条错配到相邻那根，正向看不出来（残差照样很小），
-  // 反向跟回来却回不到原点。判据：|p0 - FB(p1)| > thresh 就丢。
-  // thresh 默认 1.2*res_scale px，可用环境变量 OV_FB_THRESH 覆盖以便 A/B。
-  //
-  // 【性能优化】只对正向成功且未越界的点做反向校验，并复用已有金字塔搭配轻量窗口
-  // （11x11 <= win_size 15x15，免重建金字塔；最多 10 次迭代、0.03px 收敛阈值，远细于 ~1.5px 门限）。
-  //===========================================================================
-  {
-    static const double fb_thresh_base =
-        std::getenv("OV_FB_THRESH") ? std::atof(std::getenv("OV_FB_THRESH")) : 1.2;
-    const double res_scale = (!img0pyr.empty() && img0pyr.at(0).cols > 640)
-                                 ? std::sqrt(static_cast<double>(img0pyr.at(0).cols) / 640.0)
-                                 : 1.0;
-    const double fb_thresh = fb_thresh_base * res_scale;
-    if (fb_thresh > 0.0) {
-      const int img_cols = !img1pyr.empty() ? img1pyr.at(0).cols : 0;
-      const int img_rows = !img1pyr.empty() ? img1pyr.at(0).rows : 0;
-      std::vector<size_t> valid_idx;
-      std::vector<cv::Point2f> pts1_valid;
-      valid_idx.reserve(pts1.size());
-      pts1_valid.reserve(pts1.size());
-      for (size_t i = 0; i < mask_klt.size(); ++i) {
-        if (!mask_klt[i]) continue;
-        if (img_cols > 0 && (pts1[i].x < 0.0f || pts1[i].y < 0.0f || pts1[i].x >= static_cast<float>(img_cols) ||
-                             pts1[i].y >= static_cast<float>(img_rows))) {
-          mask_klt[i] = 0;
-          continue;
-        }
-        valid_idx.push_back(i);
-        pts1_valid.push_back(pts1[i]);
-      }
-
-      int n_rej = 0;
-      if (!pts1_valid.empty()) {
-        std::vector<cv::Point2f> pts1_back;
-        std::vector<uchar> mask_back;
-        std::vector<float> err_back;
-        const cv::Size fb_win_size(std::min(11, win_size.width), std::min(11, win_size.height));
-        const cv::TermCriteria fb_term_crit(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 10, 0.03);
-        cv::calcOpticalFlowPyrLK(img1pyr, img0pyr, pts1_valid, pts1_back, mask_back, err_back,
-                                 fb_win_size, pyr_levels, fb_term_crit);
-        // 阈值要**相对位移**，不能是绝对像素：高速时真光流大，KLT 金字塔来回收敛本来就有
-        // 几个像素的往返误差，用死 1.5 px 会把合法轨迹全砍掉（实测 dev2 高速那趟
-        // 从 0% LOST 变成 67%）。判据改成 thresh = max(fb_thresh, k·|flow|)。
-        static const double fb_k =
-            std::getenv("OV_FB_K") ? std::atof(std::getenv("OV_FB_K")) : 0.15;
-        for (size_t k = 0; k < valid_idx.size(); ++k) {
-          const size_t i = valid_idx[k];
-          const double dx = static_cast<double>(pts1_back[k].x) - static_cast<double>(pts0[i].x);
-          const double dy = static_cast<double>(pts1_back[k].y) - static_cast<double>(pts0[i].y);
-          const double fx = static_cast<double>(pts1[i].x) - static_cast<double>(pts0[i].x);
-          const double fy = static_cast<double>(pts1[i].y) - static_cast<double>(pts0[i].y);
-          const double flow = std::sqrt(fx * fx + fy * fy);
-          const double thr = std::max(fb_thresh, fb_k * flow);
-          if (!mask_back[k] || std::sqrt(dx * dx + dy * dy) > thr) {
+    //===========================================================================
+    // 【2026-10-25】正反向光流一致性检查（针对条形格栅天花板这类**重复纹理**）
+    //
+    // 重复结构下 KLT 会把一根条错配到相邻那根，正向看不出来（残差照样很小），
+    // 反向跟回来却回不到原点。判据：|p0 - FB(p1)| > thresh 就丢。
+    // thresh 默认 1.2*res_scale px，可用环境变量 OV_FB_THRESH 覆盖以便 A/B。
+    //
+    // 【性能优化】只对正向成功且未越界的点做反向校验，并复用已有金字塔搭配轻量窗口
+    // （11x11 <= win_size 15x15，免重建金字塔；最多 10 次迭代、0.03px 收敛阈值，远细于 ~1.5px 门限）。
+    //===========================================================================
+    {
+      static const double fb_thresh_base =
+          std::getenv("OV_FB_THRESH") ? std::atof(std::getenv("OV_FB_THRESH")) : 1.2;
+      const double res_scale = (!img0pyr.empty() && img0pyr.at(0).cols > 640)
+                                   ? std::sqrt(static_cast<double>(img0pyr.at(0).cols) / 640.0)
+                                   : 1.0;
+      const double fb_thresh = fb_thresh_base * res_scale;
+      if (fb_thresh > 0.0) {
+        const int img_cols = !img1pyr.empty() ? img1pyr.at(0).cols : 0;
+        const int img_rows = !img1pyr.empty() ? img1pyr.at(0).rows : 0;
+        std::vector<size_t> valid_idx;
+        std::vector<cv::Point2f> pts1_valid;
+        valid_idx.reserve(pts1.size());
+        pts1_valid.reserve(pts1.size());
+        for (size_t i = 0; i < mask_klt.size(); ++i) {
+          if (!mask_klt[i]) continue;
+          if (img_cols > 0 && (pts1[i].x < 0.0f || pts1[i].y < 0.0f || pts1[i].x >= static_cast<float>(img_cols) ||
+                               pts1[i].y >= static_cast<float>(img_rows))) {
             mask_klt[i] = 0;
-            ++n_rej;
+            continue;
+          }
+          valid_idx.push_back(i);
+          pts1_valid.push_back(pts1[i]);
+        }
+
+        int n_rej = 0;
+        if (!pts1_valid.empty()) {
+          std::vector<cv::Point2f> pts1_back;
+          std::vector<uchar> mask_back;
+          std::vector<float> err_back;
+          const cv::Size fb_win_size(std::min(11, win_size.width), std::min(11, win_size.height));
+          const cv::TermCriteria fb_term_crit(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 10, 0.03);
+          cv::calcOpticalFlowPyrLK(cpu1, cpu0, pts1_valid, pts1_back, mask_back, err_back,
+                                   fb_win_size, pyr_levels, fb_term_crit);
+          // 阈值要**相对位移**，不能是绝对像素：高速时真光流大，KLT 金字塔来回收敛本来就有
+          // 几个像素的往返误差，用死 1.5 px 会把合法轨迹全砍掉（实测 dev2 高速那趟
+          // 从 0% LOST 变成 67%）。判据改成 thresh = max(fb_thresh, k·|flow|)。
+          static const double fb_k =
+              std::getenv("OV_FB_K") ? std::atof(std::getenv("OV_FB_K")) : 0.15;
+          for (size_t k = 0; k < valid_idx.size(); ++k) {
+            const size_t i = valid_idx[k];
+            const double dx = static_cast<double>(pts1_back[k].x) - static_cast<double>(pts0[i].x);
+            const double dy = static_cast<double>(pts1_back[k].y) - static_cast<double>(pts0[i].y);
+            const double fx = static_cast<double>(pts1[i].x) - static_cast<double>(pts0[i].x);
+            const double fy = static_cast<double>(pts1[i].y) - static_cast<double>(pts0[i].y);
+            const double flow = std::sqrt(fx * fx + fy * fy);
+            const double thr = std::max(fb_thresh, fb_k * flow);
+            if (!mask_back[k] || std::sqrt(dx * dx + dy * dy) > thr) {
+              mask_klt[i] = 0;
+              ++n_rej;
+            }
+          }
+        }
+        static long long fb_total = 0, fb_rej = 0;
+        fb_total += static_cast<long long>(mask_klt.size());
+        fb_rej += n_rej;
+        static int fb_print_tick = 0;
+        if (++fb_print_tick >= 300) {
+          fb_print_tick = 0;
+          if (ov_core::Printer::current_print_level != ov_core::Printer::SILENT) {
+          std::printf("[KLT] 正反向检查：累计丢 %lld / %lld (%.1f%%), thresh=%.1fpx\n",
+                      fb_rej, fb_total, fb_total ? 100.0 * static_cast<double>(fb_rej) / static_cast<double>(fb_total) : 0.0,
+                      fb_thresh);
+          std::fflush(stdout);
           }
         }
       }
-      static long long fb_total = 0, fb_rej = 0;
-      fb_total += static_cast<long long>(mask_klt.size());
-      fb_rej += n_rej;
-      static int fb_print_tick = 0;
-      if (++fb_print_tick >= 300) {
-        fb_print_tick = 0;
-        if (ov_core::Printer::current_print_level != ov_core::Printer::SILENT) {
-        std::printf("[KLT] 正反向检查：累计丢 %lld / %lld (%.1f%%), thresh=%.1fpx\n",
-                    fb_rej, fb_total, fb_total ? 100.0 * static_cast<double>(fb_rej) / static_cast<double>(fb_total) : 0.0,
-                    fb_thresh);
-        std::fflush(stdout);
-        }
-      }
     }
+
   }
 
   // Normalize these points, so we can then do ransac
