@@ -2,6 +2,7 @@
 """Orange Pi bridge for mocap UDP JSON and PX4 MAVLink 2. See assets/docs/app/mocap-to-px4.md."""
 
 import argparse
+import base64
 import ipaddress
 import json
 import logging
@@ -9,11 +10,14 @@ import math
 import re
 import socket
 import time
-from contextlib import nullcontext
+from contextlib import ExitStack
 from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
 
 
 LOG = logging.getLogger("mocap_to_px4")
+RECORD_DIR = Path(__file__).resolve().parents[1] / "out"
 HEARTBEAT_TIMEOUT_S = 2.0  # config/driver.yaml
 NAN = float("nan")
 UNKNOWN_COVARIANCE = (NAN,) * 21
@@ -159,7 +163,30 @@ class Px4Serial:
         )
 
 
-def run_bridge(sock, link, args):
+def write_udp_record(recording, data, addr, received_ns, unix_ns):
+    record = {
+        "received_unix_ns": unix_ns,
+        "received_monotonic_ns": received_ns,
+        "source_ip": addr[0],
+        "source_port": addr[1],
+    }
+    try:
+        record["payload"] = data.decode("utf-8")
+    except UnicodeDecodeError:
+        record["payload_base64"] = base64.b64encode(data).decode("ascii")
+    recording.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+
+def open_udp_recording(args):
+    body_name = args.rigid_body if args.rigid_body is not None else f"drone{args.drone_id}"
+    safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", body_name).strip("_")[:80] or "rigid_body"
+    started_at = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    RECORD_DIR.mkdir(parents=True, exist_ok=True)
+    path = RECORD_DIR / f"mocap_{safe_name}_{started_at}.jsonl"
+    return path.open("x", encoding="utf-8", buffering=1)
+
+
+def run_bridge(sock, link, args, recording=None):
     def matches_name(name):
         if args.rigid_body is not None:
             return name == args.rigid_body
@@ -197,9 +224,15 @@ def run_bridge(sock, link, args):
         except socket.timeout:
             continue
         received_ns = time.monotonic_ns()
-        unix_ns = time.time_ns() if args.timestamp_source == "unix-ms" else None
         if args.source_ip is not None and addr[0] != args.source_ip:
             continue
+        unix_ns = time.time_ns() if recording is not None or args.timestamp_source == "unix-ms" else None
+        if recording is not None:
+            try:
+                write_udp_record(recording, data, addr, received_ns, unix_ns)
+            except OSError as exc:
+                LOG.error("写入录制文件失败，已停止录制，桥接继续运行 (%s)", exc)
+                recording = None
         try:
             pose = decode_pose(data, matches_name, args.world_frame, args.body_frame)
         except (ValueError, KeyError, OverflowError, RecursionError) as exc:
@@ -242,6 +275,7 @@ def parse_args():
     parser.add_argument("--timestamp-source", choices=("receive", "unix-ms"), default="receive",
                         help="用板端接收时刻或同步的 Unix 毫秒采样时刻（默认 receive）")
     parser.add_argument("--max-age-ms", type=int, default=200, help="unix-ms 模式允许的最大包龄（默认 200）")
+    parser.add_argument("--record", action="store_true", help="将原始 UDP 包录到项目根目录的 out/")
     parser.add_argument("--dry-run", action="store_true", help="接收并显示坐标，仅用 UDP")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535 or args.baud <= 0 or args.max_age_ms <= 0:
@@ -265,23 +299,30 @@ def main():
             LOG.error("请在运行脚本的 Python 环境安装 pymavlink 与 pyserial")
             return 1
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock, ExitStack() as stack:
             sock.settimeout(0.02)
             sock.bind((args.bind, args.port))
-            serial_port = nullcontext() if args.dry_run else serial.Serial(
-                args.serial, args.baud, timeout=0, write_timeout=0.05, exclusive=True,
-            )
-            with serial_port as port:
-                link = None if port is None else Px4Serial(port, mavlink, args)
-                LOG.info("监听 UDP %s:%d，世界轴=%s，机体轴=%s",
-                         args.bind, args.port, args.world_frame, args.body_frame)
-                if link:
-                    LOG.info("MAVLink 2 串口 %s @ %d，等待 PX4 心跳", args.serial, args.baud)
-                run_bridge(sock, link, args)
+            link = None
+            if not args.dry_run:
+                port = stack.enter_context(serial.Serial(
+                    args.serial, args.baud, timeout=0, write_timeout=0.05, exclusive=True,
+                ))
+                link = Px4Serial(port, mavlink, args)
+
+            recording = None
+            if args.record:
+                recording = stack.enter_context(open_udp_recording(args))
+                LOG.info("正在录制原始动捕 UDP 包到 %s", recording.name)
+
+            LOG.info("监听 UDP %s:%d，世界轴=%s，机体轴=%s",
+                     args.bind, args.port, args.world_frame, args.body_frame)
+            if link:
+                LOG.info("MAVLink 2 串口 %s @ %d，等待 PX4 心跳", args.serial, args.baud)
+            run_bridge(sock, link, args, recording)
     except KeyboardInterrupt:
         return 0
     except OSError as exc:
-        LOG.error("UDP 或串口故障：%s", exc)
+        LOG.error("UDP、串口或录制文件故障 (%s)", exc)
         return 1
     return 0
 
