@@ -367,6 +367,10 @@ add_executable(test_slam_depth_init tests/test_slam_depth_init.cpp)
 target_link_libraries(test_slam_depth_init PRIVATE openvins_core)
 add_test(NAME slam_depth_init COMMAND test_slam_depth_init)
 
+add_executable(test_msckf_depth_update tests/test_msckf_depth_update.cpp)
+target_link_libraries(test_msckf_depth_update PRIVATE openvins_core)
+add_test(NAME msckf_depth_update COMMAND test_msckf_depth_update)
+
 add_executable(test_imu_vibration_noise tests/test_imu_vibration_noise.cpp)
 target_link_libraries(test_imu_vibration_noise PRIVATE openvins_core)
 add_test(NAME imu_vibration_noise COMMAND test_imu_vibration_noise)
