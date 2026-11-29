@@ -3,6 +3,7 @@
 #
 #   ./scripts/run_vio_live.sh                  默认飞行模式（等效 --fly）：动态初始化 + 不开窗口 + 向飞控发送位姿（自动启停 camera_server）
 #   ./scripts/run_vio_live.sh --fly            显式指定飞行模式（与默认相同）：向飞控发送位姿，不开预览窗口
+#   ./scripts/run_vio_live.sh --gpu            可选：尝试用 OpenCL GPU 做 CLAHE 图像增强（默认 CPU，不可用时回退 CPU）
 #   ./scripts/run_vio_live.sh --demo           手持演示：动态初始化 + 开预览窗口 + 不向飞控发送位姿
 #   ./scripts/run_vio_live.sh --static         改为静态初始化（先静止 ≥2 秒，再动一下触发）
 #   ./scripts/run_vio_live.sh --duration 60    60 秒后自动退出（默认一直跑到手动退出）
@@ -28,12 +29,13 @@ MODE=fly
 DURATION=0
 STATIC=0
 DEBUG=0
+GPU=0
 OUTDIR=""
 PIN_CPUS=1
 EXTRA=()
 TS="$(date +%Y%m%d_%H%M%S)"
 
-usage() { sed -n '2,20p' "$SCRIPT_PATH" | sed 's/^# \{0,1\}//'; exit 0; }
+usage() { sed -n '2,21p' "$SCRIPT_PATH" | sed 's/^# \{0,1\}//'; exit 0; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -41,6 +43,7 @@ while [[ $# -gt 0 ]]; do
     --fly)      MODE=fly; shift ;;
     --demo)     MODE=demo; shift ;;
     --debug)    DEBUG=1; shift ;;
+    --gpu)      GPU=1; shift ;;
     --no-pin)   PIN_CPUS=0; shift ;;
     --duration) DURATION="${2:?--duration 需要一个秒数}"; shift 2 ;;
     --out)      OUTDIR="${2:?--out 需要一个目录}"; shift 2 ;;
@@ -68,6 +71,37 @@ EOF
   exit 1
 fi
 echo "[run] 二进制: $BIN  ($(date -d @"$BIN_MTIME" '+%m-%d %H:%M'))"
+
+if [[ "$GPU" == "1" ]]; then
+  export PURE_VIO_OPENCL_CLAHE=1
+  export OPENCV_OPENCL_DEVICE=':GPU:'
+  # 显式 --gpu 覆盖先前 CPU 测试留下的禁用设置。
+  if [[ "${OPENCV_OPENCL_RUNTIME:-}" == "disabled" ]]; then
+    unset OPENCV_OPENCL_RUNTIME
+  fi
+  if [[ -z "${OPENCV_OPENCL_RUNTIME:-}" ]]; then
+    # 优先使用系统 PowerVR 库，再尝试当前用户解包到 /tmp 的官方驱动。
+    opencl_libdirs=( /usr/local/lib /usr/local/lib/aarch64-linux-gnu /usr/lib/aarch64-linux-gnu /usr/lib )
+    for opencl_tmpdir in /tmp/tmp.*; do
+      [[ -d "$opencl_tmpdir" && -O "$opencl_tmpdir" && ! -L "$opencl_tmpdir" ]] || continue
+      opencl_libdirs+=( "$opencl_tmpdir/root/usr/lib" )
+    done
+    for opencl_libdir in "${opencl_libdirs[@]}"; do
+      for opencl_runtime in "$opencl_libdir"/libPVROCL.so*; do
+        [[ -f "$opencl_runtime" ]] || continue
+        export OPENCV_OPENCL_RUNTIME="$opencl_runtime"
+        break 2
+      done
+    done
+  fi
+  if [[ -n "${OPENCV_OPENCL_RUNTIME:-}" && -f "$OPENCV_OPENCL_RUNTIME" ]]; then
+    # libPVROCL 的 libsrv_um / libusc 等依赖也在同一目录。
+    opencl_libdir="$(dirname "$(realpath -e -- "$OPENCV_OPENCL_RUNTIME")")"
+    export LD_LIBRARY_PATH="$opencl_libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  fi
+  echo "[run] CLAHE=请求使用 OpenCL GPU（不可用时回退 CPU）"
+  echo "[run] OpenCL 运行库: ${OPENCV_OPENCL_RUNTIME:-系统默认}"
+fi
 
 CONFIG_YAML="config/camera.yaml"
 DRIVER_YAML="config/driver.yaml"
@@ -446,6 +480,9 @@ META="$OUTDIR/run_meta.txt"
   echo "argv: $CMD_DISPLAY"
   echo "mode: $MODE"
   echo "debug: $DEBUG"
+  echo "opencl_clahe: ${PURE_VIO_OPENCL_CLAHE:-0}"
+  echo "opencl_runtime: ${OPENCV_OPENCL_RUNTIME:-default}"
+  echo "opencl_device: ${OPENCV_OPENCL_DEVICE:-default}"
   echo "binary: $BIN"
   echo "binary_mtime: $(date -d @"$BIN_MTIME" -Is)"
   echo "binary_md5: $(md5sum "$BIN" | awk '{print $1}')"

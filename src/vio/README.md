@@ -29,6 +29,8 @@ cmake --build build -j2 --target main camera_server vio_live vio_offline
 机载启动与相机参数见 [相机服务接入](../../assets/docs/app/camera-ipc.md)。单独调试时，先启动相机服务，再从仓库根目录运行：
 
 ```bash
+bash scripts/run_vio_live.sh               # 默认 CPU，向飞控发送位姿
+bash scripts/run_vio_live.sh --gpu         # 尝试 GPU CLAHE，仍向飞控发送位姿
 bash scripts/run_vio_live.sh --demo --out out/run1 -- --record src/vio/datasets/run1
 bash scripts/run_vio_live.sh --debug        # 默认飞行模式 + 同步录制 out/rec_<时间戳> + 全量参数快照
 bash scripts/run_vio_live.sh --demo --debug # 手持演示 + 录制 + 参数快照
@@ -38,6 +40,11 @@ bash scripts/run_vio_live.sh --demo --debug # 手持演示 + 录制 + 参数快�
 ```
 
 实时脚本默认向飞控发送位姿且不开预览窗口（等同 `--fly`；手持演示请加 `--demo`），输出和录制路径相对仓库根目录。按时间戳命名的 `out/live_*` 和 `out/rec_*` 共享 5 GB 磁盘预算，超限按日期清理，详见[日志磁盘预算](../../assets/docs/vio.md#日志磁盘预算)。
+
+`--gpu` 只切换 CLAHE 图像增强，光流和后端估计仍使用 CPU；OpenCL GPU 不可用或执行报错时回退 CPU。它不改变 `--fly` / `--demo` 的位姿发送行为，也不保证提速。
+GPU 模式优先使用环境变量 `OPENCV_OPENCL_RUNTIME` 指定的运行库，否则查找系统 PowerVR 库和当前用户在 `/tmp/tmp.*/root/usr/lib` 解包的库；找到后自动补齐同目录的依赖库路径。没有找到 PowerVR 库时交由系统 OpenCL 运行库处理。
+依赖临时目录时，清理该目录或重启后需要重新提供运行库。启动时打印运行库路径，`run_meta.txt` 记录 OpenCL 设置。原有环境变量开关 `PURE_VIO_OPENCL_CLAHE=1` 仍可使用。
+
 在线默认使用 `config/camera.yaml` 的 640×480 配置。切换到 1920×1080 时，给脚本传入 `-- --camera-config config/camera_1920x1080.yaml`。
 在所选相机配置中调整帧率、深度开关或在线标定。在 `config/driver.yaml` 中修改 IMU 请求间隔。
 实时入口可分别用 `--camera-config` 和 `--driver-config` 指定其他配置文件；离线回放仍按数据集选择 `--config-dir`。
