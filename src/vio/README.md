@@ -29,15 +29,15 @@ cmake --build build -j2 --target main camera_server vio_live vio_offline
 机载启动与相机参数见 [相机服务接入](../../assets/docs/app/camera-ipc.md)。单独调试时，先启动相机服务，再从仓库根目录运行：
 
 ```bash
-bash scripts/run_vio_live.sh --out out/run1 -- --record datasets/run1
-bash scripts/run_vio_live.sh --debug   # 同步录制 out/rec_<时间戳> + 全量参数快照
-bash scripts/run_vio_live.sh --fly --debug
+bash scripts/run_vio_live.sh --demo --out out/run1 -- --record src/vio/datasets/run1
+bash scripts/run_vio_live.sh --debug        # 默认飞行模式 + 同步录制 out/rec_<时间戳> + 全量参数快照
+bash scripts/run_vio_live.sh --demo --debug # 手持演示 + 录制 + 参数快照
 ./bin/vio_offline --dataset src/vio/datasets/run1 \
   --config-dir src/vio/config/gemini_1920x1080 --init-threads 1 \
-  --tum-out src/vio/out/run1/replay.tum
+  --tum-out out/run1/replay.tum
 ```
 
-实时脚本默认不向飞控发送位姿，输出和录制路径相对 `src/vio/`。按时间戳命名的 `out/live_*` 和 `out/rec_*` 共享 5 GB 磁盘预算，超限按日期清理，详见[日志磁盘预算](../../assets/docs/vio.md#日志磁盘预算)。
+实时脚本默认向飞控发送位姿且不开预览窗口（等同 `--fly`；手持演示请加 `--demo`），输出和录制路径相对仓库根目录。按时间戳命名的 `out/live_*` 和 `out/rec_*` 共享 5 GB 磁盘预算，超限按日期清理，详见[日志磁盘预算](../../assets/docs/vio.md#日志磁盘预算)。
 在线默认使用 `config/camera.yaml` 的 640×480 配置。切换到 1920×1080 时，给脚本传入 `-- --camera-config config/camera_1920x1080.yaml`。
 在所选相机配置中调整帧率、深度开关或在线标定。在 `config/driver.yaml` 中修改 IMU 请求间隔。
 实时入口可分别用 `--camera-config` 和 `--driver-config` 指定其他配置文件；离线回放仍按数据集选择 `--config-dir`。

@@ -1,28 +1,30 @@
 #!/usr/bin/env bash
 # 实时 VIO 一键启动。参数细节记不住没关系，用这个脚本。
 #
-#   ./scripts/run_vio_live.sh                  手持演示：动态初始化 + 开窗口 + 不发飞控
-#   ./scripts/run_vio_live.sh --static         同上，但静态初始化（先静止 ≥2 秒，再动一下触发）
-#   ./scripts/run_vio_live.sh --duration 60    60 秒后自动退出（默认一直跑到按 q）
-#   ./scripts/run_vio_live.sh --fly            正式运行：向飞控发送位姿（默认自动启停 camera_server）
-#   ./scripts/run_vio_live.sh --out DIR        指定输出目录（默认 src/vio/out/live_<时间戳>；相对路径以 src/vio 为基准）
-#   ./scripts/run_vio_live.sh --debug          调试：同步录制数据集 out/rec_<时间戳> + 保存全量参数/配置快照（可与 --fly 等叠加）
+#   ./scripts/run_vio_live.sh                  默认飞行模式（等效 --fly）：动态初始化 + 不开窗口 + 向飞控发送位姿（自动启停 camera_server）
+#   ./scripts/run_vio_live.sh --fly            显式指定飞行模式（与默认相同）：向飞控发送位姿，不开预览窗口
+#   ./scripts/run_vio_live.sh --demo           手持演示：动态初始化 + 开预览窗口 + 不向飞控发送位姿
+#   ./scripts/run_vio_live.sh --static         改为静态初始化（先静止 ≥2 秒，再动一下触发）
+#   ./scripts/run_vio_live.sh --duration 60    60 秒后自动退出（默认一直跑到手动退出）
+#   ./scripts/run_vio_live.sh --out DIR        指定输出目录（默认 out/live_<时间戳>；相对路径以仓库根目录为基准）
+#   ./scripts/run_vio_live.sh --debug          调试：同步录制数据集 out/rec_<时间戳> + 保存全量参数/配置快照（可与 --demo 等叠加）
+#   ./scripts/run_vio_live.sh --no-pin         关闭自动分簇绑核与 CPU 定频
 #   默认相机配置为 640x480；1920x1080 用 -- --camera-config config/camera_1920x1080.yaml
 #   ./scripts/run_vio_live.sh -- --no-send     "--" 之后的参数原样传给 vio_live
 #
 # 每次都会记录：pose.csv（位姿+零偏）、traj.tum（全部估计位姿）、
 #               traj_safe.tum（只含健康门限通过的 = 实际发出去的，给 RViz 看这个）、imu.csv。
-# src/vio/out/ 下按时间戳命名的日志与录制共享 5 GB 磁盘预算，超限按日期清理。
+# 仓库根目录 out/ 下按时间戳命名的日志与录制共享 5 GB 磁盘预算，超限按日期清理。
 # 跑完用：python3 src/vio/scripts/analyze_live.py <输出目录>
 #
-# 窗口里按 q 或 Esc 退出。
+# 终端按 Ctrl-C 退出；--demo 窗口里也可按 q 或 Esc 退出。
 set -euo pipefail
 SCRIPT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
 REPO_ROOT="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
-ROOT="$REPO_ROOT/src/vio"
-cd "$ROOT"
+VIO_ROOT="$REPO_ROOT/src/vio"
+cd "$REPO_ROOT"
 
-MODE=demo
+MODE=fly
 DURATION=0
 STATIC=0
 DEBUG=0
@@ -31,7 +33,7 @@ PIN_CPUS=1
 EXTRA=()
 TS="$(date +%Y%m%d_%H%M%S)"
 
-usage() { sed -n '2,18p' "$SCRIPT_PATH" | sed 's/^# \{0,1\}//'; exit 0; }
+usage() { sed -n '2,20p' "$SCRIPT_PATH" | sed 's/^# \{0,1\}//'; exit 0; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -51,7 +53,7 @@ done
 # 在整仓构建和独立构建的产物中选最新的二进制。
 BIN=""
 BIN_MTIME=0
-for cand in "$REPO_ROOT/bin/vio_live" "$REPO_ROOT/build/vio/bin/vio_live" "$ROOT/build/bin/vio_live"; do
+for cand in "$REPO_ROOT/bin/vio_live" "$REPO_ROOT/build/vio/bin/vio_live" "$VIO_ROOT/build/bin/vio_live"; do
   [[ -x "$cand" ]] || continue
   mt=$(stat -c %Y "$cand" 2>/dev/null || echo 0)
   if (( mt > BIN_MTIME )); then BIN_MTIME=$mt; BIN="$cand"; fi
@@ -124,11 +126,11 @@ if [[ -d "$VIO_CFG_DIR" ]]; then
   VIO_CFG_DIR_DISP="${VIO_CFG_DIR#"$REPO_ROOT/"}"
 fi
 
-# 只管理 out/ 下标准命名的一级目录（含旧版本产生的日志）。
+# 只管理仓库根目录 out/ 下标准命名的一级目录（含旧版本产生的日志）。
 LOG_LIMIT_BYTES=5000000000
 LOG_NAME_RE='^(live|rec)_([0-9]{8}_[0-9]{6}(_[0-9]{3,})?)$'
-mkdir -p out
-LOG_ROOT="$(realpath -e -- out)"
+mkdir -p "$REPO_ROOT/out"
+LOG_ROOT="$(realpath -e -- "$REPO_ROOT/out")"
 declare -A OUTPUT_LOCKS=()
 
 lock_managed_output() {
@@ -253,7 +255,6 @@ trap finish_log_budget EXIT
 check_log_budget
 
 OUTDIR_DISP="$OUTDIR"
-[[ "$OUTDIR" != /* ]] && OUTDIR_DISP="src/vio/$OUTDIR"
 
 ARGS=(
   --imu-log      "$OUTDIR/imu.csv"
@@ -284,7 +285,6 @@ fi
 
 [[ "$AUTO_RECORD" == "0" ]] || ARGS+=( --record "$REC_DIR" )
 REC_DIR_DISP="$REC_DIR"
-[[ -n "$REC_DIR" && "$REC_DIR" != /* ]] && REC_DIR_DISP="src/vio/$REC_DIR"
 if [[ "$DEBUG" == "1" ]]; then
   echo "[run] 调试模式：全量参数快照见 $OUTDIR_DISP/params/"
   [[ -z "$REC_DIR" ]] || echo "[run] 录制数据集到 $REC_DIR_DISP"
