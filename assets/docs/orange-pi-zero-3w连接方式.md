@@ -13,7 +13,7 @@ sudo密码：orangepi
 3. 在电脑上用ssh进行连接
 
     ```bash
-    ssh orangepi@192.168.3.163
+    ssh orangepi@192.168.1.250
     ```
 
     密码：orangepi

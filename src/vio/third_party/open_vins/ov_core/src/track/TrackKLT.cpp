@@ -21,6 +21,12 @@
 
 #include "TrackKLT.h"
 
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include <opencv2/core/ocl.hpp>
+
 #include "Grider_FAST.h"
 #include "Grider_GRID.h"
 #include "cam/CamBase.h"
@@ -30,6 +36,54 @@
 #include "utils/print.h"
 
 using namespace ov_core;
+
+namespace {
+
+constexpr double clahe_clip_limit = 3.0;
+const cv::Size clahe_grid(8, 8);
+
+bool try_opencl_clahe(const cv::Mat &src, cv::Mat &dst) {
+  static const bool requested = [] {
+    const char *value = std::getenv("PURE_VIO_OPENCL_CLAHE");
+    return value != nullptr && std::strcmp(value, "1") == 0;
+  }();
+  if (!requested || src.type() != CV_8UC1) {
+    return false;
+  }
+
+  // OpenCV's OpenCL context is thread-local. Reuse the buffers on the camera processing thread.
+  struct Workspace {
+    bool checked = false;
+    cv::Ptr<cv::CLAHE> clahe;
+    cv::UMat input, output;
+  };
+  thread_local Workspace workspace;
+  try {
+    if (!workspace.checked) {
+      workspace.checked = true;
+      if (cv::ocl::useOpenCL() && (cv::ocl::Device::getDefault().type() & cv::ocl::Device::TYPE_GPU)) {
+        workspace.clahe = cv::createCLAHE(clahe_clip_limit, clahe_grid);
+        std::fprintf(stderr, "[VIO] CLAHE UMat path selected on %s\n", cv::ocl::Device::getDefault().name().c_str());
+      } else {
+        std::fprintf(stderr, "[VIO] OpenCL GPU unavailable, using CPU CLAHE\n");
+      }
+    }
+    if (!workspace.clahe) {
+      return false;
+    }
+    src.copyTo(workspace.input);
+    workspace.clahe->apply(workspace.input, workspace.output);
+    // KLT and the cached previous frames need an independent, CPU-accessible image.
+    workspace.output.copyTo(dst);
+    return true;
+  } catch (const cv::Exception &error) {
+    workspace.clahe.release();
+    std::fprintf(stderr, "[VIO] OpenCL CLAHE failed, using CPU CLAHE: %s\n", error.what());
+    return false;
+  }
+}
+
+} // namespace
 
 void TrackKLT::feed_new_camera(const CameraData &message) {
 
@@ -54,16 +108,16 @@ void TrackKLT::feed_new_camera(const CameraData &message) {
     std::lock_guard<std::mutex> lck(mtx_feeds.at(cam_id));
 
     // Histogram equalize
+    const cv::Mat &src = message.images.at(msg_id);
     cv::Mat img;
     if (histogram_method == HistogramMethod::HISTOGRAM) {
-      cv::equalizeHist(message.images.at(msg_id), img);
+      cv::equalizeHist(src, img);
     } else if (histogram_method == HistogramMethod::CLAHE) {
-      double eq_clip_limit = 3.0;
-      cv::Size eq_win_size = cv::Size(8, 8);
-      cv::Ptr<cv::CLAHE> clahe = cv::createCLAHE(eq_clip_limit, eq_win_size);
-      clahe->apply(message.images.at(msg_id), img);
+      if (!try_opencl_clahe(src, img)) {
+        cv::createCLAHE(clahe_clip_limit, clahe_grid)->apply(src, img);
+      }
     } else {
-      img = message.images.at(msg_id);
+      img = src;
     }
 
     // Extract image pyramid
