@@ -302,7 +302,10 @@ if(_build_live)
   add_library(vio_camera STATIC src/orbbec_camera.cpp)
   target_compile_options(vio_camera PRIVATE ${PURE_VIO_PERF_FLAGS})
   target_include_directories(vio_camera PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  target_link_libraries(vio_camera PUBLIC pure_depth_range OrbbecSDK)
+  # orbbec_camera.cpp 内部起 std::thread；glibc < 2.34（Debian 11）里 pthread_create 不在 libc，
+  # 必须显式带上 Threads::Threads，否则 camera_server / depth_range_probe 链接时报 DSO missing。
+  target_link_libraries(vio_camera PUBLIC pure_depth_range OrbbecSDK
+                                         Threads::Threads)
   target_include_directories(
     vio_camera PUBLIC "${_pure_uav_repo_root}/src/common"
   )
