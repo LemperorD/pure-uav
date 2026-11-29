@@ -2,6 +2,13 @@ set(TEST_OUTPUT_DIR ${CMAKE_SOURCE_DIR}/bin/test)
 
 add_executable(shm_write test_common/sw.cpp)
 add_executable(shm_read test_common/sr.cpp)
+# shm_open/shm_unlink 在 glibc < 2.34（Debian 11 / Ubuntu 20.04）里位于 librt，必须显式链接；
+# glibc 2.34+ 已并入 libc，多链 -lrt 也无害（librt 只剩空壳）。与 src/common/CMakeLists.txt
+# 里 pure_camera_ipc 的处理方式保持一致。
+if(UNIX AND NOT APPLE)
+  target_link_libraries(shm_write PRIVATE rt)
+  target_link_libraries(shm_read PRIVATE rt)
+endif()
 
 add_executable(test_camera test_driver/test_camera.cpp)
 target_include_directories(
