@@ -41,6 +41,7 @@ bash scripts/run_vio_live.sh --demo --debug # 手持演示 + 录制 + 参数快�
 在线默认使用 `config/camera.yaml` 的 640×480 配置。切换到 1920×1080 时，给脚本传入 `-- --camera-config config/camera_1920x1080.yaml`。
 在所选相机配置中调整帧率、深度开关或在线标定。在 `config/driver.yaml` 中修改 IMU 请求间隔。
 实时入口可分别用 `--camera-config` 和 `--driver-config` 指定其他配置文件；离线回放仍按数据集选择 `--config-dir`。
+对比飞行录制时，可用 `--zupt-off-window START END` 按解锁时间关闭零速更新。时间相对数据集第一帧图像，区间为 `[START, END)`，可重复指定。
 分析工具的 Python 依赖见 [requirements.txt](requirements.txt)；RViz 另需 ROS 2。
 使用直采曝光诊断时，将 `VIO_CALIBRATION_REPO` 指向 `calibration_for_vio` 的仓库根目录，并先停止相机服务。
 
