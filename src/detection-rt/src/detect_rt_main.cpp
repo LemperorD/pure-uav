@@ -26,6 +26,7 @@
 #include "detection_types.hpp"
 #include "camera_config.hpp"
 #include "detector_config.hpp"
+#include "mission_roi_channel.hpp"
 #include "mission_target_channel.hpp"
 #include "shm_color_frame.hpp"
 #include "target_bridge.hpp"
@@ -259,7 +260,7 @@ int runImage(const std::string& image_path, const RuntimeConfig& cfg, bool json,
     return 0;
 }
 
-int runCamera(const RuntimeConfig& cfg, const std::string& shm_name, int shm_timeout_ms, long frames, bool json, const std::string& dump_dir, const std::string& stream_dir, double stream_fps, int mission_target_fd) {
+int runCamera(const RuntimeConfig& cfg, const std::string& shm_name, int shm_timeout_ms, long frames, bool json, const std::string& dump_dir, const std::string& stream_dir, double stream_fps, int mission_target_fd, int mission_roi_fd) {
     ShmChannelReader reader;
     std::string error;
     if (!reader.open(shm_name, pure_uav::camera::ChannelType::color, shm_timeout_ms, &error)) {
@@ -277,6 +278,8 @@ int runCamera(const RuntimeConfig& cfg, const std::string& shm_name, int shm_tim
         reader.close();
         return 1;
     }
+    pure_uav::app::MissionRoiReceiver roi_receiver(mission_roi_fd);
+    std::fprintf(stderr, "[detect_rt] roi_channel=%s\n", mission_roi_fd >= 0 ? "enabled" : "disabled");
 
     long processed = 0;
     uint64_t total_boxes = 0;
@@ -300,6 +303,16 @@ int runCamera(const RuntimeConfig& cfg, const std::string& shm_name, int shm_tim
         uint64_t session = 0;
         uint64_t generation = 0;
         bool got_frame = reader.readLatest(meta, payload, session, generation);
+        pure_uav::app::MissionRoiPacket roi_packet;
+        const int64_t now_ns = pure_uav::camera::monotonicNs();
+        pure_uav::detection::RoiRect roi;
+        if (roi_receiver.latest(roi_packet, now_ns, 100'000'000LL) && roi_packet.valid != 0) {
+            roi.valid = true;
+            roi.x = roi_packet.x;
+            roi.y = roi_packet.y;
+            roi.w = roi_packet.w;
+            roi.h = roi_packet.h;
+        }
         if (got_frame) {
             if (session != last_session || generation != last_generation) {
                 // 相机服务重启/时间基切换：旧帧与旧检测结果一起作废。
@@ -316,7 +329,7 @@ int runCamera(const RuntimeConfig& cfg, const std::string& shm_name, int shm_tim
                     runtime.stop();
                     return 1;
                 }
-                runtime.submit(encoded);
+                runtime.submit(encoded, roi);
 
                 // DetectionRuntime 解码后不对外暴露 BGR；画框/推流需要自己解一份。
                 // 彩色通道已在服务端限频（默认 10 Hz），额外解码开销可控。
@@ -370,9 +383,9 @@ int runCamera(const RuntimeConfig& cfg, const std::string& shm_name, int shm_tim
             const auto stats = runtime.stats();
             std::fprintf(json ? stderr : stdout,
                          "[stats] submitted=%llu replaced=%llu rate_limited=%llu stale=%llu "
-                         "processed=%llu detected=%llu infer=%.2f ms last_error=%s\n",
+                         "processed=%llu detected=%llu infer=%.2f ms roi_frames=%llu roi_fallback=%llu last_error=%s\n",
                          static_cast<unsigned long long>(stats.submitted), static_cast<unsigned long long>(stats.replaced), static_cast<unsigned long long>(stats.rate_limited), static_cast<unsigned long long>(stats.stale), static_cast<unsigned long long>(stats.processed),
-                         static_cast<unsigned long long>(stats.detected), stats.last_infer_ms, stats.last_error.empty() ? "-" : stats.last_error.c_str());
+                         static_cast<unsigned long long>(stats.detected), stats.last_infer_ms, static_cast<unsigned long long>(stats.roi_frames), static_cast<unsigned long long>(stats.roi_fallback), stats.last_error.empty() ? "-" : stats.last_error.c_str());
             last_report = now;
         }
 
@@ -413,6 +426,7 @@ void usage() {
                  "                [--image FILE] [--frames N] [--json] [--dump-dir DIR]\n"
                  "                [--stream-dir DIR] [--stream-fps FPS]\n"
                  "                [--shm NAME] [--shm-timeout-ms N] [--verbose]\n"
+                 "                [--mission-target-fd FD] [--mission-roi-fd FD]\n"
                  "\n检测算法参数（model_path/imgsz/阈值/类别/限频/帧龄）唯一真源为\n"
                  "config/detector-rt.yaml，不提供对应命令行选项。\n"
                  "  --config FILE     指定配置文件路径（默认 config/detector-rt.yaml）\n"
@@ -437,6 +451,7 @@ int main(int argc, char** argv) {
     int shm_timeout_ms = 0;
     bool override_timeout = false;
     int mission_target_fd = -1;
+    int mission_roi_fd = -1;
     long frames = 0;
     double stream_fps = 20.0;
     bool json = false;
@@ -467,6 +482,15 @@ int main(int argc, char** argv) {
                 return 2;
             }
             mission_target_fd = static_cast<int>(fd);
+        } else if (arg == "--mission-roi-fd") {
+            const auto value = requireValue("--mission-roi-fd");
+            char* end = nullptr;
+            const long fd = std::strtol(value.c_str(), &end, 10);
+            if (end == value.c_str() || *end != '\0' || fd < 3 || fd > 1048576) {
+                std::fprintf(stderr, "[error] invalid mission ROI fd\n");
+                return 2;
+            }
+            mission_roi_fd = static_cast<int>(fd);
         } else if (arg == "--frames") {
             frames = std::atol(requireValue("--frames").c_str());
             frames = std::max<long>(frames, 0);
@@ -565,5 +589,5 @@ int main(int argc, char** argv) {
     if (!image_path.empty()) {
         return runImage(image_path, cfg, json, dump_dir, stream_dir);
     }
-    return runCamera(cfg, shm_name, shm_timeout_ms, frames, json, dump_dir, stream_dir, stream_fps, mission_target_fd);
+    return runCamera(cfg, shm_name, shm_timeout_ms, frames, json, dump_dir, stream_dir, stream_fps, mission_target_fd, mission_roi_fd);
 }

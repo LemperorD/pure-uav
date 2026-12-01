@@ -79,6 +79,23 @@ struct MissionConfig {
     double strike_north_m = 0.0;
     double strike_east_m = 0.0;
     double strike_altitude_m = 0.0;
+    // 机体/相机几何：用于把“板框在画面中的位置”换算成机体高度修正。
+    // x500 占位值；换成真机模型后按实际相机光心到机体装甲面的高度改。
+    double camera_height_above_body_m = 0.235;
+    // 相机光心相对机体中心/碰撞中心的三轴偏置（机体系 FRD：前/右/下）。
+    // x500 占位值；换成真机模型后按实际相机光心改。ROI 投影用这三个量。
+    double camera_forward_offset_m = 0.0;
+    double camera_lateral_offset_m = 0.0;
+    // 已知装甲板 ROI 的边长（像素）；0 表示关闭 ROI，检测回退全帧。
+    double roi_size_px = 0.0;
+    // 超过这个距离不再用 ROI（远处框太小，ROI 放大也救不回）。
+    double roi_max_range_m = 6.0;
+    // 相机横向安装偏置造成的像素偏置；相机光心在机体中心右侧为正，补偿取负。
+    double strike_align_u_offset_px = -7.0;
+    // 垂直像素误差 -> 高度修正量（m/px，每个控制拍）。
+    double strike_vertical_gain_m_per_px = 0.0003;
+    // 视觉高度修剪的绝对值上限（m）。
+    double strike_altitude_trim_limit_m = 0.10;
     // 末段沿板法向的压入速度；默认保持与 guidance 的 terminal_speed_mps 一致的 0.8 m/s。
     double strike_speed_mps = 0.8;
     // 搜索阶段原地偏航扫描：目标不在画面中心时，用小的 yaw_rate 转动；

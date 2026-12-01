@@ -196,6 +196,7 @@ struct DetectionRuntime::Impl {
     bool stopping = true, ready = false;
     std::atomic<bool> active{false};
     std::optional<EncodedColorFrame> pending;
+    RoiRect pending_roi;
     TargetSnapshot snapshot;
     Stats counters;
     uint64_t session = 0, generation = 0, epoch = 0, last_seq = 0;
@@ -224,6 +225,7 @@ struct DetectionRuntime::Impl {
                 uint64_t frame_epoch;
                 uint64_t frame_session;
                 uint64_t frame_generation;
+                RoiRect roi;
                 {
                     std::unique_lock<std::mutex> lock(mutex);
                     cv.wait(lock, [&] { return stopping || pending.has_value(); });
@@ -232,6 +234,7 @@ struct DetectionRuntime::Impl {
                     }
                     frame = std::move(*pending);
                     pending.reset();
+                    roi = pending_roi;
                     frame_epoch = epoch;
                     frame_session = session;
                     frame_generation = generation;
@@ -242,16 +245,39 @@ struct DetectionRuntime::Impl {
                     continue;
                 }
                 const cv::Mat bgr = decodeColorFrame(frame);
+                cv::Mat infer_bgr = bgr;
+                int roi_offset_x = 0, roi_offset_y = 0;
+                if (roi.valid && roi.x >= 0 && roi.y >= 0 && roi.w >= 32 && roi.h >= 32 && roi.x + roi.w <= bgr.cols && roi.y + roi.h <= bgr.rows) {
+                    infer_bgr = bgr(cv::Rect(roi.x, roi.y, roi.w, roi.h));
+                    roi_offset_x = roi.x;
+                    roi_offset_y = roi.y;
+                } else {
+                    if (roi.valid) {
+                        std::scoped_lock lock(mutex);
+                        ++counters.roi_fallback;
+                    }
+                    roi = RoiRect{};
+                }
                 FrameResult result{};
-                if (!backend->infer(bgr, result, error)) {
+                if (!backend->infer(infer_bgr, result, error)) {
                     throw std::runtime_error("Detection inference: " + error);
                 }
+                for (int index = 0; index < result.count; ++index) {
+                    result.boxes[index].x1 += static_cast<float>(roi_offset_x);
+                    result.boxes[index].x2 += static_cast<float>(roi_offset_x);
+                    result.boxes[index].y1 += static_cast<float>(roi_offset_y);
+                    result.boxes[index].y2 += static_cast<float>(roi_offset_y);
+                }
+                result.width = frame.width;
+                result.height = frame.height;
                 if (!validResult(result, config, frame.width, frame.height)) {
                     throw std::runtime_error("Detection backend returned invalid boxes or model classes");
                 }
-                // 先写图像尺寸，selectPrimary 的“合理框”过滤才能排除横贯画面的灯条。
-                result.width = frame.width;
-                result.height = frame.height;
+                if (roi.valid) {
+                    std::scoped_lock lock(mutex);
+                    ++counters.roi_frames;
+                }
+                // selectPrimary 的“合理框”过滤使用原图尺寸；框已回映射到原图。
                 selectPrimary(result, primary_track);
                 // 同一任务持有彩色及深度，推理延迟不会换成较新的深度。
                 const auto color_us = frame.host_ns > 0 ? static_cast<uint64_t>(frame.host_ns / 1000) : 0;
@@ -307,6 +333,7 @@ struct DetectionRuntime::Impl {
             std::scoped_lock lock(mutex);
             snapshot = {};
             pending.reset();
+            pending_roi = {};
             ready = true;
             stopping = true;
             active.store(false);
@@ -342,6 +369,7 @@ bool DetectionRuntime::start(std::string* error) {
         impl_->counters = {};
         impl_->snapshot = {};
         impl_->pending.reset();
+        impl_->pending_roi = {};
         impl_->last_seq = 0;
         impl_->last_capture_ns = impl_->last_admitted_ns = 0;
         impl_->cutoff_ns = steadyNs();
@@ -376,13 +404,14 @@ void DetectionRuntime::stop() {
         impl_->stopping = true;
         impl_->snapshot = {};
         impl_->pending.reset();
+        impl_->pending_roi = {};
     }
     impl_->cv.notify_all();
     if (impl_->worker.joinable()) {
         impl_->worker.join();
     }
 }
-bool DetectionRuntime::submit(const EncodedColorFrame& frame) noexcept {
+bool DetectionRuntime::submit(const EncodedColorFrame& frame, const RoiRect& roi) noexcept {
     try {
         std::unique_lock<std::mutex> lock(impl_->mutex);
         if (impl_->stopping || !impl_->active.load()) {
@@ -421,6 +450,7 @@ bool DetectionRuntime::submit(const EncodedColorFrame& frame) noexcept {
             ++impl_->counters.replaced;
         }
         impl_->pending = std::move(owned);
+        impl_->pending_roi = roi;
         ++impl_->counters.submitted;
         impl_->cv.notify_one();
         return true;
@@ -430,6 +460,7 @@ bool DetectionRuntime::submit(const EncodedColorFrame& frame) noexcept {
         impl_->stopping = true;
         impl_->snapshot = {};
         impl_->pending.reset();
+        impl_->pending_roi = {};
         impl_->cv.notify_all();
         return false;
     }
@@ -446,6 +477,7 @@ void DetectionRuntime::setEpoch(uint64_t session, uint64_t generation) {
     impl_->last_capture_ns = impl_->last_admitted_ns = 0;
     impl_->last_seq = 0;
     impl_->pending.reset();
+    impl_->pending_roi = {};
     impl_->snapshot = {};
 }
 bool DetectionRuntime::latest(TargetSnapshot& out, int64_t now_ns) const {

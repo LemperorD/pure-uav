@@ -41,6 +41,7 @@ class IGuidance : public IProduct {
     virtual void setVIO(std::shared_ptr<IVIO> vio) = 0;
     virtual const mission::RuntimeStatus& guide(bool return_requested, bool manual_takeover = false, bool strike_confirmed = false) = 0;
     virtual int targetPublisherFd() const = 0;
+    virtual int roiReceiverFd() const = 0;
 };
 
 class IDetectFactory {

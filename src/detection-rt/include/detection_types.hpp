@@ -8,6 +8,15 @@ namespace pure_uav::detection {
 
 constexpr int kMaxDetections = 300;
 
+/// 检测 ROI（原图像素坐标）。valid=false 时检测使用全帧。
+struct RoiRect {
+    bool valid = false;
+    int x = 0;
+    int y = 0;
+    int w = 0;
+    int h = 0;
+};
+
 /// 单个检测框（原图像素坐标）。
 struct DetectionBox {
     float x1, y1, x2, y2;

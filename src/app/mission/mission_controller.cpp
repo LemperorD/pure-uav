@@ -67,27 +67,19 @@ constexpr double kTargetMaxHeightPx = 140.0;
 constexpr double kTargetCenterGateUPx = 140.0;
 constexpr double kTargetCenterGateVPx = 120.0;
 constexpr double kTargetImageCenterVPx = 180.0;
-// 相机比机体装甲面高约 0.235 m；机体中心对准板中心时，板中心在画面下方。
-// v_target ≈ 180 + fy*h/range，fy≈510 px，2.0 m 时约 240 px。
-constexpr double kCameraHeightAboveBodyM = 0.235;
+// 相机比机体装甲面高多少由模型决定，已移到 MissionConfig；这里只保留图像中心。
 constexpr double kVerticalFyPx = 510.0;
 
-double targetVCenterPx(double range_m) {
+double targetVCenterPx(double range_m, double camera_height_above_body_m) {
     const double range = std::clamp(std::isfinite(range_m) && range_m > 0.1 ? range_m : 2.5, 1.0, 5.0);
-    return kTargetImageCenterVPx + kCameraHeightAboveBodyM * kVerticalFyPx / range;
+    return kTargetImageCenterVPx + camera_height_above_body_m * kVerticalFyPx / range;
 }
 // 搜索点视觉垂直对中门限：15 px（2.5 m 处约 5 cm），比对正段 4 px 宽。
 constexpr double kSearchVerticalDeadbandPx = 15.0;
 // 末段对正：3 px 死区、保持 0.25 s；2 s 内对不正就按已知法向压进去。
-// 相机装在机体右侧 0.03 m（base_link .12 .03 .242），光轴与机体 +X 平行但
-// 横向偏右；若把板框对到画面正中心，机体中心会偏左约 3 cm。这里让板框
-// 停在中心左侧约 7 px（2.5 m 处约 2.9 cm），把机体中心对到板中心。
-constexpr double kStrikeAlignTargetUOffsetPx = -7.0;
+// 相机横向偏置与像素偏置由 MissionConfig 给出（x500 占位机缩放后约 -3.28 px）。
 constexpr double kStrikeAlignDeadbandPx = 3.0;
 constexpr double kStrikeAlignVDeadbandPx = 4.0;
-// 垂直像素误差 -> 高度修正量；每拍 0.0003 m/px，30 Hz 下 10 px 约 0.09 m/s。
-constexpr double kStrikeVerticalGainMPerPx = 0.0003;
-constexpr double kStrikeAltitudeTrimLimitM = 0.10;
 constexpr double kStrikeAltitudeHoldGain = 0.5;     // 1/s：用 INS 高度误差补前飞下沉
 constexpr double kStrikeVerticalSpeedLimit = 0.08;  // m/s，NED 正向下
 constexpr double kRetreatClimbMps = 0.8;            // 后撤同时爬高，避开塔身再返航
@@ -124,11 +116,17 @@ MissionController::MissionController(MissionConfig config) : config_(config) {
     if (!std::isfinite(config.search_yaw_deadband_px) || config.search_yaw_deadband_px < 0.0 || config.search_yaw_deadband_px >= config.search_yaw_center_u_px || config.search_yaw_rate_rps > 1.0) {
         throw std::invalid_argument("mission: invalid search yaw deadband/rate");
     }
+    if (!std::isfinite(config.camera_height_above_body_m) || config.camera_height_above_body_m <= 0.0 || !std::isfinite(config.camera_forward_offset_m) || std::abs(config.camera_forward_offset_m) > 1.0 || !std::isfinite(config.camera_lateral_offset_m) || std::abs(config.camera_lateral_offset_m) > 1.0 ||
+        !std::isfinite(config.roi_size_px) || config.roi_size_px < 0.0 || config.roi_size_px > 640.0 || !std::isfinite(config.roi_max_range_m) || config.roi_max_range_m < 0.5 || !std::isfinite(config.strike_align_u_offset_px) ||
+        !std::isfinite(config.strike_vertical_gain_m_per_px) || config.strike_vertical_gain_m_per_px <= 0.0 || !std::isfinite(config.strike_altitude_trim_limit_m) || config.strike_altitude_trim_limit_m <= 0.0) {
+        throw std::invalid_argument("mission: invalid camera/visual alignment geometry");
+    }
     if (!std::isfinite(config.min_target_confidence) || config.min_target_confidence < 0.0 || config.min_target_confidence > 1.0 || config.target_class < -1 || config.target_confirm_frames == 0 || config.takeoff_height_m <= config.position_tolerance_m ||
         config.takeoff_height_m > std::numeric_limits<float>::max() / 4.0) {
         throw std::invalid_argument("mission: invalid target selection or takeoff tolerance");
     }
-    std::printf("[MISSION] cfg search=(%.3f,%.3f,alt=%.3f) takeoff=%.3f\n", config_.search_north_m, config_.search_east_m, config_.search_altitude_m, config_.takeoff_height_m);
+    std::printf("[MISSION] cfg search=(%.3f,%.3f,alt=%.3f) takeoff=%.3f camera_h=%.3f u_off=%.2f v_gain=%.6f trim=%.3f roi=%.0fpx\n", config_.search_north_m, config_.search_east_m, config_.search_altitude_m, config_.takeoff_height_m, config_.camera_height_above_body_m, config_.strike_align_u_offset_px,
+                config_.strike_vertical_gain_m_per_px, config_.strike_altitude_trim_limit_m, config_.roi_size_px);
 }
 
 void MissionController::reset() {
@@ -495,13 +493,13 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                     // 先在进场点原地把机头对正装甲板中心：只用到 u 像素误差，
                     // 不依赖飞控 yaw 口径，避免绝对航向偏差把机头带歪。
                     if (targetUsable(input)) {
-                        const double u_error_px = input.target.u_px - (config_.search_yaw_center_u_px + kStrikeAlignTargetUOffsetPx);
+                        const double u_error_px = input.target.u_px - (config_.search_yaw_center_u_px + config_.strike_align_u_offset_px);
                         const double range_for_v = input.target.has_range && std::isfinite(input.target.range_m) && input.target.range_m > 0.1 ? input.target.range_m : last_target_range_m_;
-                        const double v_error_px = input.target.v_px - targetVCenterPx(range_for_v);
+                        const double v_error_px = input.target.v_px - targetVCenterPx(range_for_v, config_.camera_height_above_body_m);
                         // 视觉垂直对中：目标在画面偏上说明机体偏低，需要爬高；
                         // NED z 正向下，所以 v_error 为负时减小高度目标。
                         if (std::abs(v_error_px) > kStrikeAlignVDeadbandPx) {
-                            visual_altitude_trim_m_ = std::clamp(visual_altitude_trim_m_ + kStrikeVerticalGainMPerPx * v_error_px, -kStrikeAltitudeTrimLimitM, kStrikeAltitudeTrimLimitM);
+                            visual_altitude_trim_m_ = std::clamp(visual_altitude_trim_m_ + config_.strike_vertical_gain_m_per_px * v_error_px, -config_.strike_altitude_trim_limit_m, config_.strike_altitude_trim_limit_m);
                         }
                         if (std::abs(u_error_px) <= kStrikeAlignDeadbandPx && std::abs(v_error_px) <= kStrikeAlignVDeadbandPx) {
                             if (strike_align_since_s_ < 0.0) {
@@ -621,7 +619,7 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                 hold.z += visual_altitude_trim_m_;
                 result.yaw_hold_ned = hold;
                 if (targetUsable(input)) {
-                    const double u_error_px = input.target.u_px - (config_.search_yaw_center_u_px + kStrikeAlignTargetUOffsetPx);
+                    const double u_error_px = input.target.u_px - (config_.search_yaw_center_u_px + config_.strike_align_u_offset_px);
                     if (std::abs(u_error_px) > kStrikeAlignDeadbandPx) {
                         const double rate = std::clamp(kStrikeAlignGainRpsPerPx * u_error_px, -config_.search_yaw_rate_rps, config_.search_yaw_rate_rps);
                         result.yaw_rate = static_cast<float>(rate);

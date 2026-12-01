@@ -23,20 +23,32 @@ mission:
   search_north_m: 2.463321
   search_east_m: 3.032323
   # 相对起飞点的高度：正值抬高，负值降低。
-  # search 只负责看见板，机体前表面中心还在板上方；strike 段再沿法向下压。
-  search_altitude_m: -0.394
+  # search 负责看见板；strike 沿板法向下压。0.30 m 过渡机按“机体碰撞中心
+  # 落在 plate_2 中心高度 1.480437 m”反算：home base_link 世界 z≈1.7724，
+  # 机体碰撞中心再高 0.0033 m，故相对高度约 -0.295 m。
+  search_altitude_m: -0.295
   # 红方 plate_2 真实前表面中心相对起飞点的 NED 偏移：
   # 世界 (2.958178, 3.643151) - 起飞点 (-1.100,-1.100) => 北 4.743151 / 东 4.058178。
   strike_north_m: 4.743151
   strike_east_m: 4.058178
-  # 目标是让 x500 **机体前表面中心**落在板中心高度 1.480437。
-  # x500 base_link 比模型原点高 0.24 m，机体碰撞盒中心再高 0.007 m；
-  # 因此模型原点目标高度 = 1.480437 - 0.24 - 0.007 = 1.233437。
-  # 相对起飞点世界高度约 1.66 m，向下 0.43 m；home NED z≈0.03，故取 -0.43。
-  # 这只是“允许继续下降”的目标；机体前表面碰到板中心时会先接触。
-  strike_altitude_m: -0.394
+  # 目标是让缩放后机体的碰撞盒中心落在板中心高度 1.480437。
+  # x500 原始 base_link 比模型原点高 0.24 m、碰撞中心再高 0.007 m；
+  # 0.468187 缩放后分别为 0.112365 m / 0.003277 m。
+  strike_altitude_m: -0.295
   # 末段沿板法向的压入速度，保持原 0.8 m/s，不靠提速换冲量。
   strike_speed_mps: 0.8
+  # 0.30 m 过渡机的相机/对正几何：由 rm_field_sim/models/x500_rm_scale.json
+  # 的相机光心 (0.06195, 0, 0.12209) 反算；换真机模型后必须按实测重填。
+  camera_height_above_body_m: 0.1188
+  camera_forward_offset_m: 0.06195
+  camera_lateral_offset_m: 0.0
+  # 已知装甲板 ROI：任务用世界位姿把板中心投到画面，检测只在这个方形内跑 YOLO。
+  # 200 px 是上一轮离线验证的工作点（ROI 200 任意框 78.3%，全帧 39.1%）。
+  roi_size_px: 200.0
+  roi_max_range_m: 6.0
+  strike_align_u_offset_px: -3.28
+  strike_vertical_gain_m_per_px: 0.000140
+  strike_altitude_trim_limit_m: 0.047
   # 搜索段原地小 yaw 扫描：目标在画面里但不在中心时按像素误差转；完全看不到时来回扫。
   # 0.25 rad/s ≈ 14°/s；死区 35 px，回正时会自然减速。
   search_yaw_rate_rps: 0.25

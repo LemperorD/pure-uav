@@ -73,6 +73,7 @@ const RuntimeStatus& MissionRuntime::tick(const RuntimeSignals& signals) {
     }
     input.guidance_ready = guidance_ != nullptr && guidance_->ready();
     input.preflight_ready = input.preflight_ready && feedback.supported && signals.navigation_ready;
+    last_input_ = input;
     if (!signals.navigation_ready) {
         input.ins.has_position = false;
     }

@@ -84,7 +84,23 @@ class FakeVio final : public IVIO {
 
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--factory-detector-child") {
-        return argc == 4 && std::string(argv[2]) == "--mission-target-fd" && fcntl(std::stoi(argv[3]), F_GETFD) >= 0 ? 0 : 3;
+        bool target_fd_ok = false;
+        bool roi_fd_ok = false;
+        for (int i = 2; i + 1 < argc; i += 2) {
+            const std::string option = argv[i];
+            const int fd = std::stoi(argv[i + 1]);
+            if (fcntl(fd, F_GETFD) < 0) {
+                return 3;
+            }
+            if (option == "--mission-target-fd") {
+                target_fd_ok = true;
+            } else if (option == "--mission-roi-fd") {
+                roi_fd_ok = true;
+            } else {
+                return 3;
+            }
+        }
+        return target_fd_ok && roi_fd_ok ? 0 : 3;
     }
     try {
         Communicator comm;

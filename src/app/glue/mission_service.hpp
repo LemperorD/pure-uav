@@ -4,6 +4,7 @@
 #include "glue/guidance_session.hpp"
 #include "glue/mission_ports.hpp"
 #include "glue/target_adapter.hpp"
+#include "mission_roi_channel.hpp"
 #include "mission_target_channel.hpp"
 #include "startup/preflight_config.hpp"
 
@@ -16,17 +17,22 @@ class MissionService {
     MissionService(IVIO& vio, Communicator& comm, mission::RuntimeConfig config, GuidanceAppParams guidance, CameraCalibration camera, PreflightConfig preflight, int heartbeat_max_age_ms, int navigation_max_age_ms, bool detection_enabled);
     ~MissionService();
     int targetPublisherFd() const;
+    int roiReceiverFd() const;
     const mission::RuntimeStatus& tick(bool return_requested, bool manual_takeover = false, bool strike_confirmed = false);
     void stop();
     bool guidanceReady() const;
 
   private:
+    void publishRoi(std::int64_t now_ns);
+
     IVIO& vio_;
     Communicator& comm_;
     mission::RuntimeConfig config_;
     int navigation_max_age_ms_;
     MissionTargetChannel channel_;
+    MissionRoiChannel roi_channel_;
     MissionTargetPacket target_;
+    guidance::flight::GuidanceCameraModel camera_model_;
     TargetAdapter target_adapter_;
     MavlinkMissionPort flight_;
     MissionGuidanceRunner guidance_;

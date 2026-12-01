@@ -29,7 +29,8 @@ struct DetectionProcessOptions {
     int stop_timeout_ms = 3000;
     int poll_interval_ms = 500;
     int stop_signal = SIGTERM;
-    int target_publish_fd = -1;  // 父进程持有；仅此 fd 在检测 exec 时保留。
+    int target_publish_fd = -1;  // 父进程持有；检测进程写目标包
+    int roi_command_fd = -1;     // 父进程持有；检测进程读 ROI 包
 };
 
 enum class SuperviseStatus {
@@ -204,6 +205,9 @@ class DetectionProcess {
             const std::string library_path = onnx_dir + (existing != nullptr && existing[0] != '\0' ? ":" + std::string(existing) : std::string());
             setenv("LD_LIBRARY_PATH", library_path.c_str(), 1);
             if (options_.target_publish_fd >= 0 && fcntl(options_.target_publish_fd, F_SETFD, 0) < 0) {
+                _exit(127);
+            }
+            if (options_.roi_command_fd >= 0 && fcntl(options_.roi_command_fd, F_SETFD, 0) < 0) {
                 _exit(127);
             }
             execv(options_.executable.c_str(), argv.data());

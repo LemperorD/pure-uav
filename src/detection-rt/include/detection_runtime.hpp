@@ -54,6 +54,8 @@ class DetectionRuntime {
         uint64_t invalidated = 0;
         uint64_t processed = 0;
         uint64_t detected = 0;
+        uint64_t roi_frames = 0;
+        uint64_t roi_fallback = 0;
         double last_infer_ms = 0;
         std::string last_error;
     };
@@ -64,7 +66,8 @@ class DetectionRuntime {
     DetectionRuntime& operator=(const DetectionRuntime&) = delete;
     bool start(std::string* error);
     void stop();
-    bool submit(const EncodedColorFrame& frame) noexcept;
+    // roi.valid=true 时只在 ROI 内推理，框坐标会回映射到原图；否则全帧。
+    bool submit(const EncodedColorFrame& frame, const RoiRect& roi = RoiRect{}) noexcept;
     void setEpoch(uint64_t session, uint64_t generation);
     bool latest(TargetSnapshot& out, int64_t now_ns) const;
     bool running() const;

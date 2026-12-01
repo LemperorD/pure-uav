@@ -1,16 +1,24 @@
 #include "glue/mission_service.hpp"
 
+#include <cstdio>
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <stdexcept>
 #include <utility>
 
 #include "pose_gate.hpp"
+#include "quat.hpp"
 
 namespace pure_uav::app {
 MissionService::MissionService(IVIO& vio, Communicator& comm, mission::RuntimeConfig config, GuidanceAppParams guidance, CameraCalibration camera, PreflightConfig preflight, int heartbeat_max_age_ms, int navigation_max_age_ms, bool detection_enabled)
-    : vio_(vio), comm_(comm), config_(config), navigation_max_age_ms_(navigation_max_age_ms), target_adapter_(std::move(camera)), flight_(comm, config.mission.pose_max_age_s, heartbeat_max_age_ms, preflight), guidance_(std::move(guidance)), runtime_(config, flight_, &guidance_) {
+    : vio_(vio), comm_(comm), config_(config), navigation_max_age_ms_(navigation_max_age_ms), camera_model_(guidance.loop.cam), target_adapter_(std::move(camera)), flight_(comm, config.mission.pose_max_age_s, heartbeat_max_age_ms, preflight),
+      guidance_(std::move(guidance)), runtime_(config, flight_, &guidance_) {
     if (detection_enabled && !channel_.open()) {
         throw std::runtime_error("cannot open mission target channel");
+    }
+    if (detection_enabled && !roi_channel_.open()) {
+        throw std::runtime_error("cannot open mission ROI channel");
     }
 }
 MissionService::~MissionService() {
@@ -19,11 +27,79 @@ MissionService::~MissionService() {
 int MissionService::targetPublisherFd() const {
     return channel_.publisherFd();
 }
+int MissionService::roiReceiverFd() const {
+    return roi_channel_.receiverFd();
+}
 bool MissionService::guidanceReady() const {
     return guidance_.ready();
 }
 void MissionService::stop() {
     runtime_.stop();
+}
+void MissionService::publishRoi(std::int64_t now_ns) {
+    if (roi_channel_.publisherFd() < 0) {
+        return;
+    }
+    MissionRoiPacket packet;
+    packet.stamp_ns = now_ns;
+    static std::int64_t last_roi_log_ns = 0;
+    auto logInvalid = [&](const char* reason) {
+        if (now_ns - last_roi_log_ns >= 2'000'000'000LL) {
+            last_roi_log_ns = now_ns;
+            std::fprintf(stderr, "[ROI] invalid: %s\n", reason);
+        }
+    };
+    auto publishInvalid = [&](const char* reason) {
+        packet.valid = 0;
+        roi_channel_.publish(packet);
+        logInvalid(reason);
+    };
+
+    const auto& input = runtime_.lastInput();
+    if (config_.mission.roi_size_px <= 0.0 || !camera_model_.valid() || camera_model_.width <= 0 || camera_model_.height <= 0 || !runtime_.hasHome() || !input.ins.has_position || !input.ins.has_attitude) {
+        publishInvalid("config/camera/home/ins");
+        return;
+    }
+    const Vec3 home = runtime_.homeNed();
+    const Vec3 target{home.x + config_.mission.strike_north_m, home.y + config_.mission.strike_east_m, home.z + config_.mission.strike_altitude_m};
+    // 相机光心在机体系 FRD 的安装偏置：前、右、上（FRD 的 z 向下，所以高度取负）。
+    const Vec3 camera_offset_body{config_.mission.camera_forward_offset_m, config_.mission.camera_lateral_offset_m, -config_.mission.camera_height_above_body_m};
+    const Vec3 camera_ned = input.ins.p + quat_rotate_vec(input.ins.q, camera_offset_body);
+    const Vec3 target_from_camera_ned = target - camera_ned;
+    const double range = norm(target_from_camera_ned);
+    if (!(range > 0.15) || range > config_.mission.roi_max_range_m) {
+        publishInvalid("range");
+        return;
+    }
+    const Vec3 target_from_camera_body = quat_rotate_vec_inv(input.ins.q, target_from_camera_ned);
+    const double* R = camera_model_.R_body_cam;
+    // R_body_cam 是 cam→body；这里要 body→cam，所以用转置。
+    const Vec3 target_from_camera_cam{R[0] * target_from_camera_body.x + R[3] * target_from_camera_body.y + R[6] * target_from_camera_body.z,
+                                      R[1] * target_from_camera_body.x + R[4] * target_from_camera_body.y + R[7] * target_from_camera_body.z,
+                                      R[2] * target_from_camera_body.x + R[5] * target_from_camera_body.y + R[8] * target_from_camera_body.z};
+    if (!(target_from_camera_cam.z > 0.10) || !std::isfinite(target_from_camera_cam.x) || !std::isfinite(target_from_camera_cam.y)) {
+        publishInvalid("behind camera");
+        return;
+    }
+    const double u = camera_model_.fx * target_from_camera_cam.x / target_from_camera_cam.z + camera_model_.cx;
+    const double v = camera_model_.fy * target_from_camera_cam.y / target_from_camera_cam.z + camera_model_.cy;
+    if (!std::isfinite(u) || !std::isfinite(v) || u < 0.0 || v < 0.0 || u >= camera_model_.width || v >= camera_model_.height) {
+        publishInvalid("outside image");
+        return;
+    }
+    const int size = static_cast<int>(std::lround(config_.mission.roi_size_px));
+    if (size < 64 || size > camera_model_.width || size > camera_model_.height) {
+        publishInvalid("roi size");
+        return;
+    }
+    const int x = std::clamp(static_cast<int>(std::lround(u)) - size / 2, 0, camera_model_.width - size);
+    const int y = std::clamp(static_cast<int>(std::lround(v)) - size / 2, 0, camera_model_.height - size);
+    packet.valid = 1;
+    packet.x = x;
+    packet.y = y;
+    packet.w = size;
+    packet.h = size;
+    roi_channel_.publish(packet);
 }
 const mission::RuntimeStatus& MissionService::tick(bool return_requested, bool manual_takeover, bool strike_confirmed) {
     // 持锁到 Runtime 最终发送，VIO 重建不能越过本拍的检查和串口写。
@@ -73,6 +149,8 @@ const mission::RuntimeStatus& MissionService::tick(bool return_requested, bool m
             signals.target_time_s = static_cast<double>(target_.captured_ns) * 1e-9;
         }
     }
-    return runtime_.tick(signals);
+    const auto& result = runtime_.tick(signals);
+    publishRoi(now_ns);
+    return result;
 }
 }  // namespace pure_uav::app

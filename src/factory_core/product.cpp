@@ -93,6 +93,12 @@ int PNGuidance::targetPublisherFd() const {
     }
     return service_->targetPublisherFd();
 }
+int PNGuidance::roiReceiverFd() const {
+    if (!initialized()) {
+        throw std::logic_error("initialize guidance before creating the ROI channel");
+    }
+    return service_->roiReceiverFd();
+}
 
 YoloProcessDetector::YoloProcessDetector(DetectionProductConfig config) : options_(std::move(config.options)) {
 }
@@ -137,6 +143,9 @@ void YoloProcessDetector::init() {
         process.target_publish_fd = guidance_->targetPublisherFd();
         process.arguments.emplace_back("--mission-target-fd");
         process.arguments.push_back(std::to_string(process.target_publish_fd));
+        process.roi_command_fd = guidance_->roiReceiverFd();
+        process.arguments.emplace_back("--mission-roi-fd");
+        process.arguments.push_back(std::to_string(process.roi_command_fd));
     }
     auto supervisor = std::make_unique<DetectionSupervisor>(std::move(process));
     std::string error;

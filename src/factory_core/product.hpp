@@ -53,6 +53,7 @@ class PNGuidance final : public IGuidance {
     bool initialized() const override;
     const mission::RuntimeStatus& guide(bool return_requested, bool manual_takeover = false, bool strike_confirmed = false) override;
     int targetPublisherFd() const override;
+    int roiReceiverFd() const override;
 
   private:
     GuidanceProductConfig config_;

@@ -75,6 +75,16 @@ class MissionRuntime {
     // 停止只有释放控制权；无后台线程或排队命令。调用后 tick 不会恢复发送。
     void stop();
     [[nodiscard]] const RuntimeStatus& status() const;
+    // 最近一拍交给状态机的输入；ROI 先验需要当前机体系位姿，不能只看 status 的位置。
+    [[nodiscard]] const MissionInput& lastInput() const {
+        return last_input_;
+    }
+    [[nodiscard]] bool hasHome() const {
+        return controller_.hasHome();
+    }
+    [[nodiscard]] Vec3 homeNed() const {
+        return controller_.homeNed();
+    }
 
   private:
     void fail(MissionReason reason, double now_s);
@@ -90,6 +100,7 @@ class MissionRuntime {
     double last_sent_s_ = -1.0;
     double last_now_s_ = 0.0;
     bool stopped_ = false;
+    MissionInput last_input_{};
 };
 
 }  // namespace pure_uav::app::mission

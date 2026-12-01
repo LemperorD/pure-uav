@@ -31,17 +31,17 @@ void waitFor(Predicate predicate, const char* reason) {
     }
     check(predicate(), reason);
 }
-EncodedColorFrame makeFrame(uint64_t seq, unsigned char value = 10) {
+EncodedColorFrame makeFrame(uint64_t seq, unsigned char value = 10, int width = 16, int height = 16) {
     EncodedColorFrame frame;
-    frame.width = 16;
-    frame.height = 16;
+    frame.width = width;
+    frame.height = height;
     frame.encoding = ColorEncoding::bgr;
-    frame.bytes = cv::Mat(1, 16 * 16 * 3, CV_8UC1, cv::Scalar(value));
+    frame.bytes = cv::Mat(1, width * height * 3, CV_8UC1, cv::Scalar(value));
     frame.host_ns = nowNs();
     frame.seq = seq;
     frame.device_us = 7000;
     frame.depth_device_us = 7000;
-    frame.depth_mm = cv::Mat(16, 16, CV_16UC1, cv::Scalar(2000));
+    frame.depth_mm = cv::Mat(height, width, CV_16UC1, cv::Scalar(2000));
     return frame;
 }
 DepthRangeCalibration rangeCalibration() {
@@ -163,6 +163,22 @@ int main() {
         check(runtime.latest(target, target.captured_host_ns + 500000000LL), "inclusive age boundary");
         const auto captured = target.captured_host_ns;
         check(!runtime.latest(target, captured + 500000001LL) && !target.result.present, "expired target must be cleared");
+        auto roiState = std::make_shared<EngineState>();
+        DetectionRuntime roiRuntime(config, std::make_unique<TestBackend>(roiState), rangeCalibration());
+        check(roiRuntime.start(&error), "ROI runtime start");
+        RoiRect roi;
+        roi.valid = true;
+        roi.x = 32;
+        roi.y = 16;
+        roi.w = 64;
+        roi.h = 64;
+        check(roiRuntime.submit(makeFrame(1, 42, 128, 96), roi), "ROI frame submitted");
+        waitFor([&] { return roiRuntime.stats().processed == 1; }, "ROI result");
+        check(roiRuntime.stats().roi_frames == 1, "ROI crop was not counted");
+        TargetSnapshot roiTarget;
+        check(roiRuntime.latest(roiTarget, nowNs()), "ROI target snapshot");
+        check(roiTarget.result.u_px == 5 + roi.x && roiTarget.result.v_px == 6 + roi.y && roiTarget.result.w_px == 6, "ROI box was not remapped to full-frame coordinates");
+        roiRuntime.stop();
         const auto duplicate = makeFrame(1);
         check(!runtime.submit(duplicate), "duplicate frame accepted");
         frame = makeFrame(2);
