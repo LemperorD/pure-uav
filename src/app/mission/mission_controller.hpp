@@ -2,6 +2,8 @@
 
 #include "mission/mission_types.hpp"
 
+#include <array>
+
 namespace pure_uav::app::mission {
 
 // 单线程调用；tick 不阻塞、不发 MAVLink、不读取设备、不分配内存。
@@ -49,9 +51,14 @@ class MissionController {
     double last_request_s_ = -1.0;
     double last_target_s_ = -1.0;
     double last_target_range_m_ = 0.0;
+    double last_target_seen_s_ = -1.0;
+    double last_target_u_px_ = 0.0;
     double pose_invalid_since_s_ = -1.0;
     std::uint64_t last_target_boot_us_ = 0;
     unsigned confirmed_frames_ = 0;
+    static constexpr unsigned kConfirmHitCapacity = 16;
+    std::array<double, kConfirmHitCapacity> confirm_hit_times_s_{};
+    unsigned confirm_hit_count_ = 0;
     bool have_home_ = false;
     bool strike_confirmed_ = false;
     bool strike_attempted_ = false;
