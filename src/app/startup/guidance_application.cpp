@@ -290,6 +290,9 @@ bool apply_key(const std::string& key, const std::string& raw, GuidanceAppParams
         }
         return true;
     }
+    if (key == "guidance.terminal_speed_mps") {
+        return dbl(&p->terminal_speed_mps, "浮点数 (m/s)");
+    }
     if (key == "loop.loop_hz") {
         return integer(&p->loop.loop_hz, "整数 (Hz)");
     }
@@ -674,6 +677,10 @@ GuidanceParamResult guidance_validate_params(const GuidanceAppParams& p) {
     if (!e.empty()) {
         return GuidanceParamResult::fail(e);
     }
+    e = check_range("guidance.terminal_speed_mps", p.terminal_speed_mps, 0.0, 5.0, false, false);
+    if (!e.empty()) {
+        return GuidanceParamResult::fail(e);
+    }
 
     if (p.loop.loop_hz < 1 || p.loop.loop_hz > 1000) {
         char buf[128];
@@ -760,6 +767,7 @@ std::string guidance_params_to_string(const GuidanceAppParams& p) {
     os << "guidance.freeze_criterion: " << freeze_name(p.guidance.freeze_criterion) << "\n";
     os << "guidance.t_go_freeze: " << p.guidance.t_go_freeze << "\n";
     os << "guidance.R_freeze: " << p.guidance.R_freeze << "\n";
+    os << "guidance.terminal_speed_mps: " << p.terminal_speed_mps << "\n";
     os << "guidance.los_rate_source: " << los_name(p.guidance.los_rate_source) << "\n";
     os << "loop.loop_hz: " << p.loop.loop_hz << "\n";
     os << "loop.max_sample_age_s: " << p.loop.max_sample_age_s << "\n";

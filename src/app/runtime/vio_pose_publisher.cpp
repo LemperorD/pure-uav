@@ -1,6 +1,7 @@
 #include "runtime/vio_pose_publisher.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 
 #include "live_timing.hpp"
@@ -17,7 +18,7 @@ int64_t nowNs() {
 // 公共主循环里 VIO 的一拍：取受保护快照 -> 门控 -> 填质量/重置计数 -> 经同一个
 // Communicator 发送。IMU/图像的喂数由 VioRuntime 内部线程按数据到达处理，这里不 feed。
 // 返回 false 表示 VIO 工作线程已停止，上层应结束本拍并退出。
-bool publishVioPose(IVIO& vio, Communicator& comm, bool send, int max_age_ms, VioPosePublishState& publish_state) {
+bool publishVioPose(IVIO& vio, Communicator& comm, bool send, bool yaw_only, int max_age_ms, VioPosePublishState& publish_state) {
     if (!vio.running()) {
         return false;
     }
@@ -56,6 +57,14 @@ bool publishVioPose(IVIO& vio, Communicator& comm, bool send, int max_age_ms, Vi
     pose.reset_counter = odometryResetCounter(static_cast<uint64_t>(snapshot.rebuilds));
     pose.pos_sigma_m = snapshot.pos_sigma_m;
     pose.vel_sigma_mps = snapshot.vel_sigma_mps;
+    if (yaw_only) {
+        // PX4 默认 EKF2_EV_CTRL 会融合 ODOMETRY 的位置；VIO 位置漂移会把 EKF
+        // 带偏。仿真里位置交给 Gazebo GPS，只保留姿态/yaw。
+        pose.x = pose.y = pose.z = std::nanf("");
+        pose.vx = pose.vy = pose.vz = std::nanf("");
+        pose.pos_sigma_m = -1.0F;
+        pose.vel_sigma_mps = -1.0F;
+    }
     // Communicator 在实际写入前会再复核会话，会话变化不会越过这次发送。
     if (comm.pushVisionPoseForSession(pose, publish_state.session)) {
         publish_state.last_sent_us = pose.timestamp_us;  // 只有发送成功才推进去重
@@ -104,9 +113,8 @@ void logAppStatus(const Communicator& comm, const IVIO& vio, const CameraService
         "blocked(stale/duplicate/lost/timebase/session/disconnected)=%llu/%llu/%llu/%llu/%llu/%llu "
         "frames=%llu dropped=%llu imu_dropped=%llu camera_dropped=%llu poses=%llu resets=%llu "
         "capture_age_ms=%.1f overruns=%llu error=%s\n",
-        pos_buf, vio_out_hz, stats.imu_hz, cam_hz,
-        static_cast<int>(comm.isConnected()), comm.getAutopilotNameCn(), comm.getFlightModeNameCn(), static_cast<unsigned long long>(publish_state.session), static_cast<unsigned long long>(publish_state.generation), stats.imu_hz, toString(static_cast<VioHealthState>(snapshot.health)),
-        snapshot.features, stats.zupt_enabled ? 1 : 0, static_cast<unsigned long long>(publish_state.sent), static_cast<unsigned long long>(publish_state.send_errors), static_cast<unsigned long long>(publish_state.would_send),
+        pos_buf, vio_out_hz, stats.imu_hz, cam_hz, static_cast<int>(comm.isConnected()), comm.getAutopilotNameCn(), comm.getFlightModeNameCn(), static_cast<unsigned long long>(publish_state.session), static_cast<unsigned long long>(publish_state.generation), stats.imu_hz,
+        toString(static_cast<VioHealthState>(snapshot.health)), snapshot.features, stats.zupt_enabled ? 1 : 0, static_cast<unsigned long long>(publish_state.sent), static_cast<unsigned long long>(publish_state.send_errors), static_cast<unsigned long long>(publish_state.would_send),
         static_cast<unsigned long long>(blocked[static_cast<size_t>(PoseGateReason::stale)]), static_cast<unsigned long long>(blocked[static_cast<size_t>(PoseGateReason::duplicate)]), static_cast<unsigned long long>(blocked[static_cast<size_t>(PoseGateReason::lost)]),
         static_cast<unsigned long long>(blocked[static_cast<size_t>(PoseGateReason::timebase)]), static_cast<unsigned long long>(blocked[static_cast<size_t>(PoseGateReason::session)]), static_cast<unsigned long long>(blocked[static_cast<size_t>(PoseGateReason::disconnected)]),
         static_cast<unsigned long long>(stats.frames_fed), static_cast<unsigned long long>(stats.frames_dropped), static_cast<unsigned long long>(stats.imu_dropped), static_cast<unsigned long long>(camera.dropped()), static_cast<unsigned long long>(stats.poses),

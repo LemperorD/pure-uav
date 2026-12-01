@@ -1,0 +1,32 @@
+# 仿真相机配置：Gazebo OakD-Lite 640x360，彩色/深度内参由 sim_640x360 标定给出。
+camera:
+  width: 640
+  height: 360
+  fps: 30
+  use_depth: true
+  vio_config_dir: src/vio/config/sim_640x360
+  aggregate_mode: 0
+  auto_exposure: false
+  exposure: 100
+  gain: 30
+  white_balance: 4600
+  warmup_frames: 5
+  auto_tune_exposure: false
+  retune_interval_s: 2.0
+  tune_expected_rate_dps: 100
+  tune_blur_budget_px: 3.0
+  tune_max_exposure_ms: 15.0
+  tune_max_gain: 64
+  tune_allow_dark: false
+
+channels:
+  vio_name: /pure_uav_camera_vio
+  color_name: /pure_uav_camera_color
+  slots: 3
+  vio_slot_bytes: 8388608
+  color_slot_bytes: 8388608
+  color_max_hz: 10
+  ready_timeout_ms: 15000
+
+runtime:
+  status_period_s: 1.0

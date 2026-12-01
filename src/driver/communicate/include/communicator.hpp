@@ -53,6 +53,8 @@ class Communicator {
     bool requestOffboardForSession(uint64_t expected_session);
     bool requestArmForSession(uint64_t expected_session);
     bool requestLandForSession(uint64_t expected_session);
+    // 搜索段原地 yaw：位置保持 hold_ned，只给 yaw_rate；不与 GuidanceCmd 共用 type_mask。
+    bool sendYawRateForSession(float hold_x, float hold_y, float hold_z, float yaw_rate_rps, uint64_t expected_session);
     bool getLandedState(LandedState& out, int max_age_ms = 2000) const;
     bool pushGuidanceCmd(const GuidanceCmd& c);                                                // 发制导期望状态（Offboard）
     bool sendTakeoff(float altitude_m, int timeout_ms = 1000, uint8_t* result = nullptr);      // 起飞（NAV_TAKEOFF）  高度m

@@ -54,7 +54,7 @@ mission::FlightFeedback MavlinkMissionPort::feedback(double now_s) {
     const int position_limit_ms = std::max(pose_max_age_ms_, preflight_.config().local_position_max_age_ms);
     const bool attitude_ok = comm_.getAttitude(attitude, attitude_limit_ms, &attitude_ns);
     const bool position_ok = comm_.getLocalPosition(position, position_limit_ms, &position_ns);
-    if (attitude_ok && position_ok && makeGuidanceIns(attitude, position, 0.05, input.ins)) {
+    if (attitude_ok && position_ok && makeGuidanceIns(attitude, position, 0.25, input.ins)) {
         if (input.ins.boot_us > pose_boot_us_) {
             pose_boot_us_ = input.ins.boot_us;
             pose_time_s_ = static_cast<double>(std::min(attitude_ns, position_ns)) * 1e-9;
@@ -111,6 +111,10 @@ bool MavlinkMissionPort::send(const GuidanceCmd& command, std::uint64_t session)
     return comm_.pushGuidanceCmdForSession(command, session);
 }
 
+bool MavlinkMissionPort::sendYawRate(float yaw_rate_rps, const Vec3& hold_ned, std::uint64_t session) {
+    return comm_.sendYawRateForSession(hold_ned.x, hold_ned.y, hold_ned.z, yaw_rate_rps, session);
+}
+
 bool MavlinkMissionPort::request(mission::FlightRequest request, std::uint64_t session) {
     switch (request) {
         case mission::FlightRequest::kOffboard:
@@ -143,6 +147,9 @@ bool MissionGuidanceRunner::reset() {
     ins_.delivered_us = 0;
     target_.value = {};
     target_.delivered_us = 0;
+    terminal_commit_ = false;
+    last_terminal_cmd_.reset();
+    last_terminal_cmd_s_ = -1.0;
     loop_.emplace(params_.guidance, params_.loop, ins_, target_, sink_);
     if (!loop_->init()) {
         loop_.reset();
@@ -150,6 +157,14 @@ bool MissionGuidanceRunner::reset() {
     }
     log_.event("strike-reset");
     return true;
+}
+
+void MissionGuidanceRunner::setTerminalCommit(bool active) {
+    terminal_commit_ = active;
+    if (!active) {
+        last_terminal_cmd_.reset();
+        last_terminal_cmd_s_ = -1.0;
+    }
 }
 
 std::optional<GuidanceCmd> MissionGuidanceRunner::step(const mission::MissionInput& input) {
@@ -163,7 +178,30 @@ std::optional<GuidanceCmd> MissionGuidanceRunner::step(const mission::MissionInp
     // 先把这一拍交给日志（内部自检开关、重复帧、抽稀），再做接受/拒绝判断。
     log_.record(output, params_.guidance, loop_->stats());
     if (status != flight::GuidanceLoopStatus::kOk || !output.valid || output.health != flight::GuidanceInputHealth::kOk) {
+        // 已经贴到装甲板时，相机可能因为距离过近/视场裁切而丢框；
+        // 末段短暂沿用最后一条有效速度指令，不要立刻退回搜索点。
+        if (terminal_commit_ && last_terminal_cmd_ && input.now_s >= last_terminal_cmd_s_ && input.now_s - last_terminal_cmd_s_ <= 5.0) {
+            return last_terminal_cmd_;
+        }
         return std::nullopt;
+    }
+    if (params_.terminal_speed_mps > 0.0 && norm(output.los_hat_ned) > 1e-6) {
+        // PPN 的 a=N(ω×v_M) 在悬停 v_M≈0 时恒为零，不能靠它从悬停起飞撞板。
+        // 末段改为沿当前视线速度闭环：PX4 速度环会同时把高度保持住，
+        // 避免加速度模式零 z 指令导致的缓降/擦地。los_hat_ned 已是 NED 单位矢量。
+        const Vec3 los = output.los_hat_ned / norm(output.los_hat_ned);
+        GuidanceCmd cmd;
+        cmd.mode = GuidanceMode::VELOCITY;
+        cmd.vx = static_cast<float>(los.x * params_.terminal_speed_mps);
+        cmd.vy = static_cast<float>(los.y * params_.terminal_speed_mps);
+        // 撞击段必须保持高度：目标框中心可能落在装甲下方的底座上，
+        // 若照 los.z 给 vz，无人机会被“目标在下方”带着一路俯冲擦地。
+        cmd.vz = 0.0F;
+        if (terminal_commit_) {
+            last_terminal_cmd_ = cmd;
+            last_terminal_cmd_s_ = input.now_s;
+        }
+        return cmd;
     }
     return makeGuidanceCmd(output);
 }

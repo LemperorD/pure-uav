@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <string>
@@ -194,6 +195,14 @@ class DetectionProcess {
         if (child == 0) {
             // 自成进程组，避免终端信号同时投递给父子进程造成重复处理。
             setpgid(0, 0);
+            // 终端若 source 过 ROS，LD_LIBRARY_PATH 会优先命中 ROS 自带的旧版 onnxruntime。
+            // 把仓库自带推理库放到最前，保证 detect_rt 与编译期依赖一致。
+            const size_t slash = options_.executable.find_last_of('/');
+            const std::string bin_dir = slash == std::string::npos ? std::string(".") : options_.executable.substr(0, slash);
+            const std::string onnx_dir = bin_dir + "/../src/detection-rt/third_party/onnxruntime/lib/x86_64";
+            const char* existing = std::getenv("LD_LIBRARY_PATH");
+            const std::string library_path = onnx_dir + (existing != nullptr && existing[0] != '\0' ? ":" + std::string(existing) : std::string());
+            setenv("LD_LIBRARY_PATH", library_path.c_str(), 1);
             if (options_.target_publish_fd >= 0 && fcntl(options_.target_publish_fd, F_SETFD, 0) < 0) {
                 _exit(127);
             }

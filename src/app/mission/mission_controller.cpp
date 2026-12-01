@@ -1,6 +1,8 @@
 #include "mission/mission_controller.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <stdexcept>
 
@@ -20,7 +22,7 @@ bool terminal(MissionState state) {
 }
 
 bool airborneStage(MissionState state) {
-    return state == MissionState::kTakeoff || state == MissionState::kSearch || state == MissionState::kStrike || state == MissionState::kReturnHome;
+    return state == MissionState::kTakeoff || state == MissionState::kCruise || state == MissionState::kSearch || state == MissionState::kStrike || state == MissionState::kReturnHome;
 }
 
 GuidanceCmd positionCommand(const Vec3& position) {
@@ -32,20 +34,101 @@ GuidanceCmd positionCommand(const Vec3& position) {
     return command;
 }
 
+GuidanceCmd velocityCommand(const Vec3& velocity) {
+    GuidanceCmd command;
+    command.mode = GuidanceMode::VELOCITY;
+    command.vx = static_cast<float>(velocity.x);
+    command.vy = static_cast<float>(velocity.y);
+    command.vz = static_cast<float>(velocity.z);
+    return command;
+}
+
+GuidanceCmd positionVelocityCommand(const Vec3& position, const Vec3& velocity) {
+    GuidanceCmd command;
+    command.mode = GuidanceMode::POS_WITH_VEL_FEEDFORWARD;
+    command.x = static_cast<float>(position.x);
+    command.y = static_cast<float>(position.y);
+    command.z = static_cast<float>(position.z);
+    command.vx = static_cast<float>(velocity.x);
+    command.vy = static_cast<float>(velocity.y);
+    command.vz = static_cast<float>(velocity.z);
+    return command;
+}
+
+// 仿真里 x500 的机体前表面在质心前方约 0.177 m；末段用视觉把机头对正板法向，
+// 然后沿已知法向压进去，接触点才会落在板中心，而不是放大代理的上沿。
+constexpr double kTargetMinAspect = 0.35;
+constexpr double kTargetMaxAspect = 2.60;
+constexpr double kTargetMinWidthPx = 6.0;
+constexpr double kTargetMaxWidthPx = 180.0;
+constexpr double kTargetMinHeightPx = 5.0;
+constexpr double kTargetMaxHeightPx = 140.0;
+// 确认/末段只接受画面中央附近的目标框；远处右侧的红色灯带/竖框会被挡掉。
+constexpr double kTargetCenterGateUPx = 140.0;
+constexpr double kTargetCenterGateVPx = 120.0;
+constexpr double kTargetImageCenterVPx = 180.0;
+// 相机比机体装甲面高约 0.235 m；机体中心对准板中心时，板中心在画面下方。
+// v_target ≈ 180 + fy*h/range，fy≈510 px，2.0 m 时约 240 px。
+constexpr double kCameraHeightAboveBodyM = 0.235;
+constexpr double kVerticalFyPx = 510.0;
+
+double targetVCenterPx(double range_m) {
+    const double range = std::clamp(std::isfinite(range_m) && range_m > 0.1 ? range_m : 2.5, 1.0, 5.0);
+    return kTargetImageCenterVPx + kCameraHeightAboveBodyM * kVerticalFyPx / range;
+}
+// 搜索点视觉垂直对中门限：15 px（2.5 m 处约 5 cm），比对正段 4 px 宽。
+constexpr double kSearchVerticalDeadbandPx = 15.0;
+// 末段对正：3 px 死区、保持 0.25 s；2 s 内对不正就按已知法向压进去。
+// 相机装在机体右侧 0.03 m（base_link .12 .03 .242），光轴与机体 +X 平行但
+// 横向偏右；若把板框对到画面正中心，机体中心会偏左约 3 cm。这里让板框
+// 停在中心左侧约 7 px（2.5 m 处约 2.9 cm），把机体中心对到板中心。
+constexpr double kStrikeAlignTargetUOffsetPx = -7.0;
+constexpr double kStrikeAlignDeadbandPx = 3.0;
+constexpr double kStrikeAlignVDeadbandPx = 4.0;
+// 垂直像素误差 -> 高度修正量；每拍 0.0003 m/px，30 Hz 下 10 px 约 0.09 m/s。
+constexpr double kStrikeVerticalGainMPerPx = 0.0003;
+constexpr double kStrikeAltitudeTrimLimitM = 0.10;
+constexpr double kStrikeAltitudeHoldGain = 0.5;     // 1/s：用 INS 高度误差补前飞下沉
+constexpr double kStrikeVerticalSpeedLimit = 0.08;  // m/s，NED 正向下
+constexpr double kRetreatClimbMps = 0.8;            // 后撤同时爬高，避开塔身再返航
+constexpr double kStrikeAlignHoldS = 0.25;
+constexpr double kStrikeAlignTimeoutS = 2.0;
+constexpr double kStrikeAlignGainRpsPerPx = 0.006;
+
 }  // namespace
 
 MissionController::MissionController(MissionConfig config) : config_(config) {
-    const double positive[] = {config.takeoff_height_m, config.position_tolerance_m, config.settled_speed_mps, config.settle_time_s,    config.pose_max_age_s,   config.target_max_age_s,  config.target_lost_timeout_s, config.preflight_timeout_s,
-                               config.setup_timeout_s,  config.takeoff_timeout_s,    config.search_timeout_s,  config.strike_timeout_s, config.return_timeout_s, config.landing_timeout_s, config.mission_timeout_s,     config.request_retry_s};
+    const double positive[] = {config.takeoff_height_m,    config.position_tolerance_m, config.settled_speed_mps,  config.settle_time_s,     config.pose_max_age_s,     config.target_max_age_s, config.target_lost_timeout_s,
+                               config.preflight_timeout_s, config.setup_timeout_s,      config.takeoff_timeout_s,  config.search_timeout_s,  config.strike_timeout_s,   config.return_timeout_s, config.landing_timeout_s,
+                               config.mission_timeout_s,   config.request_retry_s,      config.retreat_distance_m, config.retreat_speed_mps, config.target_max_range_m, config.cruise_timeout_s, config.strike_speed_mps};
     for (double value : positive) {
         if (!std::isfinite(value) || value <= 0.0) {
             throw std::invalid_argument("mission: distances, speeds and durations must be finite and positive");
         }
     }
+    if (!std::isfinite(config.search_north_m) || !std::isfinite(config.search_east_m) || !std::isfinite(config.search_altitude_m) || config.search_altitude_m < -config.takeoff_height_m || config.search_altitude_m > config.takeoff_height_m) {
+        throw std::invalid_argument("mission: invalid auxiliary search waypoint");
+    }
+    if (!std::isfinite(config.strike_north_m) || !std::isfinite(config.strike_east_m) || !std::isfinite(config.strike_altitude_m) || config.strike_altitude_m < -config.takeoff_height_m || config.strike_altitude_m > config.takeoff_height_m) {
+        throw std::invalid_argument("mission: invalid strike waypoint");
+    }
+    if (!std::isfinite(config.impact_hold_s) || config.impact_hold_s < 0.0) {
+        throw std::invalid_argument("mission: invalid impact hold duration");
+    }
+    const double positive_yaw[] = {config.search_yaw_rate_rps, config.search_yaw_gain_rps_per_px, config.search_yaw_center_u_px, config.search_yaw_sweep_rad};
+    for (double value : positive_yaw) {
+        if (!std::isfinite(value) || value <= 0.0) {
+            throw std::invalid_argument("mission: invalid search yaw scan parameters");
+        }
+    }
+    if (!std::isfinite(config.search_yaw_deadband_px) || config.search_yaw_deadband_px < 0.0 || config.search_yaw_deadband_px >= config.search_yaw_center_u_px || config.search_yaw_rate_rps > 1.0) {
+        throw std::invalid_argument("mission: invalid search yaw deadband/rate");
+    }
     if (!std::isfinite(config.min_target_confidence) || config.min_target_confidence < 0.0 || config.min_target_confidence > 1.0 || config.target_class < -1 || config.target_confirm_frames == 0 || config.takeoff_height_m <= config.position_tolerance_m ||
         config.takeoff_height_m > std::numeric_limits<float>::max() / 4.0) {
         throw std::invalid_argument("mission: invalid target selection or takeoff tolerance");
     }
+    std::printf("[MISSION] cfg search=(%.3f,%.3f,alt=%.3f) takeoff=%.3f\n", config_.search_north_m, config_.search_east_m, config_.search_altitude_m, config_.takeoff_height_m);
 }
 
 void MissionController::reset() {
@@ -65,9 +148,19 @@ void MissionController::enter(MissionState state, double now_s) {
     last_request_s_ = -1.0;
     confirmed_frames_ = 0;
     holding_after_loss_ = false;
+    if (state == MissionState::kStrike) {
+        strike_attempted_ = true;
+        strike_aligned_ = false;
+        strike_align_since_s_ = -1.0;
+    }
     if (state == MissionState::kSearch) {
+        visual_altitude_trim_m_ = 0.0;
         last_target_boot_us_ = 0;
         last_target_s_ = -1.0;
+        yaw_scan_last_s_ = -1.0;
+        yaw_scan_accum_rad_ = 0.0;
+        yaw_scan_active_ = false;
+        yaw_rate_cmd_rps_ = 0.0;
     }
 }
 
@@ -78,6 +171,7 @@ void MissionController::abort(MissionReason reason, double now_s) {
 
 void MissionController::returnHome(MissionReason reason, const MissionInput& input) {
     reason_ = reason;
+    return_ned_ = takeoff_ned_;
     // 起飞尚未离地就取消时，不再发送升高到返航点的指令。
     enter(input.landed ? MissionState::kLanding : MissionState::kReturnHome, input.now_s);
 }
@@ -98,10 +192,30 @@ bool MissionController::poseUsable(const MissionInput& input) const {
     return std::isfinite(q_norm2) && std::abs(q_norm2 - 1.0) <= 0.05;
 }
 
+bool MissionController::targetGeometryOk(const guidance::flight::GuidanceTargetSample& target) const {
+    if (!std::isfinite(target.w_px) || !std::isfinite(target.h_px) || target.w_px <= 0.0 || target.h_px <= 0.0) {
+        return false;
+    }
+    if (target.w_px < kTargetMinWidthPx || target.w_px > kTargetMaxWidthPx || target.h_px < kTargetMinHeightPx || target.h_px > kTargetMaxHeightPx) {
+        return false;
+    }
+    const double aspect = target.w_px / target.h_px;
+    return aspect >= kTargetMinAspect && aspect <= kTargetMaxAspect;
+}
+
 bool MissionController::targetUsable(const MissionInput& input) const {
     const auto& target = input.target;
-    return fresh(input.now_s, input.target_time_s, config_.target_max_age_s) && target.boot_us > 0 && target.present && std::isfinite(target.conf) && target.conf >= config_.min_target_confidence && target.conf <= 1.0 && (config_.target_class < 0 || target.class_id == config_.target_class) &&
-           std::isfinite(target.u_px) && std::isfinite(target.v_px) && target.has_range && std::isfinite(target.range_m) && target.range_m > 0.0;
+    if (!(fresh(input.now_s, input.target_time_s, config_.target_max_age_s) && target.boot_us > 0 && target.present && std::isfinite(target.conf) && target.conf >= config_.min_target_confidence && target.conf <= 1.0 && (config_.target_class < 0 || target.class_id == config_.target_class) &&
+          std::isfinite(target.u_px) && std::isfinite(target.v_px) && target.has_range && std::isfinite(target.range_m) && target.range_m > 0.0 && target.range_m <= config_.target_max_range_m)) {
+        return false;
+    }
+    if (!targetGeometryOk(target)) {
+        return false;
+    }
+    if (std::abs(target.u_px - config_.search_yaw_center_u_px) > kTargetCenterGateUPx || std::abs(target.v_px - kTargetImageCenterVPx) > kTargetCenterGateVPx) {
+        return false;
+    }
+    return true;
 }
 
 bool MissionController::settled(const MissionInput& input, const Vec3& destination) {
@@ -157,11 +271,25 @@ MissionOutput MissionController::tick(const MissionInput& input) {
         } else if (input.command_failed) {
             abort(MissionReason::kCommandFailed, input.now_s);
         } else if (state_ != MissionState::kLanding && !poseUsable(input)) {
-            abort(MissionReason::kPoseInvalid, input.now_s);
+            // 起飞/巡航初始阶段 VIO 常有 1~2 s 冷启动抖动；给 4 s 恢复窗口，
+            // 一直不恢复才放弃，避免偶发启动抖动直接把整轮任务判死。
+            if (pose_invalid_since_s_ < 0.0) {
+                pose_invalid_since_s_ = input.now_s;
+            }
+            // 末段撞板只有 1~2 s，姿态/位置时间戳偶尔会因 DDS 抖动被判 stale；
+            // 此时已经贴近目标，继续按最后一条有效指令压进去，不能把撞板窗口掐断。
+            const bool post_strike_return = strike_confirmed_ && (state_ == MissionState::kReturnHome || state_ == MissionState::kLanding);
+            const bool pose_recovery_grace = input.now_s - pose_invalid_since_s_ < 4.0;
+            if (state_ != MissionState::kStrike && !post_strike_return && !pose_recovery_grace) {
+                abort(MissionReason::kPoseInvalid, input.now_s);
+            }
         } else if ((airborneStage(state_) && !input.armed) || (state_ == MissionState::kOffboard && input.armed)) {
             abort(MissionReason::kUnexpectedDisarm, input.now_s);
         } else if ((airborneStage(state_) || state_ == MissionState::kArming) && !input.offboard) {
             abort(MissionReason::kOffboardLost, input.now_s);
+        }
+        if (poseUsable(input)) {
+            pose_invalid_since_s_ = -1.0;
         }
         if (terminal(state_)) {
             return output(input, previous);
@@ -183,6 +311,30 @@ MissionOutput MissionController::tick(const MissionInput& input) {
         }
         return output(input, previous);
     }
+    if (input.strike_confirmed && state_ != MissionState::kStrike && state_ != MissionState::kLanding && airborneStage(state_)) {
+        if (state_ == MissionState::kReturnHome && strike_attempted_) {
+            // Strike 超时/目标丢失后刚进入返航才收到 turret 接触：仍算同一次视觉撞击。
+            strike_confirmed_ = true;
+            reason_ = MissionReason::kNone;
+            // 不在这里提前返回，让 ReturnHome 本拍继续执行后撤/位置闭环。
+        } else if (strike_attempted_ && state_ == MissionState::kSearch) {
+            // 已经进入过视觉 Strike，只是撞板确认比“目标丢失”晚到一点。
+            // 这仍是同一次视觉制导撞击，不能把它降级成 early_contact。
+            strike_confirmed_ = true;
+            reason_ = MissionReason::kNone;
+            return_ned_ = takeoff_ned_;
+            retreat_mode_ = false;
+            enter(MissionState::kReturnHome, input.now_s);
+            return output(input, previous);
+        } else if (state_ == MissionState::kReturnHome) {
+            // 早接触已经进入返航，重复的接触事件不再重置返航计时。
+        } else {
+            // 还没进入 Strike 就接触目标，说明搜索/巡航段已经撞上，不是视觉撞板。
+            // 立即回起飞点，避免继续扫描叠加损伤；只有 turret contact watcher 会写主文件。
+            returnHome(MissionReason::kEarlyContact, input);
+            return output(input, previous);
+        }
+    }
 
     const double elapsed_s = input.now_s - entered_s_;
     switch (state_) {
@@ -191,7 +343,31 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                 home_ned_ = input.ins.p;
                 takeoff_ned_ = home_ned_;
                 takeoff_ned_.z -= config_.takeoff_height_m;
-                search_ned_ = takeoff_ned_;
+                const double approach_altitude_m = config_.search_altitude_m == 0.0 ? config_.takeoff_height_m : config_.search_altitude_m;
+                search_ned_ = home_ned_;
+                search_ned_.x += config_.search_north_m;
+                search_ned_.y += config_.search_east_m;
+                search_ned_.z = home_ned_.z - approach_altitude_m;
+                const double strike_altitude_m = config_.strike_altitude_m == 0.0 ? approach_altitude_m : config_.strike_altitude_m;
+                strike_ned_ = home_ned_;
+                strike_ned_.x += config_.strike_north_m;
+                strike_ned_.y += config_.strike_east_m;
+                strike_ned_.z = home_ned_.z - strike_altitude_m;
+                const Vec3 push_dir = strike_ned_ - search_ned_;
+                const double push_norm = norm(Vec3{push_dir.x, push_dir.y, 0.0});
+                strike_push_ned_ = strike_ned_;
+                strike_dir_ned_ = Vec3{};
+                if (push_norm > 1e-6) {
+                    strike_dir_ned_ = Vec3{push_dir.x / push_norm, push_dir.y / push_norm, 0.0};
+                    // 沿板法向多推 0.02 m：刚好压住板面，又不至于撞穿板后顶到塔身。
+                    strike_push_ned_.x += strike_dir_ned_.x * 0.02;
+                    strike_push_ned_.y += strike_dir_ned_.y * 0.02;
+                }
+                // 先在同一点位爬高巡航，再垂直下降到搜索高度，避免低空斜穿场地。
+                cruise_ned_ = search_ned_;
+                cruise_ned_.z = takeoff_ned_.z;
+                return_ned_ = takeoff_ned_;
+                std::printf("[MISSION] home=(%.2f,%.2f,%.2f) takeoff_z=%.2f search_z=%.2f\n", home_ned_.x, home_ned_.y, home_ned_.z, takeoff_ned_.z, search_ned_.z);
                 have_home_ = true;
                 enter(MissionState::kOffboard, input.now_s);
             } else if (elapsed_s >= config_.preflight_timeout_s) {
@@ -214,13 +390,59 @@ MissionOutput MissionController::tick(const MissionInput& input) {
             break;
         case MissionState::kTakeoff:
             if (!input.landed && settled(input, takeoff_ned_)) {
-                enter(MissionState::kSearch, input.now_s);
+                if (norm(cruise_ned_ - takeoff_ned_) > 0.05) {
+                    enter(MissionState::kCruise, input.now_s);
+                } else {
+                    enter(MissionState::kSearch, input.now_s);
+                }
             } else if (elapsed_s >= config_.takeoff_timeout_s) {
                 returnHome(MissionReason::kStageTimeout, input);
             }
             break;
-        case MissionState::kSearch:
-            if (!targetUsable(input) || !input.guidance_ready) {
+        case MissionState::kCruise:
+            if (settled(input, cruise_ned_)) {
+                enter(MissionState::kSearch, input.now_s);
+            } else if (elapsed_s >= config_.cruise_timeout_s) {
+                returnHome(MissionReason::kStageTimeout, input);
+            }
+            break;
+        case MissionState::kSearch: {
+            // 目标在高空巡航段就可能被看到；必须先降到进场点并稳定，才允许确认撞板，
+            // 否则会从巡航高度直接切 Strike，飞过前哨站顶部后才下沉。
+            const double arrival_tolerance = std::max(config_.position_tolerance_m, 0.35);
+            const bool at_search_point = norm(input.ins.p - search_ned_) <= arrival_tolerance && norm(input.ins.v) <= config_.settled_speed_mps && std::abs(input.ins.v.z) <= 0.03;
+            const bool target_seen = fresh(input.now_s, input.target_time_s, config_.target_max_age_s) && input.target.present && std::isfinite(input.target.u_px) && std::isfinite(input.target.v_px) && std::isfinite(input.target.conf) && input.target.conf >= config_.min_target_confidence &&
+                                     input.target.conf <= 1.0 && (config_.target_class < 0 || input.target.class_id == config_.target_class) && targetGeometryOk(input.target);
+            const bool target_centered = targetUsable(input) && std::abs(input.target.u_px - config_.search_yaw_center_u_px) <= config_.search_yaw_deadband_px;
+            yaw_scan_active_ = false;
+            yaw_rate_cmd_rps_ = 0.0;
+            if (at_search_point) {
+                const double dt = yaw_scan_last_s_ >= 0.0 ? std::max(0.0, std::min(input.now_s - yaw_scan_last_s_, 0.2)) : 0.0;
+                yaw_scan_last_s_ = input.now_s;
+                if (target_seen) {
+                    const double error_px = input.target.u_px - config_.search_yaw_center_u_px;
+                    yaw_scan_dir_ = error_px >= 0.0 ? 1.0 : -1.0;
+                    if (std::abs(error_px) > config_.search_yaw_deadband_px) {
+                        yaw_rate_cmd_rps_ = std::clamp(config_.search_yaw_gain_rps_per_px * error_px, -config_.search_yaw_rate_rps, config_.search_yaw_rate_rps);
+                        yaw_scan_active_ = true;
+                    } else {
+                        yaw_scan_accum_rad_ = 0.0;
+                    }
+                } else {
+                    // 没有检测到目标时原地来回扫；每次扫到 ±sweep 就反向。
+                    yaw_scan_accum_rad_ += yaw_scan_dir_ * config_.search_yaw_rate_rps * dt;
+                    if (std::abs(yaw_scan_accum_rad_) >= config_.search_yaw_sweep_rad) {
+                        yaw_scan_dir_ = -yaw_scan_dir_;
+                        yaw_scan_accum_rad_ = 0.0;
+                    }
+                    yaw_rate_cmd_rps_ = yaw_scan_dir_ * config_.search_yaw_rate_rps;
+                    yaw_scan_active_ = true;
+                }
+            } else {
+                yaw_scan_last_s_ = -1.0;
+                yaw_scan_accum_rad_ = 0.0;
+            }
+            if (!at_search_point || !targetUsable(input) || !target_centered || !input.guidance_ready) {
                 confirmed_frames_ = 0;
             } else if (input.target.boot_us > last_target_boot_us_ && input.target_time_s >= last_target_s_) {
                 if (last_target_s_ >= 0.0 && input.target_time_s - last_target_s_ > config_.target_max_age_s) {
@@ -234,30 +456,89 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                 confirmed_frames_ = 0;
             }
             if (confirmed_frames_ >= config_.target_confirm_frames) {
+                if (input.target.has_range && std::isfinite(input.target.range_m) && input.target.range_m > 0.0) {
+                    last_target_range_m_ = input.target.range_m;
+                }
                 enter(MissionState::kStrike, input.now_s);
             } else if (elapsed_s >= config_.search_timeout_s) {
                 returnHome(MissionReason::kSearchTimeout, input);
             }
             break;
+        }
         case MissionState::kStrike:
             if (input.strike_confirmed) {
                 strike_confirmed_ = true;
-                returnHome(MissionReason::kNone, input);
+                // 撞后不停桨：短时速度指令沿进场反方向后撤，随后回起飞点再降落。
+                // return_ned_ 固定为起飞点，不能取撞后 EKF 位置，否则接触漂移会把返航点带偏。
+                return_ned_ = takeoff_ned_;
+                Vec3 away = home_ned_ - search_ned_;
+                away.z = 0.0;
+                const double away_norm = norm(away);
+                retreat_dir_ = Vec3{};
+                if (away_norm > 1e-6) {
+                    retreat_dir_ = away / away_norm;
+                }
+                retreat_mode_ = true;
+                reason_ = MissionReason::kNone;
+                enter(MissionState::kReturnHome, input.now_s);
             } else if (elapsed_s >= config_.strike_timeout_s) {
                 returnHome(MissionReason::kStrikeTimeout, input);
             } else {
-                if (targetUsable(input) && input.guidance_ready && input.target.boot_us > last_target_boot_us_ && input.target_time_s >= last_target_s_) {
+                if (targetUsable(input) && input.target.boot_us > last_target_boot_us_ && input.target_time_s >= last_target_s_) {
                     last_target_boot_us_ = input.target.boot_us;
                     last_target_s_ = input.target_time_s;
+                    if (input.target.has_range && std::isfinite(input.target.range_m) && input.target.range_m > 0.0) {
+                        last_target_range_m_ = input.target.range_m;
+                    }
+                }
+                if (!strike_aligned_) {
+                    // 先在进场点原地把机头对正装甲板中心：只用到 u 像素误差，
+                    // 不依赖飞控 yaw 口径，避免绝对航向偏差把机头带歪。
+                    if (targetUsable(input)) {
+                        const double u_error_px = input.target.u_px - (config_.search_yaw_center_u_px + kStrikeAlignTargetUOffsetPx);
+                        const double range_for_v = input.target.has_range && std::isfinite(input.target.range_m) && input.target.range_m > 0.1 ? input.target.range_m : last_target_range_m_;
+                        const double v_error_px = input.target.v_px - targetVCenterPx(range_for_v);
+                        // 视觉垂直对中：目标在画面偏上说明机体偏低，需要爬高；
+                        // NED z 正向下，所以 v_error 为负时减小高度目标。
+                        if (std::abs(v_error_px) > kStrikeAlignVDeadbandPx) {
+                            visual_altitude_trim_m_ = std::clamp(visual_altitude_trim_m_ + kStrikeVerticalGainMPerPx * v_error_px, -kStrikeAltitudeTrimLimitM, kStrikeAltitudeTrimLimitM);
+                        }
+                        if (std::abs(u_error_px) <= kStrikeAlignDeadbandPx && std::abs(v_error_px) <= kStrikeAlignVDeadbandPx) {
+                            if (strike_align_since_s_ < 0.0) {
+                                strike_align_since_s_ = input.now_s;
+                            }
+                            if (input.now_s - strike_align_since_s_ >= kStrikeAlignHoldS) {
+                                strike_aligned_ = true;
+                            }
+                        } else {
+                            strike_align_since_s_ = -1.0;
+                        }
+                    } else {
+                        strike_align_since_s_ = -1.0;
+                    }
+                    if (!strike_aligned_ && input.now_s - entered_s_ >= kStrikeAlignTimeoutS) {
+                        // 目标在进场点丢框时不无限等；几何法向已知，按已知法向压进去。
+                        strike_aligned_ = true;
+                    }
                 }
                 if (input.now_s - last_target_s_ >= config_.target_lost_timeout_s) {
-                    search_ned_ = input.ins.p;
-                    enter(MissionState::kSearch, input.now_s);
+                    // 近距末段（测距 <3 m）相机可能因为目标占满/越出视场而丢框，
+                    // 此时不退回搜索点，继续沿已知板法向压入。
+                    if (!(last_target_range_m_ > 0.0 && last_target_range_m_ < 3.0)) {
+                        enter(MissionState::kSearch, input.now_s);
+                    }
                 }
             }
             break;
         case MissionState::kReturnHome:
-            if (settled(input, takeoff_ned_)) {
+            if (retreat_mode_) {
+                const double retreat_time_s = config_.impact_hold_s + config_.retreat_distance_m / config_.retreat_speed_mps;
+                if (elapsed_s >= retreat_time_s) {
+                    // 后撤结束不等于返航结束：继续飞回 return_ned_（起飞点），
+                    // 由下一拍的 settled(return_ned_) 再切降落。
+                    retreat_mode_ = false;
+                }
+            } else if (settled(input, return_ned_)) {
                 enter(MissionState::kLanding, input.now_s);
             } else if (elapsed_s >= config_.return_timeout_s) {
                 // 不能一直飞向无法到达的返航点：切飞控自主降落。
@@ -300,31 +581,86 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
             }
             break;
         case MissionState::kTakeoff:
-        case MissionState::kReturnHome:
             result.setpoint = positionCommand(takeoff_ned_);
             break;
+        case MissionState::kCruise:
+            result.setpoint = positionCommand(cruise_ned_);
+            break;
+        case MissionState::kReturnHome:
+            if (retreat_mode_) {
+                if (input.now_s - entered_s_ < config_.impact_hold_s) {
+                    // 撞板后先零速保持，给 Gazebo 物理反弹留出可见时间；
+                    // 立即给后撤速度会把反弹过程覆盖掉。
+                    result.setpoint = velocityCommand(Vec3{});
+                } else {
+                    result.setpoint = velocityCommand(Vec3{retreat_dir_.x * config_.retreat_speed_mps, retreat_dir_.y * config_.retreat_speed_mps, -kRetreatClimbMps});
+                }
+            } else {
+                result.setpoint = positionCommand(return_ned_);
+            }
+            break;
         case MissionState::kSearch:
-            result.setpoint = positionCommand(search_ned_);
+            if (yaw_scan_active_) {
+                // 原地保持搜索点，仅下发小 yaw_rate；不能用“当前位置”作为保持点，
+                // 否则搜索段被风吹偏后会边转边漂进前哨站。
+                Vec3 hold = search_ned_;
+                hold.z += visual_altitude_trim_m_;
+                result.yaw_rate = static_cast<float>(yaw_rate_cmd_rps_);
+                result.yaw_hold_ned = hold;
+            } else {
+                Vec3 hold = search_ned_;
+                hold.z += visual_altitude_trim_m_;
+                result.setpoint = positionCommand(hold);
+            }
             break;
         case MissionState::kStrike:
             result.reset_guidance = result.state_changed;
-            if (targetUsable(input) && input.guidance_ready && input.target.boot_us >= last_target_boot_us_ && input.target_time_s >= last_target_s_) {
-                result.run_guidance = true;
+            if (!strike_aligned_) {
+                // 对正阶段保持进场点，只用到 u/v 像素误差转机头/修高度；不前进，避免边转边蹭。
+                Vec3 hold = search_ned_;
+                hold.z += visual_altitude_trim_m_;
+                result.yaw_hold_ned = hold;
+                if (targetUsable(input)) {
+                    const double u_error_px = input.target.u_px - (config_.search_yaw_center_u_px + kStrikeAlignTargetUOffsetPx);
+                    if (std::abs(u_error_px) > kStrikeAlignDeadbandPx) {
+                        const double rate = std::clamp(kStrikeAlignGainRpsPerPx * u_error_px, -config_.search_yaw_rate_rps, config_.search_yaw_rate_rps);
+                        result.yaw_rate = static_cast<float>(rate);
+                    } else {
+                        result.yaw_rate = 0.0F;
+                    }
+                } else {
+                    result.yaw_rate = 0.0F;
+                }
                 holding_after_loss_ = false;
             } else {
-                if (!holding_after_loss_) {
-                    loss_hold_ned_ = input.ins.p;
-                    holding_after_loss_ = true;
+                // 机头/高度已对正板面中心：位置目标压进板面 0.02 m，同时给 0.8 m/s 法向前馈。
+                // 位置环负责高度/横向，前馈保证接触瞬间仍有速度，冲量不被末端减速吃掉。
+                Vec3 push = strike_push_ned_;
+                push.z += visual_altitude_trim_m_;
+                // 前飞时 0.8 m/s 会产生低头/下沉，单靠位置环会低 5~10 cm。
+                // 用 INS 高度误差给一个垂直速度前馈：当前低于目标 -> 向上（NED 负）。
+                const double vz_hold = std::clamp(-kStrikeAltitudeHoldGain * (input.ins.p.z - push.z), -kStrikeVerticalSpeedLimit, kStrikeVerticalSpeedLimit);
+                result.setpoint = positionVelocityCommand(push, Vec3{strike_dir_ned_.x * config_.strike_speed_mps, strike_dir_ned_.y * config_.strike_speed_mps, vz_hold});
+                holding_after_loss_ = false;
+            }
+            break;
+        case MissionState::kLanding: {
+            // 先在起飞点正上方保持 XY 垂直下降，贴近平台后再把控制权交给飞控。
+            // 直接 kLand 会让 PX4 在当前位置自由下降，窄起飞台上容易被风吹偏/弹飞。
+            Vec3 landing_ned = home_ned_;
+            landing_ned.z = home_ned_.z + 0.08;
+            const double over_home = std::hypot(input.ins.p.x - home_ned_.x, input.ins.p.y - home_ned_.y);
+            const double altitude_above_home = home_ned_.z - input.ins.p.z;
+            const bool ready_to_land = over_home <= 0.18 && altitude_above_home <= 0.30;
+            if (ready_to_land) {
+                if (input.armed && requestDue(input.now_s)) {
+                    result.request = FlightRequest::kLand;
                 }
-                result.setpoint = positionCommand(loss_hold_ned_);
+            } else {
+                result.setpoint = positionCommand(landing_ned);
             }
             break;
-        case MissionState::kLanding:
-            // 降落阶段不再流式发送 Offboard setpoint，控制权交飞控。
-            if (input.armed && requestDue(input.now_s)) {
-                result.request = FlightRequest::kLand;
-            }
-            break;
+        }
         case MissionState::kIdle:
         case MissionState::kPreflight:
         case MissionState::kCompleted:
@@ -346,6 +682,8 @@ const char* toString(MissionState state) {
             return "arming";
         case MissionState::kTakeoff:
             return "takeoff";
+        case MissionState::kCruise:
+            return "cruise";
         case MissionState::kSearch:
             return "search";
         case MissionState::kStrike:
@@ -394,6 +732,8 @@ const char* toString(MissionReason reason) {
             return "session_changed";
         case MissionReason::kNavigationReset:
             return "navigation_reset";
+        case MissionReason::kEarlyContact:
+            return "early_contact";
         case MissionReason::kInvalidTime:
             return "invalid_time";
     }

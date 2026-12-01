@@ -3,8 +3,11 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cstdint>
 #include <cstdio>
+#include <fstream>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <utility>
 
@@ -27,6 +30,23 @@ void onSignal(int /*unused*/) {
 }
 void onReturnSignal(int /*unused*/) {
     return_requested.store(true, std::memory_order_relaxed);
+}
+// 仿真接触事件：文件内容为 epoch 毫秒，2 s 内有效且只消费一次。
+bool pollStrikeContact(const std::string& path, uint64_t& last_token) {
+    if (path.empty()) {
+        return false;
+    }
+    std::ifstream file(path);
+    uint64_t token = 0;
+    if (!(file >> token) || token == 0 || token <= last_token) {
+        return false;
+    }
+    const auto now_ms = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+    if (now_ms < token || now_ms - token > 2000) {
+        return false;
+    }
+    last_token = token;
+    return true;
 }
 }  // namespace
 
@@ -178,12 +198,14 @@ struct UavApplication::Impl {
             if (!comm.isArmed()) {
                 return true;
             }
-            const auto keepalive = [&] { return publishVioPose(*vio, comm, !options.no_send, config.max_age_ms, publish_state); };
+            const auto keepalive = [&] { return publishVioPose(*vio, comm, !options.no_send && !options.no_vio_odometry, options.vio_yaw_only, config.max_age_ms, publish_state); };
             return runLandingFailsafe(comm, settings.mission.mission.landing_timeout_s, settings.mission.mission.request_retry_s, interrupted, keepalive);
         };
 
         // 公共循环：监督相机/检测进程，发布 VIO 并调度任务。
         uint64_t overruns = 0;
+        uint64_t last_contact_token = 0;
+        float last_yaw_rate = 0.0F;
         const auto period = std::chrono::nanoseconds(1000000000LL / config.main_loop_hz);
         auto next_tick = Clock::now();
         auto last_status = next_tick;
@@ -205,7 +227,7 @@ struct UavApplication::Impl {
                 break;
             }
             // VIO 一拍：门控 + 发布。喂数在 VioRuntime 内部线程完成。
-            if (!publishVioPose(*vio, comm, !options.no_send, config.max_age_ms, publish_state)) {
+            if (!publishVioPose(*vio, comm, !options.no_send && !options.no_vio_odometry, options.vio_yaw_only, config.max_age_ms, publish_state)) {
                 const auto stats = vio->stats();
                 std::fprintf(stderr, "[MAIN] VIO 工作线程已停止：%s\n", stats.last_error.empty() ? "原因未报告" : stats.last_error.c_str());
                 failsafeLand();
@@ -214,9 +236,25 @@ struct UavApplication::Impl {
             }
 
             if (guidance) {
-                const auto& status = guidance->guide(return_requested.load(std::memory_order_relaxed));
+                const bool strike_contact = pollStrikeContact(options.strike_contact_file, last_contact_token);
+                const auto& status = guidance->guide(return_requested.load(std::memory_order_relaxed), false, strike_contact);
                 if (status.mission.state_changed) {
-                    std::printf("[MISSION] state=%s reason=%s strike=%s\n", mission::toString(status.mission.state), mission::toString(status.mission.reason), status.mission.strike_confirmed ? "confirmed" : "unconfirmed");
+                    const auto wall_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+                    std::printf("[MISSION] t_ms=%lld state=%s reason=%s strike=%s pos=(%+.2f,%+.2f,%+.2f) setpoints=%llu\n", static_cast<long long>(wall_ms), mission::toString(status.mission.state), mission::toString(status.mission.reason),
+                                status.mission.strike_confirmed ? "confirmed" : "unconfirmed", status.position_ned.x, status.position_ned.y, status.position_ned.z, static_cast<unsigned long long>(status.setpoints_sent));
+                }
+                if (status.mission.yaw_rate) {
+                    const float yaw_rate = *status.mission.yaw_rate;
+                    if (yaw_rate > 0.02F || yaw_rate < -0.02F) {
+                        if (yaw_rate - last_yaw_rate > 0.03F || last_yaw_rate - yaw_rate > 0.03F) {
+                            std::printf("[MISSION] yaw_scan rate=%.3f rad/s\n", static_cast<double>(yaw_rate));
+                            last_yaw_rate = yaw_rate;
+                        }
+                    } else {
+                        last_yaw_rate = 0.0F;
+                    }
+                } else {
+                    last_yaw_rate = 0.0F;
                 }
                 if (status.mission.state == mission::MissionState::kCompleted) {
                     result = 0;

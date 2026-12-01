@@ -687,6 +687,17 @@ bool Communicator::sendGuidanceCmd(const GuidanceCmd& c, std::optional<uint64_t>
     return sendMessage(buf, len, true, expected_session);
 }
 
+bool Communicator::sendYawRateForSession(float hold_x, float hold_y, float hold_z, float yaw_rate_rps, uint64_t expected_session) {
+    if (!std::isfinite(hold_x) || !std::isfinite(hold_y) || !std::isfinite(hold_z) || !std::isfinite(yaw_rate_rps)) return false;
+    mavlink_message_t msg;
+    uint8_t buf[MAVLINK_MAX_PACKET_LEN];
+    // 位置保持任务给定的搜索点；速度/加速度忽略；只保留 yaw_rate（yaw 角度忽略）。
+    const uint16_t type_mask = POSITION_TARGET_TYPEMASK_VX_IGNORE | POSITION_TARGET_TYPEMASK_VY_IGNORE | POSITION_TARGET_TYPEMASK_VZ_IGNORE | POSITION_TARGET_TYPEMASK_AX_IGNORE | POSITION_TARGET_TYPEMASK_AY_IGNORE | POSITION_TARGET_TYPEMASK_AZ_IGNORE | POSITION_TARGET_TYPEMASK_YAW_IGNORE;
+    packMessage(mavlink_msg_set_position_target_local_ned_pack, sysid_, compid_, &msg, timeBootMs(), fcu_sysid_.load(), fcu_compid_.load(), MAV_FRAME_LOCAL_NED, type_mask, hold_x, hold_y, hold_z, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, yaw_rate_rps);
+    const uint16_t len = mavlink_msg_to_send_buffer(buf, &msg);
+    return sendMessage(buf, len, true, expected_session);
+}
+
 // 任务调度没有后台命令队列，取消后不会延迟执行旧解锁请求。
 // 与同步 send* API 分开，避免 timeout_ms=0 把“已发出”误报为失败。
 bool Communicator::requestFlightCommand(uint16_t command, float p1, float p2, uint64_t expected_session) {
@@ -718,7 +729,10 @@ bool Communicator::sendTakeoff(float altitude_m, int timeout_ms, uint8_t* result
     last_ack_result_.store(UINT8_MAX);
     mavlink_message_t msg;
     uint8_t buf[MAVLINK_MAX_PACKET_LEN];
-    packMessage(mavlink_msg_command_long_pack, sysid_, compid_, &msg, fcu_sysid_.load(), fcu_compid_.load(), MAV_CMD_NAV_TAKEOFF, 0, 0, 0, 0, 0, 0, 0, altitude_m);
+    // NAV_TAKEOFF 的 param5/6 是目标经纬度。未指定时必须填 NaN 表示"当前位置"；
+    // 填 0 会被 PX4 当成 (0°,0°) 目标，起飞时持续向错误方向加速并姿态失控。
+    const float nan = std::nanf("");
+    packMessage(mavlink_msg_command_long_pack, sysid_, compid_, &msg, fcu_sysid_.load(), fcu_compid_.load(), MAV_CMD_NAV_TAKEOFF, 0, nan, nan, nan, nan, nan, nan, altitude_m);
     uint16_t len = mavlink_msg_to_send_buffer(buf, &msg);
     if (!sendMessage(buf, len, true)) return false;
     return waitForAck(MAV_CMD_NAV_TAKEOFF, timeout_ms, result);

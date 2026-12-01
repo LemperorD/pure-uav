@@ -8,6 +8,9 @@ guidance:
   los_rate_source: FROM_LOS_DIFFERENCE
   freeze_criterion: BY_TGO
   t_go_freeze: 0
+  # PPN 在悬停零速时输出为零；Strike 段由宿主按当前视线给 0.6 m/s 接近速度，
+  # 速度环同时保持高度，避免加速度模式缓降擦地；低速也减小撞板后的回弹。
+  terminal_speed_mps: 0.8
 loop:
   loop_hz: 50
   max_sample_age_s: 0.2

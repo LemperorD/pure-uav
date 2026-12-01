@@ -61,11 +61,22 @@ const RuntimeStatus& MissionRuntime::tick(const RuntimeSignals& signals) {
     input.strike_confirmed = signals.strike_confirmed;
     input.target = signals.target;
     input.target_time_s = signals.target_time_s;
+    if (config_.mission.navigation_px4_fallback && input.target.boot_us > 0 && input.ins.has_position && input.pose_time_s >= 0.0 && signals.target_time_s >= 0.0) {
+        // 仿真的目标时间戳来自主机 steady_clock，而 GuidanceInsSample.boot_us 来自 PX4
+        // time_boot。制导核要求两者同时间基，否则会判 time_backwards。以最近一帧
+        // 位姿为锚点，把目标捕获时刻平移回 PX4 boot 时间；不改动结构体字段。
+        const double delta_s = signals.target_time_s - input.pose_time_s;
+        const int64_t mapped = static_cast<int64_t>(input.ins.boot_us) + static_cast<int64_t>(std::llround(delta_s * 1e6));
+        if (mapped > 0) {
+            input.target.boot_us = static_cast<uint64_t>(mapped);
+        }
+    }
     input.guidance_ready = guidance_ != nullptr && guidance_->ready();
     input.preflight_ready = input.preflight_ready && feedback.supported && signals.navigation_ready;
     if (!signals.navigation_ready) {
         input.ins.has_position = false;
     }
+    status_.position_ned = input.ins.p;
     if (signals.return_requested && controller_.state() == MissionState::kIdle) {
         fail(MissionReason::kOperatorReturn, signals.now_s);
         return status_;
@@ -100,6 +111,9 @@ const RuntimeStatus& MissionRuntime::tick(const RuntimeSignals& signals) {
     }
     std::optional<GuidanceCmd> command = output.setpoint;
     if (output.run_guidance) {
+        if (guidance_ != nullptr) {
+            guidance_->setTerminalCommit(output.state == MissionState::kStrike);
+        }
         command = guidance_ == nullptr ? std::nullopt : guidance_->step(input);
         if (!command) {
             fail(MissionReason::kCommandFailed, signals.now_s);
@@ -123,8 +137,27 @@ const RuntimeStatus& MissionRuntime::tick(const RuntimeSignals& signals) {
             }
             last_sent_s_ = signals.now_s;
         }
-    } else {
+    } else if (!output.yaw_rate) {
         clearStream();
+    }
+    if (output.yaw_rate) {
+        const float yaw_rate = *output.yaw_rate;
+        if (!std::isfinite(yaw_rate)) {
+            fail(MissionReason::kCommandFailed, signals.now_s);
+            return status_;
+        }
+        if (!config_.send_enabled) {
+            ++status_.would_send;
+        } else if (!flight_.sendYawRate(yaw_rate, output.yaw_hold_ned, feedback.session)) {
+            fail(MissionReason::kCommandFailed, signals.now_s);
+            return status_;
+        } else {
+            ++status_.setpoints_sent;
+            if (stream_started_s_ < 0.0) {
+                stream_started_s_ = signals.now_s;
+            }
+            last_sent_s_ = signals.now_s;
+        }
     }
     // 先发 setpoint，再发请求。失败、取消或终态均不会进入此分支。
     if (output.request != FlightRequest::kNone) {

@@ -81,11 +81,11 @@ void PNGuidance::stop() {
 bool PNGuidance::initialized() const {
     return service_ && initialized_;
 }
-const mission::RuntimeStatus& PNGuidance::guide(bool return_requested) {
+const mission::RuntimeStatus& PNGuidance::guide(bool return_requested, bool manual_takeover, bool strike_confirmed) {
     if (!initialized()) {
         throw std::logic_error("initialize guidance before guide");
     }
-    return service_->tick(return_requested);
+    return service_->tick(return_requested, manual_takeover, strike_confirmed);
 }
 int PNGuidance::targetPublisherFd() const {
     if (!initialized()) {

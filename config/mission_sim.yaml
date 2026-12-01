@@ -1,0 +1,63 @@
+# 仿真专用任务参数：机库平台起飞 -> 高空巡航 -> 红方前哨站附近下降 -> 视觉/制导撞板 -> 后撤回起飞点降落。
+# 实机仍使用 config/mission.yaml，本文件不要直接用于外场。
+mission:
+  takeoff_height_m: 4.4        # 相对起飞点爬升 4.4 m（台面 1.66 -> 约 6.0 m），高于中央塔顶 3.5 m。
+  position_tolerance_m: 0.20
+  settled_speed_mps: 0.20
+  settle_time_s: 0.50
+
+  pose_max_age_s: 2.00
+  target_max_age_s: 0.20
+  target_max_range_m: 5.0      # 只接受 5 m 内目标，排除 8~10 m 处的红色误检。
+  target_lost_timeout_s: 2.00
+  min_target_confidence: 0.25  # 仿真渲染的装甲纹理不如实机，远处框置信度约 0.25~0.55。
+  target_class: 1              # 只接受红方装甲（类别 1）。
+  target_confirm_frames: 3
+  # 仿真导航直接用 PX4 本地位置，不依赖 VIO 时间基；实机保持 false。
+  navigation_px4_fallback: true
+
+  # 辅助航点：相对起飞点的 NED 偏移。x=北, y=东。
+  # 红方前哨站 plate_2 真实前表面中心世界 (2.958178, 3.643151, 1.480437)，
+  # 法向外指 (-0.410342, -0.911932)。从板中心沿外法向退 2.5 m 得到进场点：
+  # NED (2.463321, 3.032323)，保证 search->strike 的连线就是板法向。
+  search_north_m: 2.463321
+  search_east_m: 3.032323
+  # 相对起飞点的高度：正值抬高，负值降低。
+  # search 只负责看见板，机体前表面中心还在板上方；strike 段再沿法向下压。
+  search_altitude_m: -0.394
+  # 红方 plate_2 真实前表面中心相对起飞点的 NED 偏移：
+  # 世界 (2.958178, 3.643151) - 起飞点 (-1.100,-1.100) => 北 4.743151 / 东 4.058178。
+  strike_north_m: 4.743151
+  strike_east_m: 4.058178
+  # 目标是让 x500 **机体前表面中心**落在板中心高度 1.480437。
+  # x500 base_link 比模型原点高 0.24 m，机体碰撞盒中心再高 0.007 m；
+  # 因此模型原点目标高度 = 1.480437 - 0.24 - 0.007 = 1.233437。
+  # 相对起飞点世界高度约 1.66 m，向下 0.43 m；home NED z≈0.03，故取 -0.43。
+  # 这只是“允许继续下降”的目标；机体前表面碰到板中心时会先接触。
+  strike_altitude_m: -0.394
+  # 末段沿板法向的压入速度，保持原 0.8 m/s，不靠提速换冲量。
+  strike_speed_mps: 0.8
+  # 搜索段原地小 yaw 扫描：目标在画面里但不在中心时按像素误差转；完全看不到时来回扫。
+  # 0.25 rad/s ≈ 14°/s；死区 35 px，回正时会自然减速。
+  search_yaw_rate_rps: 0.25
+  search_yaw_gain_rps_per_px: 0.0012
+  search_yaw_deadband_px: 35.0
+  search_yaw_center_u_px: 320.0
+  search_yaw_sweep_rad: 0.90
+  impact_hold_s: 0.8          # 撞板确认后零速悬停 0.8 s，让物理反弹可见，再后撤。
+  retreat_distance_m: 2.5      # 撞板确认后沿进场反方向后撤 2.5 m，再回起飞点。
+  retreat_speed_mps: 1.0       # 用速度指令后撤 2.5 s，避免追撞后漂移的位置点。
+
+  preflight_timeout_s: 10.0
+  setup_timeout_s: 10.0
+  takeoff_timeout_s: 25.0
+  cruise_timeout_s: 20.0
+  search_timeout_s: 45.0
+  strike_timeout_s: 8.0
+  return_timeout_s: 40.0
+  landing_timeout_s: 45         # 含 PX4 自动降落/上锁时间，避免落地后被判超时。.0
+  mission_timeout_s: 180.0
+
+  request_retry_s: 1.0
+  prestream_s: 1.5
+  max_setpoint_gap_s: 0.20

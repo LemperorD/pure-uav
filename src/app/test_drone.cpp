@@ -48,6 +48,12 @@ constexpr int kStatusPeriodMs = 1000;
 constexpr int kBatteryAlarmPercent = 20;
 constexpr double kLandAltitudeM = 0.10;
 constexpr double kLandClimbMps = 0.10;
+// 返航到位判据：水平偏差阈值 (机库平台 0.59 m 见方，留出半个体宽的余量)
+constexpr double kReturnToleranceM = 0.10;
+constexpr double kReturnKp = 1.2;         // 位置误差 -> 速度 (1/s)
+constexpr double kReturnMaxSpeed = 0.30;  // 水平限幅 m/s
+constexpr double kReturnMaxClimb = 0.25;  // 垂直限幅 m/s
+constexpr double kReturnDeadband = 0.03;  // 位置死区 m
 constexpr double kRadToDeg = 57.29577951308232;
 constexpr double kQuatNormTolerance = 1e-3;
 
@@ -446,7 +452,12 @@ struct TestContext {
     Communicator comm;
     Logger log;
     std::uint64_t reconnect_count = 0;
-    double ground_z = 0.0;
+    double ground_z = 0.0;  // 起飞点地面高度 (local NED z)
+    double home_x = 0.0;    // 解锁前的水平坐标 (local NED)
+    double home_y = 0.0;
+    double launch_x = 0.0;  // 离地前一刻的水平坐标: 返航/降落的目标点
+    double launch_y = 0.0;
+    bool launch_valid = false;
     bool airborne = false;
 };
 
@@ -670,6 +681,8 @@ bool runPreflight(TestContext& ctx) {
 bool captureGroundReference(TestContext& ctx) {
     double sum = 0.0;
     double sum_sq = 0.0;
+    double sum_x = 0.0;
+    double sum_y = 0.0;
     int count = 0;
 
     for (int i = 0; i < kGroundReferenceSamples; ++i) {
@@ -684,6 +697,8 @@ bool captureGroundReference(TestContext& ctx) {
         }
         sum += static_cast<double>(position.z);
         sum_sq += static_cast<double>(position.z) * static_cast<double>(position.z);
+        sum_x += static_cast<double>(position.x);
+        sum_y += static_cast<double>(position.y);
         ++count;
         if (!sleepInterruptible(kGroundReferenceIntervalMs)) {
             ctx.log.warn(Phase::kGroundReference, "采集地面参考时收到中断");
@@ -704,7 +719,9 @@ bool captureGroundReference(TestContext& ctx) {
     }
 
     ctx.ground_z = mean;
-    ctx.log.info(Phase::kGroundReference, "地面参考已锁定: z=" + fixed(ctx.ground_z, 3) + "m stddev=" + fixed(stddev, 3) + "m");
+    ctx.home_x = sum_x / static_cast<double>(count);
+    ctx.home_y = sum_y / static_cast<double>(count);
+    ctx.log.info(Phase::kGroundReference, "地面参考已锁定: z=" + fixed(ctx.ground_z, 3) + "m stddev=" + fixed(stddev, 3) + "m 起点=(" + fixed(ctx.home_x, 2) + ", " + fixed(ctx.home_y, 2) + ")");
     return true;
 }
 
@@ -867,6 +884,22 @@ class OffboardStreamer {
         }
     }
 
+    // NED 速度指令；vz < 0 表示上升。
+    void setVelocity(float vx, float vy, float vz) {
+        vx_.store(vx);
+        vy_.store(vy);
+        vz_.store(vz);
+        mode_.store(kModeVelocity);
+    }
+
+    // NED 位置指令 (local 系, z 向下), 用于定点悬停: 纯速度悬停会随时间漂移。
+    void setPosition(float x, float y, float z) {
+        px_.store(x);
+        py_.store(y);
+        pz_.store(z);
+        mode_.store(kModePosition);
+    }
+
     std::uint64_t sent() const {
         return sent_.load();
     }
@@ -884,10 +917,17 @@ class OffboardStreamer {
         auto next = Clock::now();
         while (running_.load()) {
             GuidanceCmd cmd;
-            cmd.mode = GuidanceMode::VELOCITY;
-            cmd.vx = 0.0F;
-            cmd.vy = 0.0F;
-            cmd.vz = 0.0F;
+            if (mode_.load() == kModePosition) {
+                cmd.mode = GuidanceMode::POSITION;
+                cmd.x = px_.load();
+                cmd.y = py_.load();
+                cmd.z = pz_.load();
+            } else {
+                cmd.mode = GuidanceMode::VELOCITY;
+                cmd.vx = vx_.load();
+                cmd.vy = vy_.load();
+                cmd.vz = vz_.load();
+            }
             if (comm_.pushGuidanceCmd(cmd)) {
                 sent_.fetch_add(1);
             } else {
@@ -898,10 +938,19 @@ class OffboardStreamer {
         }
     }
 
+    static constexpr int kModeVelocity = 0;
+    static constexpr int kModePosition = 1;
     Communicator& comm_;
     std::chrono::microseconds period_us_;
     std::atomic<bool> running_{false};
     std::thread thread_;
+    std::atomic<int> mode_{kModeVelocity};
+    std::atomic<float> px_{0.0F};
+    std::atomic<float> py_{0.0F};
+    std::atomic<float> pz_{0.0F};
+    std::atomic<float> vx_{0.0F};
+    std::atomic<float> vy_{0.0F};
+    std::atomic<float> vz_{0.0F};
     std::atomic<std::uint64_t> sent_{0};
     std::atomic<std::uint64_t> failed_{0};
 };
@@ -981,6 +1030,218 @@ bool offboardHover(TestContext& ctx, OffboardStreamer& streamer) {
     return true;
 }
 
+// 定点悬停 / 返航：把无人机钉回起飞点正上方。
+// 机库平台只有 0.59 m 见方，纯速度悬停 10 s 会漂 0.3 m，足以落出平台，
+// 所以自起飞分支用位置目标收住水平漂移，同时也就完成了"返航到起飞点"。
+bool offboardHoldPosition(TestContext& ctx, OffboardStreamer& streamer) {
+    std::string start_error;
+    if (!streamer.start(start_error)) {
+        ctx.log.error(Phase::kHover, start_error);
+        return false;
+    }
+    // 返航基准取"爬升结束时的位置": 起飞是垂直的, 这里就在机库平台正上方。
+    // 不用解锁前采样的 home_x/home_y——那时 EKF 原点还在收敛, 换算是错的。
+    LocalPosition ref;
+    if (!ctx.comm.getLocalPosition(ref, ctx.cfg.local_position_max_age_ms)) {
+        ctx.log.error(Phase::kHover, "返航基准读取失败: localPositionAgeMs=" + std::to_string(ctx.comm.localPositionAgeMs()));
+        return false;
+    }
+    const double ref_x = ctx.launch_valid ? ctx.launch_x : static_cast<double>(ref.x);
+    const double ref_y = ctx.launch_valid ? ctx.launch_y : static_cast<double>(ref.y);
+    ctx.log.info(Phase::kHover, "返航目标=起飞点 (" + fixed(ref_x, 2) + ", " + fixed(ref_y, 2) + ") alt=" + fixed(ctx.cfg.takeoff_altitude_m) + "m");
+
+    const auto deadline = Clock::now() + std::chrono::seconds(ctx.cfg.hover_s);
+    auto next_log = Clock::now();
+    bool returned = false;
+    double last_dist = -1.0;
+    std::uint64_t last_sent = streamer.sent();
+    auto last_progress = Clock::now();
+
+    while (Clock::now() < deadline) {
+        if (interrupted()) {
+            ctx.log.warn(Phase::kHover, "定点悬停时收到中断");
+            return false;
+        }
+        std::string link_error;
+        if (!linkAlive(ctx, link_error)) {
+            ctx.log.error(Phase::kHover, link_error);
+            return false;
+        }
+        if (!ctx.comm.isArmed()) {
+            ctx.log.error(Phase::kHover, "定点悬停过程中检测到已解除武装");
+            return false;
+        }
+        if (ctx.comm.getCustomMode() != px4_mode::OFFBOARD) {
+            ctx.log.error(Phase::kHover, "OFFBOARD 模式丢失: mode=" + modeText(ctx.comm));
+            return false;
+        }
+        const std::uint64_t sent_now = streamer.sent();
+        if (sent_now != last_sent) {
+            last_sent = sent_now;
+            last_progress = Clock::now();
+        } else if (Clock::now() - last_progress > std::chrono::milliseconds(1500)) {
+            ctx.log.error(Phase::kHover, "定点悬停 setpoint 停止发送: sent=" + std::to_string(sent_now));
+            return false;
+        }
+
+        LocalPosition position;
+        if (!ctx.comm.getLocalPosition(position, ctx.cfg.local_position_max_age_ms)) {
+            ctx.log.error(Phase::kHover, "位置数据不新鲜: localPositionAgeMs=" + std::to_string(ctx.comm.localPositionAgeMs()));
+            return false;
+        }
+        const double altitude_m = -(static_cast<double>(position.z) - ctx.ground_z);
+        const double dx = static_cast<double>(position.x) - ref_x;
+        const double dy = static_cast<double>(position.y) - ref_y;
+        last_dist = std::sqrt(dx * dx + dy * dy);
+
+        if (std::fabs(altitude_m - static_cast<double>(ctx.cfg.takeoff_altitude_m)) > ctx.cfg.hover_altitude_tolerance_m) {
+            ctx.log.error(Phase::kHover, "悬停高度偏差过大: alt=" + fixed(altitude_m) + "m target=" + fixed(ctx.cfg.takeoff_altitude_m) + "m");
+            return false;
+        }
+        // 位置误差 -> 速度指令 (P 控制, 限幅), 走已验证的速度通道;
+        // 纯零速度悬停没有位置反馈, 会随时间漂出 0.59 m 的平台.
+        const double ez = (ctx.ground_z - static_cast<double>(ctx.cfg.takeoff_altitude_m)) - static_cast<double>(position.z);
+        // dx/dy 是"当前位置 - 目标", 速度要朝反方向, 否则是正反馈会飞走
+        const float vx = static_cast<float>(std::clamp(-static_cast<double>(kReturnKp) * dx, -kReturnMaxSpeed, kReturnMaxSpeed));
+        const float vy = static_cast<float>(std::clamp(-static_cast<double>(kReturnKp) * dy, -kReturnMaxSpeed, kReturnMaxSpeed));
+        const float vz = static_cast<float>(std::clamp(static_cast<double>(kReturnKp) * ez, -kReturnMaxClimb, kReturnMaxClimb));
+        streamer.setVelocity(std::fabs(dx) < kReturnDeadband ? 0.0F : vx, std::fabs(dy) < kReturnDeadband ? 0.0F : vy, vz);
+
+        if (!returned && last_dist < kReturnToleranceM) {
+            returned = true;
+            ctx.log.info(Phase::kHover, "返航到位: 水平偏差 " + fixed(last_dist, 2) + "m");
+        }
+
+        Battery battery;
+        ctx.comm.getBattery(battery);
+        if (battery.remaining >= 0 && battery.remaining < kBatteryAlarmPercent) {
+            ctx.log.error(Phase::kHover, "电量过低: remaining=" + std::to_string(static_cast<int>(battery.remaining)) + "%");
+            return false;
+        }
+
+        if (Clock::now() >= next_log) {
+            ctx.log.info(Phase::kHover, "定点悬停 alt=" + fixed(altitude_m) + "m 水平偏差=" + fixed(last_dist, 2) + "m sent=" + std::to_string(streamer.sent()));
+            next_log += std::chrono::milliseconds(kStatusPeriodMs);
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(kMainLoopPeriodMs));
+    }
+
+    ctx.log.info(Phase::kHover, "OFFBOARD 悬停完成: " + std::to_string(ctx.cfg.hover_s) + "s, 水平偏差 " + fixed(last_dist, 2) + "m");
+    return true;
+}
+
+// ============================================================================
+//  SITL 自起飞：不走 NAV_TAKEOFF 的绝对高度语义
+// ============================================================================
+
+bool selfTakeoff(TestContext& ctx, OffboardStreamer& streamer, float climb_out_x, float climb_out_y) {
+    // 先用零速度建立 OFFBOARD 信号，再切换模式，最后给向上速度。
+    std::string start_error;
+    if (!streamer.start(start_error)) {
+        ctx.log.error(Phase::kOffboard, start_error);
+        return false;
+    }
+    if (!sleepInterruptible(static_cast<int>(ctx.cfg.offboard_prestream_s * 1000.0))) {
+        ctx.log.warn(Phase::kOffboard, "OFFBOARD 预推流时收到中断");
+        return false;
+    }
+    if (streamer.failed() > 0 || streamer.sent() == 0) {
+        ctx.log.error(Phase::kOffboard, "OFFBOARD 预推流失败: sent=" + std::to_string(streamer.sent()) + " failed=" + std::to_string(streamer.failed()));
+        return false;
+    }
+    if (!switchMode(ctx, px4_mode::OFFBOARD, "OFFBOARD", Phase::kOffboard)) {
+        return false;
+    }
+    // 离地前记录起飞点: 此刻无人机还停在机库平台上, 估计器已经稳定,
+    // 用它作为返航目标 (返航后才能真正落回 0.59 m 的平台).
+    {
+        LocalPosition launch;
+        if (ctx.comm.getLocalPosition(launch, ctx.cfg.local_position_max_age_ms)) {
+            ctx.launch_x = static_cast<double>(launch.x);
+            ctx.launch_y = static_cast<double>(launch.y);
+            ctx.launch_valid = true;
+            ctx.log.info(Phase::kOffboard, "起飞点已记录: (" + fixed(ctx.launch_x, 2) + ", " + fixed(ctx.launch_y, 2) + ")");
+        }
+    }
+    if (climb_out_x != 0.0F || climb_out_y != 0.0F) {
+        ctx.log.info(Phase::kClimb, "爬升水平偏置: vx=" + fixed(climb_out_x, 2) + " vy=" + fixed(climb_out_y, 2) + " m/s");
+    }
+
+    ctx.airborne = true;
+    const auto deadline = Clock::now() + std::chrono::seconds(ctx.cfg.takeoff_timeout_s);
+    auto next_log = Clock::now();
+    std::optional<Clock::time_point> stable_since;
+    // 切换 OFFBOARD 期间链路可能短暂掉心跳 (connected_ 瞬时为 false), 会累积若干次发送失败.
+    // 判据改为"发送是否有进展": 只要 sent 在增长就继续, 连续 1.5 s 没有新 setpoint 才判死.
+    std::uint64_t last_sent = streamer.sent();
+    auto last_progress = Clock::now();
+
+    while (Clock::now() < deadline) {
+        if (interrupted()) {
+            ctx.log.warn(Phase::kClimb, "自起飞时收到中断");
+            return false;
+        }
+        std::string link_error;
+        if (!linkAlive(ctx, link_error)) {
+            ctx.log.error(Phase::kClimb, link_error);
+            return false;
+        }
+        if (!ctx.comm.isArmed()) {
+            ctx.log.error(Phase::kClimb, "自起飞过程中检测到已解除武装");
+            return false;
+        }
+        if (ctx.comm.getCustomMode() != px4_mode::OFFBOARD) {
+            ctx.log.error(Phase::kClimb, "自起飞过程中 OFFBOARD 丢失: mode=" + modeText(ctx.comm));
+            return false;
+        }
+        const std::uint64_t sent_now = streamer.sent();
+        if (sent_now != last_sent) {
+            last_sent = sent_now;
+            last_progress = Clock::now();
+        } else if (Clock::now() - last_progress > std::chrono::milliseconds(1500)) {
+            ctx.log.error(Phase::kClimb, "自起飞 setpoint 停止发送: sent=" + std::to_string(sent_now) + " failed=" + std::to_string(streamer.failed()));
+            return false;
+        }
+
+        double altitude_m = 0.0;
+        double climb_mps = 0.0;
+        std::string height_error;
+        if (!readAltitude(ctx, altitude_m, climb_mps, height_error)) {
+            ctx.log.error(Phase::kClimb, height_error);
+            return false;
+        }
+
+        const double error_m = static_cast<double>(ctx.cfg.takeoff_altitude_m) - altitude_m;
+        if (std::fabs(error_m) <= ctx.cfg.height_tolerance_m && std::fabs(climb_mps) <= ctx.cfg.max_vertical_speed_mps) {
+            streamer.setVelocity(0.0F, 0.0F, 0.0F);
+            if (!stable_since) {
+                stable_since = Clock::now();
+            }
+            if (Clock::now() - *stable_since >= std::chrono::duration<double>(ctx.cfg.height_stable_s)) {
+                ctx.log.info(Phase::kClimb, "自起飞到位: alt=" + fixed(altitude_m) + "m vz=" + fixed(climb_mps) + "m/s");
+                return true;
+            }
+        } else {
+            stable_since.reset();
+            // NED: vz 为负表示向上；靠近目标时降速，避免过冲。
+            const double speed = std::clamp(std::fabs(error_m) * 0.8, 0.15, 0.6);
+            const float vz = static_cast<float>(error_m > 0.0 ? -speed : speed);
+            streamer.setVelocity(climb_out_x, climb_out_y, vz);
+        }
+
+        if (Clock::now() >= next_log) {
+            ctx.log.info(Phase::kClimb, "自起飞 alt=" + fixed(altitude_m) + "m vz=" + fixed(climb_mps) + "m/s");
+            next_log += std::chrono::milliseconds(kStatusPeriodMs);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(kMainLoopPeriodMs));
+    }
+
+    streamer.setVelocity(0.0F, 0.0F, 0.0F);
+    ctx.log.error(Phase::kClimb, "自起飞超时: target=" + fixed(ctx.cfg.takeoff_altitude_m) + "m timeout=" + std::to_string(ctx.cfg.takeoff_timeout_s) + "s");
+    return false;
+}
+
 // ============================================================================
 //  降落 / 解除武装 / 安全退出
 // ============================================================================
@@ -1031,22 +1292,33 @@ bool disarm(TestContext& ctx) {
         return true;
     }
 
-    std::uint8_t ack = 0;
-    if (!ctx.comm.sendArm(false, ctx.cfg.ack_timeout_ms, &ack)) {
-        ctx.log.error(Phase::kDisarm, "解除武装未收到 ACK: mode=" + modeText(ctx.comm));
-        return false;
-    }
-    if (ack != MAV_RESULT_ACCEPTED) {
-        ctx.log.error(Phase::kDisarm, "解除武装被拒绝: result=" + std::to_string(static_cast<int>(ack)) + " text=" + std::string(ctx.comm.getLastAck()));
-        return false;
-    }
-    if (!waitUntil(std::chrono::seconds(ctx.cfg.arm_timeout_s), [&ctx] { return !ctx.comm.isArmed(); })) {
-        ctx.log.error(Phase::kDisarm, "解除武装超时: armed=" + std::to_string(ctx.comm.isArmed()));
-        return false;
+    // 落地检测比高度阈值晚几十到几百毫秒，PX4 可能先返回 TEMPORARILY_REJECTED。
+    // 只重试普通 DISARM，不在这里使用强制停桨。
+    const auto deadline = Clock::now() + std::chrono::seconds(ctx.cfg.arm_timeout_s);
+    auto next_send = Clock::now();
+    while (Clock::now() < deadline) {
+        if (interrupted()) {
+            ctx.log.warn(Phase::kDisarm, "解除武装时收到中断");
+            return false;
+        }
+        if (!ctx.comm.isArmed()) {
+            ctx.log.info(Phase::kDisarm, "已解除武装");
+            return true;
+        }
+        if (Clock::now() >= next_send) {
+            std::uint8_t ack = 0;
+            if (!ctx.comm.sendArm(false, ctx.cfg.ack_timeout_ms, &ack)) {
+                ctx.log.warn(Phase::kDisarm, "解除武装未收到 ACK，重试");
+            } else if (ack != MAV_RESULT_ACCEPTED) {
+                ctx.log.warn(Phase::kDisarm, "解除武装暂时被拒绝: result=" + std::to_string(static_cast<int>(ack)) + " text=" + std::string(ctx.comm.getLastAck()));
+            }
+            next_send = Clock::now() + std::chrono::milliseconds(500);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 
-    ctx.log.info(Phase::kDisarm, "已解除武装");
-    return true;
+    ctx.log.error(Phase::kDisarm, "解除武装超时: armed=" + std::to_string(ctx.comm.isArmed()));
+    return false;
 }
 
 bool landAndDisarm(TestContext& ctx, OffboardStreamer& streamer) {
@@ -1123,13 +1395,20 @@ void safeAbort(TestContext& ctx, OffboardStreamer* streamer) {
 
 struct Args {
     std::string config = "config/test_drone.yaml";
+    bool self_takeoff = false;
+    // 自起飞时的水平偏置速度 (m/s): 机库平台只有 0.42 m 的起飞通道,
+    // 让无人机一边爬升一边朝场内侧让开塔身立柱.
+    float climb_out_x = 0.0F;
+    float climb_out_y = 0.0F;
     bool help = false;
 };
 
 void usage(const char* program) {
     std::printf(
-        "用法: %s [--config FILE]\n"
+        "用法: %s [--config FILE] [--self-takeoff]\n"
         "  --config FILE   测试配置，默认 config/test_drone.yaml\n"
+        "  --self-takeoff  OFFBOARD 速度爬升，不依赖 PX4 NAV_TAKEOFF 的绝对高度\n"
+        "  --climb-out VX VY  自起飞时叠加的水平速度 m/s (默认 0 0)\n"
         "  -h, --help      查看帮助\n",
         program);
 }
@@ -1147,6 +1426,19 @@ bool parseArgs(int argc, char** argv, Args& args, std::string& error) {
                 return false;
             }
             args.config = argv[i];
+            continue;
+        }
+        if (arg == "--self-takeoff") {
+            args.self_takeoff = true;
+            continue;
+        }
+        if (arg == "--climb-out") {
+            if (i + 2 >= argc) {
+                error = "--climb-out 需要两个参数 (vx vy)";
+                return false;
+            }
+            args.climb_out_x = std::strtof(argv[++i], nullptr);
+            args.climb_out_y = std::strtof(argv[++i], nullptr);
             continue;
         }
         error = "未知参数: " + arg;
@@ -1204,15 +1496,23 @@ int main(int argc, char** argv) {
         safeAbort(ctx, &streamer);
         return 1;
     }
-    if (!takeoff(ctx)) {
-        safeAbort(ctx, &streamer);
-        return 1;
+    if (args.self_takeoff) {
+        if (!selfTakeoff(ctx, streamer, args.climb_out_x, args.climb_out_y)) {
+            safeAbort(ctx, &streamer);
+            return 1;
+        }
+    } else {
+        if (!takeoff(ctx)) {
+            safeAbort(ctx, &streamer);
+            return 1;
+        }
+        if (!waitAltitude(ctx, static_cast<double>(ctx.cfg.takeoff_altitude_m), ctx.cfg.takeoff_timeout_s)) {
+            safeAbort(ctx, &streamer);
+            return 1;
+        }
     }
-    if (!waitAltitude(ctx, static_cast<double>(ctx.cfg.takeoff_altitude_m), ctx.cfg.takeoff_timeout_s)) {
-        safeAbort(ctx, &streamer);
-        return 1;
-    }
-    if (!offboardHover(ctx, streamer)) {
+    const bool hover_ok = args.self_takeoff ? offboardHoldPosition(ctx, streamer) : offboardHover(ctx, streamer);
+    if (!hover_ok) {
         safeAbort(ctx, &streamer);
         return 1;
     }

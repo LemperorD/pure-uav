@@ -32,16 +32,22 @@ const mission::RuntimeStatus& MissionService::tick(bool return_requested, bool m
     mission::RuntimeSignals signals;
     const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     signals.now_s = static_cast<double>(now_ns) * 1e-9;
-    signals.navigation_generation = publication.generation();
-    PoseGateContext gate;
-    gate.publishable = publication.publishable();
-    gate.clock_valid = publication.clockValid();
-    gate.timebase_generation = publication.generation();
-    gate.connected = comm_.isConnected();
-    gate.session = comm_.reconnectCount();
-    gate.now_ns = now_ns;
-    gate.max_age_ms = navigation_max_age_ms_;
-    signals.navigation_ready = vio_.running() && poseGateReason(snapshot, gate) == PoseGateReason::allow;
+    if (config_.mission.navigation_px4_fallback) {
+        // 仿真/无 VIO：导航源用飞控本地位置；Preflight 已检查本地位置新鲜度。
+        signals.navigation_ready = comm_.isConnected();
+        signals.navigation_generation = 0;
+    } else {
+        signals.navigation_generation = publication.generation();
+        PoseGateContext gate;
+        gate.publishable = publication.publishable();
+        gate.clock_valid = publication.clockValid();
+        gate.timebase_generation = publication.generation();
+        gate.connected = comm_.isConnected();
+        gate.session = comm_.reconnectCount();
+        gate.now_ns = now_ns;
+        gate.max_age_ms = navigation_max_age_ms_;
+        signals.navigation_ready = vio_.running() && poseGateReason(snapshot, gate) == PoseGateReason::allow;
+    }
     signals.start_requested = signals.navigation_ready;
     signals.return_requested = return_requested;
     signals.manual_takeover = manual_takeover;
@@ -49,7 +55,18 @@ const mission::RuntimeStatus& MissionService::tick(bool return_requested, bool m
     const auto target_max_age_ns = static_cast<int64_t>(config_.mission.target_max_age_s * 1e9);
     channel_.latest(target_, now_ns, target_max_age_ns);
     uint64_t target_boot_us = 0;
-    if (target_.captured_ns > 0 && target_.captured_ns <= now_ns && now_ns - target_.captured_ns <= target_max_age_ns && publication.hostToFcuUs(target_.captured_ns, target_boot_us)) {
+    const bool target_fresh = target_.captured_ns > 0 && target_.captured_ns <= now_ns && now_ns - target_.captured_ns <= target_max_age_ns;
+    bool target_time_ok = false;
+    if (target_fresh) {
+        if (config_.mission.navigation_px4_fallback) {
+            // 飞控本地位置模式下不依赖 VIO 时间基；boot_us 只用于去重/排序，用主机单调时间即可。
+            target_boot_us = static_cast<uint64_t>(target_.captured_ns) / 1000;
+            target_time_ok = target_boot_us > 0;
+        } else {
+            target_time_ok = publication.hostToFcuUs(target_.captured_ns, target_boot_us);
+        }
+    }
+    if (target_time_ok) {
         guidance::flight::GuidanceTargetSample target;
         if (target_adapter_.make(target_, target_boot_us, target)) {
             signals.target = target;

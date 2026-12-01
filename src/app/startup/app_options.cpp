@@ -20,8 +20,11 @@ void printAppUsage(const char* name) {
         "  --shm-vio NAME        camera_server 的 VIO 通道（默认 /pure_uav_camera_vio）\n"
         "  --shm-timeout-ms N    临时覆盖 camera.yaml 的就绪超时\n"
         "  --no-send             检查照跑，禁止发送位姿、任务指令和飞控动作请求\n"
+        "  --no-vio-odometry     只禁止向 PX4 发送 VIO ODOMETRY，任务指令仍正常发送（仿真用）\n"
+        "  --vio-yaw-only        只把 VIO 姿态/yaw 给 PX4，位置/速度置 NaN（仿真用）\n"
         "  --mission             启用任务：定位就绪后自检、起飞、搜索、撞板和返航\n"
         "  --mission-config FILE 任务参数（默认 config/mission.yaml）\n"
+        "  --strike-contact-file FILE  仿真撞击事件文件（epoch 毫秒，由 Gazebo contact 监视器写入）\n"
         "  --guidance-config FILE 制导律/loop 参数（默认 config/onboard-guidance.yaml）\n"
         "  --camera-calibration FILE 相机安装外参（默认 config/guidance-camera.yaml）\n"
         "  --preflight-config FILE 任务自检阈值（默认 config/preflight.yaml）\n"
@@ -58,6 +61,13 @@ AppOptions parseAppOptions(int argc, char** argv) {
             options.external_camera = true;
             continue;
         }
+        if (arg == "--strike-contact-file") {
+            if (++i == argc) {
+                throw std::invalid_argument(arg + " 缺少参数值");
+            }
+            options.strike_contact_file = argv[i];
+            continue;
+        }
         if (arg == "--detect-arg") {
             if (++i == argc) {
                 throw std::invalid_argument(arg + " 缺少参数值");
@@ -67,6 +77,14 @@ AppOptions parseAppOptions(int argc, char** argv) {
         }
         if (arg == "--no-send") {
             options.no_send = true;
+            continue;
+        }
+        if (arg == "--no-vio-odometry") {
+            options.no_vio_odometry = true;
+            continue;
+        }
+        if (arg == "--vio-yaw-only") {
+            options.vio_yaw_only = true;
             continue;
         }
         if (arg == "--shm-timeout-ms") {

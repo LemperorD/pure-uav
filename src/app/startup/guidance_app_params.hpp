@@ -21,6 +21,9 @@ struct GuidanceAppParams {
     GuidanceParams guidance;
     flight::GuidanceLoopConfig loop;
     flight::GuidanceLogConfig log;
+    // 撞板末段沿视线接近速度（m/s）。PPN 在悬停零速时指令恒为零，
+    // 由宿主在 Strike 段把制导输出转成“沿视线速度”闭环；0 表示不启用。
+    double terminal_speed_mps = 0.0;
 };
 
 }  // namespace pure_uav::app

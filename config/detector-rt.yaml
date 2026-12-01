@@ -7,6 +7,6 @@ detection-rt:
   conf_thr: 0.25         # 置信度阈值 (0,1]
   iou_thr: 0.45          # 逐类 NMS IoU (0,1]
   max_det: 100           # 单帧最大框数，上限 300
-  target_class: -1       # -1 接受所有类别；0/1 只保留指定类别
+  target_class: 1        # 只保留装甲板类；0 是底座/其他红块，避免近距误锁底座
   max_hz: 30             # 检测侧限频 1..60
   max_age_ms: 200        # 输入帧与结果的最大帧龄 1..2000

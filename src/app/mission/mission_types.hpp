@@ -15,6 +15,7 @@ enum class MissionState : std::uint8_t {
     kOffboard,
     kArming,
     kTakeoff,
+    kCruise,
     kSearch,
     kStrike,
     kReturnHome,
@@ -40,6 +41,7 @@ enum class MissionReason : std::uint8_t {
     kInvalidTime,
     kSessionChanged,
     kNavigationReset,
+    kEarlyContact,
 };
 
 // 边沿请求，由宿主异步执行。不要在 tick/VIO 发布线程等待 COMMAND_ACK。
@@ -52,6 +54,7 @@ struct MissionConfig {
     double settle_time_s = 0.50;
     double pose_max_age_s = 0.20;
     double target_max_age_s = 0.20;
+    double target_max_range_m = 4.0;  // 仿真场地里 8~10 m 处的红色物体容易被误检成装甲；只接受进场段近距离目标。
     double target_lost_timeout_s = 0.50;
     double min_target_confidence = 0.60;
     int target_class = -1;  // -1 接受全部类别；与检测配置约定保持一致。
@@ -65,6 +68,36 @@ struct MissionConfig {
     double landing_timeout_s = 20.0;
     double mission_timeout_s = 120.0;
     double request_retry_s = 1.0;
+    // 可选辅助航点：相对起飞点的 NED 偏移 (x=北, y=东)。全为 0 时退化为
+    // “起飞点上方搜索”，与原有单点任务完全一致。
+    double search_north_m = 0.0;
+    double search_east_m = 0.0;
+    // 搜索点相对起飞点的高度；0 表示与 takeoff_height_m 相同，负值表示低于起飞点。
+    double search_altitude_m = 0.0;
+    // 视觉确认后的末端撞板点（相对起飞点的 NED 偏移）。用于相机贴近丢框后
+    // 继续沿已知静止装甲板压进去；x=北, y=东。
+    double strike_north_m = 0.0;
+    double strike_east_m = 0.0;
+    double strike_altitude_m = 0.0;
+    // 末段沿板法向的压入速度；默认保持与 guidance 的 terminal_speed_mps 一致的 0.8 m/s。
+    double strike_speed_mps = 0.8;
+    // 搜索阶段原地偏航扫描：目标不在画面中心时，用小的 yaw_rate 转动；
+    // 没有检测到目标时按 search_yaw_sweep_rad 来回扫。
+    double search_yaw_rate_rps = 0.25;
+    double search_yaw_gain_rps_per_px = 0.0012;
+    double search_yaw_deadband_px = 35.0;
+    double search_yaw_center_u_px = 320.0;
+    double search_yaw_sweep_rad = 0.90;
+    // 撞板确认后先零速保持一小段时间，让物理反弹可见；再沿进场反方向后撤。
+    double impact_hold_s = 0.8;
+    // 撞板确认后沿进场反方向后撤的距离，随后回起飞点降落。
+    double retreat_distance_m = 2.5;
+    // 撞后后撤速度；用速度指令短时后撤，再交给飞控 LAND，避免位置指令追着
+    // 撞击后可能漂移的 EKF 位置跑出场地。
+    double retreat_speed_mps = 1.0;
+    double cruise_timeout_s = 20.0;
+    // 仿真/无 VIO 时允许用飞控本地位置作为任务导航源；预检仍要求本地位置新鲜。
+    bool navigation_px4_fallback = false;
 };
 
 struct MissionInput {
@@ -95,6 +128,10 @@ struct MissionOutput {
     MissionReason reason = MissionReason::kNone;
     FlightRequest request = FlightRequest::kNone;
     std::optional<GuidanceCmd> setpoint;
+    // 搜索阶段原地偏航：与 setpoint 二选一；由飞行端口单独发送，不改 GuidanceCmd 契约。
+    std::optional<float> yaw_rate;
+    // yaw_rate 有效时的位置保持点（搜索点，不是当前可能被吹偏的位置）。
+    Vec3 yaw_hold_ned;
     bool run_guidance = false;    // 本拍由 GuidanceLoop::run_once() 独占指令出口。
     bool reset_guidance = false;  // 进入 Strike 的首拍；先重置制导记忆，再运行。
     bool state_changed = false;

@@ -20,7 +20,7 @@ struct VioPosePublishState {
 };
 
 // VIO 在内部线程处理数据；这里仅门控并发布最新位姿，不等待新数据。
-bool publishVioPose(IVIO& vio, Communicator& comm, bool send, int max_age_ms, VioPosePublishState& publish_state);
+bool publishVioPose(IVIO& vio, Communicator& comm, bool send, bool yaw_only, int max_age_ms, VioPosePublishState& publish_state);
 void logAppStatus(const Communicator& comm, const IVIO& vio, const CameraService& camera, const VioPosePublishState& publish_state, uint64_t overruns);
 
 void logAppStopped(const IVIO& vio, const VioPosePublishState& publish_state);

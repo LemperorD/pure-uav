@@ -18,7 +18,8 @@ target_include_directories(
           ${CMAKE_SOURCE_DIR}/src/vio/src ${OpenCV_INCLUDE_DIRS}
 )
 target_link_libraries(
-  camera_server PRIVATE pure_camera_config pure_camera_ipc vio_camera ${OpenCV_LIBS}
+  camera_server PRIVATE pure_camera_config pure_camera_ipc vio_camera
+                        ${OpenCV_LIBS}
 )
 
 # 相机服务直接链接 OrbbecSDK，把 SDK 目录写进 RPATH，运行时无需 LD_LIBRARY_PATH。
@@ -34,4 +35,36 @@ set_target_properties(
 )
 if(TARGET vio_live)
   add_dependencies(vio_live camera_server)
+endif()
+
+# ---------------------------------------------------------------------------
+# sim_camera_server：Gazebo 相机 -> V2 共享内存（仅仿真构建；需要 gz-transport）。 不改变
+# camera_server 的 Orbbec 路径，只用同一份 camera_frame.hpp 协议。
+# ---------------------------------------------------------------------------
+find_package(PkgConfig QUIET)
+if(PkgConfig_FOUND)
+  pkg_check_modules(GZ_TRANSPORT QUIET IMPORTED_TARGET gz-transport13)
+  pkg_check_modules(GZ_MSGS QUIET IMPORTED_TARGET gz-msgs10)
+endif()
+if(TARGET PkgConfig::GZ_TRANSPORT AND TARGET PkgConfig::GZ_MSGS)
+  add_executable(sim_camera_server sim_camera_server.cpp)
+  target_include_directories(
+    sim_camera_server
+    PRIVATE ${CMAKE_SOURCE_DIR}/src/common
+            ${CMAKE_SOURCE_DIR}/src/detection-rt/include
+            ${CMAKE_SOURCE_DIR}/src/camera
+  )
+  target_link_libraries(
+    sim_camera_server PRIVATE pure_camera_ipc PkgConfig::GZ_TRANSPORT
+                              PkgConfig::GZ_MSGS
+  )
+  set_target_properties(
+    sim_camera_server PROPERTIES RUNTIME_OUTPUT_DIRECTORY
+                                 ${CMAKE_SOURCE_DIR}/bin
+  )
+  message(STATUS "sim_camera_server: enabled (gz-transport13)")
+else()
+  message(
+    STATUS "sim_camera_server: skipped (gz-transport13/gz-msgs10 not found)"
+  )
 endif()

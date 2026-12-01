@@ -17,11 +17,32 @@ bool loadRuntimeConfig(const std::string& path, RuntimeConfig& out, std::string&
             throw std::invalid_argument("expected a single mission mapping");
         }
         auto& m = config.mission;
-        const std::pair<const char*, double*> doubles[] = {
-            {"takeoff_height_m", &m.takeoff_height_m},           {"position_tolerance_m", &m.position_tolerance_m},   {"settled_speed_mps", &m.settled_speed_mps},     {"settle_time_s", &m.settle_time_s},         {"pose_max_age_s", &m.pose_max_age_s},       {"target_max_age_s", &m.target_max_age_s},
-            {"target_lost_timeout_s", &m.target_lost_timeout_s}, {"min_target_confidence", &m.min_target_confidence}, {"preflight_timeout_s", &m.preflight_timeout_s}, {"setup_timeout_s", &m.setup_timeout_s},     {"takeoff_timeout_s", &m.takeoff_timeout_s}, {"search_timeout_s", &m.search_timeout_s},
-            {"strike_timeout_s", &m.strike_timeout_s},           {"return_timeout_s", &m.return_timeout_s},           {"landing_timeout_s", &m.landing_timeout_s},     {"mission_timeout_s", &m.mission_timeout_s}, {"request_retry_s", &m.request_retry_s},     {"prestream_s", &config.prestream_s},
-            {"max_setpoint_gap_s", &config.max_setpoint_gap_s}};
+        const std::pair<const char*, double*> doubles[] = {{"takeoff_height_m", &m.takeoff_height_m},
+                                                           {"position_tolerance_m", &m.position_tolerance_m},
+                                                           {"settled_speed_mps", &m.settled_speed_mps},
+                                                           {"settle_time_s", &m.settle_time_s},
+                                                           {"pose_max_age_s", &m.pose_max_age_s},
+                                                           {"target_max_age_s", &m.target_max_age_s},
+                                                           {"target_lost_timeout_s", &m.target_lost_timeout_s},
+                                                           {"min_target_confidence", &m.min_target_confidence},
+                                                           {"preflight_timeout_s", &m.preflight_timeout_s},
+                                                           {"setup_timeout_s", &m.setup_timeout_s},
+                                                           {"takeoff_timeout_s", &m.takeoff_timeout_s},
+                                                           {"search_timeout_s", &m.search_timeout_s},
+                                                           {"target_max_range_m", &m.target_max_range_m},
+                                                           {"search_yaw_rate_rps", &m.search_yaw_rate_rps},
+                                                           {"search_yaw_gain_rps_per_px", &m.search_yaw_gain_rps_per_px},
+                                                           {"search_yaw_deadband_px", &m.search_yaw_deadband_px},
+                                                           {"search_yaw_center_u_px", &m.search_yaw_center_u_px},
+                                                           {"search_yaw_sweep_rad", &m.search_yaw_sweep_rad},
+                                                           {"strike_timeout_s", &m.strike_timeout_s},
+                                                           {"return_timeout_s", &m.return_timeout_s},
+                                                           {"landing_timeout_s", &m.landing_timeout_s},
+                                                           {"mission_timeout_s", &m.mission_timeout_s},
+                                                           {"request_retry_s", &m.request_retry_s},
+                                                           {"prestream_s", &config.prestream_s},
+                                                           {"strike_speed_mps", &m.strike_speed_mps},
+                                                           {"max_setpoint_gap_s", &config.max_setpoint_gap_s}};
         for (const auto& entry : root["mission"]) {
             const auto key = entry.first.as<std::string>();
             bool known = false;
@@ -36,12 +57,56 @@ bool loadRuntimeConfig(const std::string& path, RuntimeConfig& out, std::string&
                 m.target_class = entry.second.as<int>();
                 known = true;
             }
+            if (key == "search_north_m") {
+                m.search_north_m = entry.second.as<double>();
+                known = true;
+            }
+            if (key == "search_east_m") {
+                m.search_east_m = entry.second.as<double>();
+                known = true;
+            }
+            if (key == "search_altitude_m") {
+                m.search_altitude_m = entry.second.as<double>();
+                known = true;
+            }
+            if (key == "strike_north_m") {
+                m.strike_north_m = entry.second.as<double>();
+                known = true;
+            }
+            if (key == "strike_east_m") {
+                m.strike_east_m = entry.second.as<double>();
+                known = true;
+            }
+            if (key == "strike_altitude_m") {
+                m.strike_altitude_m = entry.second.as<double>();
+                known = true;
+            }
+            if (key == "impact_hold_s") {
+                m.impact_hold_s = entry.second.as<double>();
+                known = true;
+            }
+            if (key == "retreat_distance_m") {
+                m.retreat_distance_m = entry.second.as<double>();
+                known = true;
+            }
+            if (key == "retreat_speed_mps") {
+                m.retreat_speed_mps = entry.second.as<double>();
+                known = true;
+            }
+            if (key == "cruise_timeout_s") {
+                m.cruise_timeout_s = entry.second.as<double>();
+                known = true;
+            }
             if (key == "target_confirm_frames") {
                 const int frames = entry.second.as<int>();
                 if (frames < 1 || frames > 100) {
                     throw std::invalid_argument("target_confirm_frames must be in 1..100");
                 }
                 m.target_confirm_frames = static_cast<unsigned>(frames);
+                known = true;
+            }
+            if (key == "navigation_px4_fallback") {
+                m.navigation_px4_fallback = entry.second.as<bool>();
                 known = true;
             }
             if (!known) {

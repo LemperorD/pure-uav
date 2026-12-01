@@ -19,6 +19,7 @@ class MavlinkMissionPort final : public mission::MissionFlightPort {
     MavlinkMissionPort(Communicator& comm, double pose_max_age_s, int heartbeat_max_age_ms, PreflightConfig preflight);
     mission::FlightFeedback feedback(double now_s) override;
     bool send(const GuidanceCmd& command, std::uint64_t session) override;
+    bool sendYawRate(float yaw_rate_rps, const Vec3& hold_ned, std::uint64_t session) override;
     bool request(mission::FlightRequest request, std::uint64_t session) override;
 
   private:
@@ -40,6 +41,7 @@ class MissionGuidanceRunner final : public mission::MissionGuidancePort {
     explicit MissionGuidanceRunner(GuidanceAppParams params);
     bool ready() const override;
     bool reset() override;
+    void setTerminalCommit(bool active) override;
     std::optional<GuidanceCmd> step(const mission::MissionInput& input) override;
 
   private:
@@ -59,6 +61,9 @@ class MissionGuidanceRunner final : public mission::MissionGuidancePort {
     GuidanceAppParams params_;
     flight::GuidanceFlightLog log_;  // 中间量日志（YAML: log.*）；不参与制导
     std::optional<flight::GuidanceLoop> loop_;
+    bool terminal_commit_ = false;
+    std::optional<GuidanceCmd> last_terminal_cmd_;
+    double last_terminal_cmd_s_ = -1.0;
 };
 
 }  // namespace pure_uav::app

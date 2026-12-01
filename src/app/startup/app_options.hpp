@@ -8,11 +8,19 @@ namespace pure_uav::app {
 struct AppOptions {
     bool help = false;
     bool no_send = false;
+    // 仅关闭发给 PX4 的 VIO ODOMETRY，任务指令仍正常发送；仿真里让 PX4 用
+    // Gazebo/GPS 自身位置，避免 VIO 漂移污染 EKF。
+    bool no_vio_odometry = false;
+    // 仿真折中：只把 VIO 的姿态/yaw 给 PX4，位置和速度发 NaN，避免 VIO 漂移
+    // 污染 EKF 位置；PX4 位置仍由 Gazebo GPS 提供。
+    bool vio_yaw_only = false;
     bool check_config = false;
     bool no_detection = false;
     bool external_camera = false;
     bool mission = false;
     std::string mission_config = "config/mission.yaml";
+    // 仿真撞击事件文件：内容为 epoch 毫秒；为空表示不启用。
+    std::string strike_contact_file;
     std::string detect_bin, detection_config;
     std::vector<std::string> detect_args;
     std::string config = "config/app.yaml";

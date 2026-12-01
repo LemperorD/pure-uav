@@ -51,7 +51,7 @@ class PNGuidance final : public IGuidance {
     void init() override;
     void stop() override;
     bool initialized() const override;
-    const mission::RuntimeStatus& guide(bool return_requested) override;
+    const mission::RuntimeStatus& guide(bool return_requested, bool manual_takeover = false, bool strike_confirmed = false) override;
     int targetPublisherFd() const override;
 
   private:

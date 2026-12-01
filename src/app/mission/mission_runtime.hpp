@@ -19,6 +19,12 @@ class MissionFlightPort {
     virtual ~MissionFlightPort() = default;
     virtual FlightFeedback feedback(double now_s) = 0;
     virtual bool send(const GuidanceCmd& command, std::uint64_t session) = 0;
+    // 搜索段原地 yaw_rate：不占用 GuidanceCmd 的 type_mask 契约。
+    // hold_ned 是位置保持点，避免只保持“当前位置”时被吹偏。
+    // 默认 true 让只实现 send 的假飞控保持可用；真实端口覆盖。
+    virtual bool sendYawRate(float /*yaw_rate_rps*/, const Vec3& /*hold_ned*/, std::uint64_t /*session*/) {
+        return true;
+    }
     virtual bool request(FlightRequest request, std::uint64_t session) = 0;
 };
 
@@ -27,6 +33,9 @@ class MissionGuidancePort {
     virtual ~MissionGuidancePort() = default;
     virtual bool ready() const = 0;
     virtual bool reset() = 0;
+    // 末段视觉已经贴近目标时，允许在短暂丢框期间沿用最后一条有效速度指令。
+    virtual void setTerminalCommit(bool /*active*/) {
+    }
     // 仅计算，不能自行向飞控发送。Runtime 统一仲裁指令出口。
     virtual std::optional<GuidanceCmd> step(const MissionInput& input) = 0;
 };
@@ -53,6 +62,7 @@ struct RuntimeConfig {
 
 struct RuntimeStatus {
     MissionOutput mission;
+    Vec3 position_ned;  // 最近一拍任务看到的导航位置（PX4 本地 NED，调试用）。
     std::uint64_t setpoints_sent = 0;
     std::uint64_t requests_sent = 0;
     std::uint64_t would_send = 0;

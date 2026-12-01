@@ -5,6 +5,8 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <exception>
 #include <filesystem>
@@ -263,7 +265,13 @@ void VioRuntime::Impl::run() noexcept {
                         } else if (options.use_depth_init)
                             ++st.depth_frames_rejected;
                         const int64_t image_host_ns = pending->host_ns;
+                        const auto feed_t0 = std::chrono::steady_clock::now();
                         const bool fed = estimator.feedImage(pending->gray, image_unix_us);
+                        const auto feed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - feed_t0).count();
+                        static const bool time_debug = std::getenv("PURE_VIO_TIME") != nullptr;
+                        if (time_debug) {
+                            std::fprintf(stderr, "[viotime] feed=%.1f ms depth=%d frames_fed=%llu dropped=%llu\n", feed_ms, pending->depth_mm.empty() ? 0 : 1, static_cast<unsigned long long>(st.frames_fed), static_cast<unsigned long long>(st.frames_dropped));
+                        }
                         pending.reset();
                         if (fed)
                             ++st.frames_fed;

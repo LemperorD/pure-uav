@@ -1,10 +1,12 @@
 #include "detection_runtime.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <exception>
+#include <limits>
 #include <mutex>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
@@ -36,17 +38,95 @@ bool validResult(const FrameResult& result, const RuntimeConfig& config, int wid
     }
     return std::isfinite(result.infer_ms) && result.infer_ms >= 0;
 }
-void selectPrimary(FrameResult& result) {
+struct PrimaryTrack {
+    bool valid = false;
+    double u = 0.0;
+    double v = 0.0;
+    double w = 0.0;
+    double h = 0.0;
+    int64_t last_ns = 0;
+};
+
+// 按上一帧目标中心做时序跟踪，避免多个红色框之间按置信度乱跳。
+// 置信度只在“没有可延续目标”时使用；跳变过大时允许重置。
+void selectPrimary(FrameResult& result, PrimaryTrack& track) {
     result.u_px = result.v_px = result.w_px = result.h_px = result.conf = 0;
     result.class_id = -1;
     if (!result.present) {
+        if (track.valid && steadyNs() - track.last_ns > 300000000LL) {
+            track.valid = false;
+        }
         return;
     }
-    int best_index = 0;
-    for (int index = 1; index < result.count; ++index) {
-        if (result.boxes[index].conf > result.boxes[best_index].conf) {
-            best_index = index;
+    const int64_t now_ns = steadyNs();
+    const double image_area = static_cast<double>(result.width) * static_cast<double>(result.height);
+    auto plausible = [&](const DetectionBox& box) {
+        const double w = box.x2 - box.x1;
+        const double h = box.y2 - box.y1;
+        if (w < 5.0 || h < 5.0 || image_area <= 0.0) {
+            return false;
         }
+        const double ratio = w / h;
+        // 装甲板接近方形；排除横贯画面的灯条/大块红色误检。
+        if (ratio < 0.35 || ratio > 3.0 || w * h > image_area * 0.25) {
+            return false;
+        }
+        // 首次捕获时装甲板在 2~3 m 处通常只有几十像素；近处整块底座/灯带
+        // 会达到 150~300 px，不能让它成为视觉制导目标。已锁定后允许框随距离变大。
+        if (!track.valid && (w > 140.0 || h > 140.0)) {
+            return false;
+        }
+        // 低空正对装甲时，装甲板中心应在画面中部；贴地的底座/地面红块会落到
+        // 画面下缘（v>300），首次捕获时排除。
+        const double center_v = (static_cast<double>(box.y1) + box.y2) * 0.5;
+        if (!track.valid && center_v > 300.0) {
+            return false;
+        }
+        return true;
+    };
+    int best_index = -1;
+    double best_score = std::numeric_limits<double>::infinity();
+    const bool have_previous = track.valid && now_ns - track.last_ns <= 300000000LL;
+    if (have_previous) {
+        for (int index = 0; index < result.count; ++index) {
+            const auto& box = result.boxes[index];
+            if (!plausible(box)) {
+                continue;
+            }
+            const double u = (static_cast<double>(box.x1) + box.x2) * 0.5;
+            const double v = (static_cast<double>(box.y1) + box.y2) * 0.5;
+            const double w = box.x2 - box.x1;
+            const double h = box.y2 - box.y1;
+            const double du = std::abs(u - track.u);
+            const double dv = std::abs(v - track.v);
+            const double max_du = std::max(70.0, track.w * 1.5);
+            const double max_dv = std::max(70.0, track.h * 1.5);
+            if (du > max_du || dv > max_dv) {
+                continue;
+            }
+            const double size_penalty = 20.0 * (std::abs(w - track.w) / std::max(track.w, 1.0) + std::abs(h - track.h) / std::max(track.h, 1.0));
+            const double score = std::hypot(du, dv) + size_penalty + (1.0 - box.conf) * 10.0;
+            if (score < best_score) {
+                best_score = score;
+                best_index = index;
+            }
+        }
+    }
+    if (best_index < 0) {
+        // 没有历史目标，或目标被遮挡/跳变：取置信度最高的合理框。
+        for (int index = 0; index < result.count; ++index) {
+            const auto& box = result.boxes[index];
+            if (plausible(box) && (best_index < 0 || box.conf > result.boxes[best_index].conf)) {
+                best_index = index;
+            }
+        }
+    }
+    if (best_index < 0) {
+        // 所有框都不满足装甲板的几何门限（整块底座/灯带/贴地红块）时，
+        // 宁可输出“无目标”，也不要退化成上一个/任意框把制导带向底座。
+        track.valid = false;
+        result.present = false;
+        return;
     }
     const auto& box = result.boxes[best_index];
     result.u_px = (static_cast<double>(box.x1) + box.x2) * 0.5;
@@ -55,6 +135,12 @@ void selectPrimary(FrameResult& result) {
     result.h_px = box.y2 - box.y1;
     result.conf = box.conf;
     result.class_id = box.class_id;
+    track.u = result.u_px;
+    track.v = result.v_px;
+    track.w = result.w_px;
+    track.h = result.h_px;
+    track.last_ns = now_ns;
+    track.valid = true;
 }
 }  // namespace
 
@@ -114,6 +200,7 @@ struct DetectionRuntime::Impl {
     Stats counters;
     uint64_t session = 0, generation = 0, epoch = 0, last_seq = 0;
     int64_t cutoff_ns = 0, last_capture_ns = 0, last_admitted_ns = 0;
+    PrimaryTrack primary_track;
 
     Impl(const RuntimeConfig& settings, std::unique_ptr<InferenceBackend> engine, const DepthRangeCalibration& calibration) : config(settings), range_calibration(calibration), backend(std::move(engine)) {
     }
@@ -162,11 +249,24 @@ struct DetectionRuntime::Impl {
                 if (!validResult(result, config, frame.width, frame.height)) {
                     throw std::runtime_error("Detection backend returned invalid boxes or model classes");
                 }
-                selectPrimary(result);
+                // 先写图像尺寸，selectPrimary 的“合理框”过滤才能排除横贯画面的灯条。
+                result.width = frame.width;
+                result.height = frame.height;
+                selectPrimary(result, primary_track);
                 // 同一任务持有彩色及深度，推理延迟不会换成较新的深度。
                 const auto color_us = frame.host_ns > 0 ? static_cast<uint64_t>(frame.host_ns / 1000) : 0;
                 if (result.present && frame.width == range_calibration.color.width && frame.height == range_calibration.color.height) {
-                    projector.update(frame.depth_mm, depthTimestampFromColor(color_us, frame.device_us, frame.depth_device_us));
+                    const uint64_t depth_ts = depthTimestampFromColor(color_us, frame.device_us, frame.depth_device_us);
+                    const bool updated = projector.update(frame.depth_mm, depth_ts);
+                    static const bool depth_debug = std::getenv("PURE_DEPTH_DEBUG") != nullptr;
+                    if (depth_debug) {
+                        static int debug_count = 0;
+                        if (++debug_count % 5 == 1) {
+                            std::fprintf(stderr, "[depthdbg] calib=%d configured=%d depth=%dx%d type=%d empty=%d color_us=%llu dev_us=%lld depth_dev_us=%lld ts=%llu updated=%d u=%.1f v=%.1f\n", range_calibration.valid() ? 1 : 0, projector.configured() ? 1 : 0, frame.depth_mm.cols,
+                                         frame.depth_mm.rows, frame.depth_mm.type(), frame.depth_mm.empty() ? 1 : 0, static_cast<unsigned long long>(color_us), static_cast<long long>(frame.device_us), static_cast<long long>(frame.depth_device_us), static_cast<unsigned long long>(depth_ts),
+                                         updated ? 1 : 0, result.u_px, result.v_px);
+                        }
+                    }
                 } else {
                     projector.clear();
                 }

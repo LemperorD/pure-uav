@@ -34,6 +34,7 @@ class MissionController {
     void returnHome(MissionReason reason, const MissionInput& input);
     bool poseUsable(const MissionInput& input) const;
     bool targetUsable(const MissionInput& input) const;
+    bool targetGeometryOk(const guidance::flight::GuidanceTargetSample& target) const;
     bool settled(const MissionInput& input, const Vec3& destination);
     bool requestDue(double now_s);
     MissionOutput output(const MissionInput& input, MissionState previous);
@@ -47,15 +48,33 @@ class MissionController {
     double settled_since_s_ = -1.0;
     double last_request_s_ = -1.0;
     double last_target_s_ = -1.0;
+    double last_target_range_m_ = 0.0;
+    double pose_invalid_since_s_ = -1.0;
     std::uint64_t last_target_boot_us_ = 0;
     unsigned confirmed_frames_ = 0;
     bool have_home_ = false;
     bool strike_confirmed_ = false;
+    bool strike_attempted_ = false;
     bool holding_after_loss_ = false;
+    bool strike_aligned_ = false;
+    double strike_align_since_s_ = -1.0;
+    double visual_altitude_trim_m_ = 0.0;
+    bool retreat_mode_ = false;
+    double yaw_rate_cmd_rps_ = 0.0;
+    bool yaw_scan_active_ = false;
+    double yaw_scan_last_s_ = -1.0;
+    double yaw_scan_dir_ = 1.0;
+    double yaw_scan_accum_rad_ = 0.0;
     Vec3 home_ned_;
     Vec3 takeoff_ned_;
+    Vec3 cruise_ned_;
+    Vec3 return_ned_;
     Vec3 search_ned_;
+    Vec3 strike_ned_;
+    Vec3 strike_push_ned_;
+    Vec3 strike_dir_ned_;
     Vec3 loss_hold_ned_;
+    Vec3 retreat_dir_;
 };
 
 }  // namespace pure_uav::app::mission

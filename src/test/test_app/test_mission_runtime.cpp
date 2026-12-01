@@ -43,6 +43,10 @@ struct Flight final : MissionFlightPort {
         }
         return send_ok;
     }
+    bool sendYawRate(float /*yaw_rate_rps*/, const Vec3& /*hold_ned*/, std::uint64_t session) override {
+        check(session == value.session, "wrong yaw send session");
+        return send_ok;
+    }
     bool request(FlightRequest request, std::uint64_t session) override {
         check(session == value.session, "wrong request session");
         ++requests;
@@ -97,6 +101,7 @@ struct Scenario {
         c.prestream_s = 0.15;
         c.max_setpoint_gap_s = 0.05;
         c.mission.settle_time_s = 0.05;
+        c.mission.retreat_distance_m = 0.2;
         c.mission.target_confirm_frames = 2;
         return c;
     }
@@ -112,12 +117,17 @@ struct Scenario {
         while (runtime.status().mission.state != state && max_ticks-- > 0) {
             tick();
         }
+        if (runtime.status().mission.state != state) {
+            std::fprintf(stderr, "reach requested=%d actual=%d reason=%d\n", static_cast<int>(state), static_cast<int>(runtime.status().mission.state), static_cast<int>(runtime.status().mission.reason));
+        }
         check(runtime.status().mission.state == state, "runtime failed to reach requested state");
     }
     void strike() {
         reach(MissionState::kSearch);
         signals.target.present = signals.target.has_range = true;
         signals.target.conf = 0.9;
+        signals.target.u_px = 320;
+        signals.target.v_px = 240;
         signals.target.range_m = 2;
         reach(MissionState::kStrike);
     }
@@ -207,6 +217,8 @@ void failureAndShutdown() {
     guidance_failure.guidance.reset_ok = false;
     guidance_failure.signals.target.present = guidance_failure.signals.target.has_range = true;
     guidance_failure.signals.target.conf = 0.9;
+    guidance_failure.signals.target.u_px = 320;
+    guidance_failure.signals.target.v_px = 240;
     guidance_failure.signals.target.range_m = 2;
     guidance_failure.reach(MissionState::kAborted);
     check(guidance_failure.guidance.steps == 0, "failed guidance reset still ran");

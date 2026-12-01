@@ -69,8 +69,11 @@ struct Scenario {
         input.target.present = input.target.has_range = true;
         input.target.conf = 0.9;
         input.target.class_id = 1;
-        input.target.u_px = 320;
+        input.target.u_px = 313.0;
         input.target.v_px = 240;
+        input.target.w_px = 30.0;
+        input.target.h_px = 23.0;
+        input.target.has_box = true;
         input.target.range_m = 2.0;
         input.target_time_s = input.now_s + 0.02;
     }
@@ -95,17 +98,23 @@ void nominalMission() {
         s.target();
         out = s.tick();
     }
-    check(out.run_guidance && out.reset_guidance, "strike did not acquire and reset guidance");
-    out = s.tick();
-    check(out.run_guidance && !out.reset_guidance, "guidance reset repeated");
+    check(!out.run_guidance && out.reset_guidance && out.yaw_rate, "strike did not enter visual alignment");
+    for (int frame = 0; frame < 20; ++frame) {
+        s.target();
+        out = s.tick();
+    }
+    check(!out.run_guidance && out.setpoint && out.setpoint->mode == GuidanceMode::POS_WITH_VEL_FEEDFORWARD, "strike did not commit along plate normal");
     s.input.strike_confirmed = true;
     s.input.ins.p.x += 2.0;
     out = s.tick();
-    check(out.state == MissionState::kReturnHome && out.strike_confirmed && out.setpoint, "strike confirmation did not return home");
-    check(std::abs(out.setpoint->x - 2.0F) < 1e-6F && std::abs(out.setpoint->z + 1.9F) < 1e-6F, "return point was not above launch point");
+    check(out.state == MissionState::kReturnHome && out.strike_confirmed && out.setpoint, "strike confirmation did not start retreat");
+    check(out.setpoint->mode == GuidanceMode::VELOCITY && std::abs(out.setpoint->vz) < 1e-6F, "retreat was not a zero-vertical velocity command");
     s.input.ins.p.x = 2.0;
+    s.input.ins.p.z = -1.9;
     s.reach(MissionState::kLanding);
-    noControl(s.tick());       // 降落请求已在进入该阶段时发出，重试间隔内不重复请求。
+    s.input.ins.p.z = -0.4;
+    check(s.tick().request == FlightRequest::kLand, "landing request missing");
+    noControl(s.tick());       // 降落请求已发出，重试间隔内不重复请求。
     s.input.offboard = false;  // 飞控自主降落可以退出 Offboard。
     s.input.landed = true;
     check(s.tick().state == MissionState::kLanding, "landing completed while still armed");
@@ -168,12 +177,13 @@ void targetConfirmationAndLoss() {
     s.tick();
     check(s.mission.state() == MissionState::kSearch, "missing target failed to reset confirmation");
     s.target();
-    check(s.tick().run_guidance, "three new frames did not activate guidance");
+    auto out = s.tick();
+    check(!out.run_guidance && out.yaw_rate, "three new frames did not enter strike alignment");
     s.input.ins.p.x += 0.8;
     s.input.target.present = false;
-    auto out = s.tick();
-    check(!out.run_guidance && out.setpoint && std::abs(out.setpoint->x - 2.8F) < 1e-6F, "lost target did not hold current position");
-    s.reach(MissionState::kSearch);
+    out = s.tick();
+    check(!out.run_guidance && !out.setpoint && out.yaw_rate && std::abs(out.yaw_hold_ned.x - 2.0) < 1e-9, "lost target did not hold the approach point for alignment");
+    check(s.mission.state() == MissionState::kStrike, "near-range target loss left strike prematurely");
     check(!s.tick().run_guidance, "target loss left guidance active");
 
     for (int invalid = 0; invalid < 6; ++invalid) {
@@ -226,15 +236,15 @@ void rangeLossDuringStrike() {
     s.input.target.has_range = false;
     s.input.target.range_m = 0.0;
     auto out = s.tick();
-    check(!out.run_guidance && out.setpoint && std::abs(out.setpoint->x - 2.8F) < 1e-6F, "lost range did not hold position");
+    check(!out.run_guidance && !out.setpoint && out.yaw_rate, "lost range did not hold alignment");
     check(out.state == MissionState::kStrike, "single lost range left strike immediately");
-    // 超过 target_lost_timeout_s（默认 0.5 s）仍无有效测距才回搜索，目标框继续更新也不累计确认。
-    for (int i = 0; i < 40 && s.mission.state() == MissionState::kStrike; ++i) {
+    // 近距离（<3 m）丢测距不能退回搜索点；末段继续沿已知板法向压入，直到撞板超时。
+    for (int i = 0; i < 120 && s.mission.state() == MissionState::kStrike; ++i) {
         s.input.target.present = true;
         s.input.target.has_range = false;
         s.tick();
     }
-    check(s.mission.state() == MissionState::kSearch, "range loss did not return to search after timeout");
+    check(s.mission.state() == MissionState::kStrike, "near-range range loss left strike prematurely");
     check(!s.tick().strike_confirmed, "range loss fabricated strike success");
 }
 

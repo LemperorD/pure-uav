@@ -129,7 +129,7 @@ int main(int argc, char** argv) {
         const auto& status = guidance->guide(false);
         check(status.setpoints_sent == 0 && status.requests_sent == 0, "disconnected guidance sent a flight command");
         VioPosePublishState state;
-        check(!publishVioPose(*vio, comm, false, 100, state), "publisher ignored stopped abstract VIO");
+        check(!publishVioPose(*vio, comm, false, false, 100, state), "publisher ignored stopped abstract VIO");
 
         auto detector = detection_factory->createDetector();
         detector->setGuidance(guidance);
