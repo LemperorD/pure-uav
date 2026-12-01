@@ -116,13 +116,16 @@ MissionController::MissionController(MissionConfig config) : config_(config) {
     if (!std::isfinite(config.search_yaw_deadband_px) || config.search_yaw_deadband_px < 0.0 || config.search_yaw_deadband_px >= config.search_yaw_center_u_px || config.search_yaw_rate_rps > 1.0) {
         throw std::invalid_argument("mission: invalid search yaw deadband/rate");
     }
+    if (!std::isfinite(config.search_yaw_candidate_hold_s) || config.search_yaw_candidate_hold_s < 0.0 || !std::isfinite(config.search_yaw_candidate_rate_rps) || config.search_yaw_candidate_rate_rps < 0.0 || config.search_yaw_candidate_rate_rps > 1.0) {
+        throw std::invalid_argument("mission: invalid search yaw candidate hold/rate");
+    }
     if (!std::isfinite(config.camera_height_above_body_m) || config.camera_height_above_body_m <= 0.0 || !std::isfinite(config.camera_forward_offset_m) || std::abs(config.camera_forward_offset_m) > 1.0 || !std::isfinite(config.camera_lateral_offset_m) || std::abs(config.camera_lateral_offset_m) > 1.0 ||
         !std::isfinite(config.roi_size_px) || config.roi_size_px < 0.0 || config.roi_size_px > 640.0 || !std::isfinite(config.roi_max_range_m) || config.roi_max_range_m < 0.5 || !std::isfinite(config.strike_align_u_offset_px) ||
         !std::isfinite(config.strike_vertical_gain_m_per_px) || config.strike_vertical_gain_m_per_px <= 0.0 || !std::isfinite(config.strike_altitude_trim_limit_m) || config.strike_altitude_trim_limit_m <= 0.0) {
         throw std::invalid_argument("mission: invalid camera/visual alignment geometry");
     }
-    if (!std::isfinite(config.min_target_confidence) || config.min_target_confidence < 0.0 || config.min_target_confidence > 1.0 || config.target_class < -1 || config.target_confirm_frames == 0 || config.takeoff_height_m <= config.position_tolerance_m ||
-        config.takeoff_height_m > std::numeric_limits<float>::max() / 4.0) {
+    if (!std::isfinite(config.min_target_confidence) || config.min_target_confidence < 0.0 || config.min_target_confidence > 1.0 || config.target_class < -1 || config.target_confirm_frames == 0 || !std::isfinite(config.target_confirm_window_s) || config.target_confirm_window_s < 0.0 ||
+        (config.target_confirm_window_s > 0.0 && config.target_confirm_frames > 16) || config.takeoff_height_m <= config.position_tolerance_m || config.takeoff_height_m > std::numeric_limits<float>::max() / 4.0) {
         throw std::invalid_argument("mission: invalid target selection or takeoff tolerance");
     }
     std::printf("[MISSION] cfg search=(%.3f,%.3f,alt=%.3f) takeoff=%.3f camera_h=%.3f u_off=%.2f v_gain=%.6f trim=%.3f roi=%.0fpx\n", config_.search_north_m, config_.search_east_m, config_.search_altitude_m, config_.takeoff_height_m, config_.camera_height_above_body_m, config_.strike_align_u_offset_px,
@@ -159,6 +162,10 @@ void MissionController::enter(MissionState state, double now_s) {
         yaw_scan_accum_rad_ = 0.0;
         yaw_scan_active_ = false;
         yaw_rate_cmd_rps_ = 0.0;
+        last_target_seen_s_ = -1.0;
+        last_target_u_px_ = 0.0;
+        confirm_hit_count_ = 0;
+        confirm_hit_times_s_.fill(0.0);
     }
 }
 
@@ -412,6 +419,14 @@ MissionOutput MissionController::tick(const MissionInput& input) {
             const bool target_seen = fresh(input.now_s, input.target_time_s, config_.target_max_age_s) && input.target.present && std::isfinite(input.target.u_px) && std::isfinite(input.target.v_px) && std::isfinite(input.target.conf) && input.target.conf >= config_.min_target_confidence &&
                                      input.target.conf <= 1.0 && (config_.target_class < 0 || input.target.class_id == config_.target_class) && targetGeometryOk(input.target);
             const bool target_centered = targetUsable(input) && std::abs(input.target.u_px - config_.search_yaw_center_u_px) <= config_.search_yaw_deadband_px;
+
+            if (at_search_point && target_seen) {
+                last_target_seen_s_ = input.now_s;
+                last_target_u_px_ = input.target.u_px;
+            }
+            const bool candidate_hold_enabled = config_.search_yaw_candidate_hold_s > 0.0;
+            const bool candidate_hold = candidate_hold_enabled && at_search_point && last_target_seen_s_ >= 0.0 && input.now_s - last_target_seen_s_ <= config_.search_yaw_candidate_hold_s;
+
             yaw_scan_active_ = false;
             yaw_rate_cmd_rps_ = 0.0;
             if (at_search_point) {
@@ -421,11 +436,20 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                     const double error_px = input.target.u_px - config_.search_yaw_center_u_px;
                     yaw_scan_dir_ = error_px >= 0.0 ? 1.0 : -1.0;
                     if (std::abs(error_px) > config_.search_yaw_deadband_px) {
-                        yaw_rate_cmd_rps_ = std::clamp(config_.search_yaw_gain_rps_per_px * error_px, -config_.search_yaw_rate_rps, config_.search_yaw_rate_rps);
+                        // 看到目标后降低转速，给检测和确认留出时间，避免冲过目标。
+                        const double max_rate = config_.search_yaw_candidate_rate_rps > 0.0 ? config_.search_yaw_candidate_rate_rps : config_.search_yaw_rate_rps;
+                        yaw_rate_cmd_rps_ = std::clamp(config_.search_yaw_gain_rps_per_px * error_px, -max_rate, max_rate);
                         yaw_scan_active_ = true;
                     } else {
                         yaw_scan_accum_rad_ = 0.0;
+                        // 目标已在死区内：若启用了候选保持，则持续下发 yaw=0 锁住机头；
+                        // 否则沿用原来的位置保持路径。
+                        yaw_scan_active_ = candidate_hold_enabled;
                     }
+                } else if (candidate_hold) {
+                    // 刚看到过目标但这一帧漏检：先停扫保持 0.5 s，不要立刻开环转走。
+                    yaw_scan_accum_rad_ = 0.0;
+                    yaw_scan_active_ = true;
                 } else {
                     // 没有检测到目标时原地来回扫；每次扫到 ±sweep 就反向。
                     yaw_scan_accum_rad_ += yaw_scan_dir_ * config_.search_yaw_rate_rps * dt;
@@ -440,7 +464,36 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                 yaw_scan_last_s_ = -1.0;
                 yaw_scan_accum_rad_ = 0.0;
             }
-            if (!at_search_point || !targetUsable(input) || !target_centered || !input.guidance_ready) {
+
+            if (config_.target_confirm_window_s > 0.0) {
+                // 滑动窗口确认：允许检测短暂丢帧，只要窗口内累计到足够命中就进入撞板。
+                unsigned keep = 0;
+                for (unsigned index = 0; index < confirm_hit_count_; ++index) {
+                    if (input.now_s - confirm_hit_times_s_[index] <= config_.target_confirm_window_s) {
+                        confirm_hit_times_s_[keep++] = confirm_hit_times_s_[index];
+                    }
+                }
+                confirm_hit_count_ = keep;
+                if (at_search_point && input.guidance_ready && targetUsable(input) && target_centered) {
+                    if (input.target.boot_us < last_target_boot_us_ || input.target_time_s < last_target_s_) {
+                        confirm_hit_count_ = 0;
+                        last_target_boot_us_ = 0;
+                        last_target_s_ = -1.0;
+                    } else if (input.target.boot_us > last_target_boot_us_ && input.target_time_s >= last_target_s_) {
+                        last_target_boot_us_ = input.target.boot_us;
+                        last_target_s_ = input.target_time_s;
+                        if (confirm_hit_count_ < kConfirmHitCapacity) {
+                            confirm_hit_times_s_[confirm_hit_count_++] = input.now_s;
+                        } else {
+                            for (unsigned index = 1; index < kConfirmHitCapacity; ++index) {
+                                confirm_hit_times_s_[index - 1] = confirm_hit_times_s_[index];
+                            }
+                            confirm_hit_times_s_[kConfirmHitCapacity - 1] = input.now_s;
+                        }
+                    }
+                }
+                confirmed_frames_ = confirm_hit_count_;
+            } else if (!at_search_point || !targetUsable(input) || !target_centered || !input.guidance_ready) {
                 confirmed_frames_ = 0;
             } else if (input.target.boot_us > last_target_boot_us_ && input.target_time_s >= last_target_s_) {
                 if (last_target_s_ >= 0.0 && input.target_time_s - last_target_s_ > config_.target_max_age_s) {

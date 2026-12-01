@@ -13,6 +13,9 @@ mission:
   min_target_confidence: 0.25  # 仿真渲染的装甲纹理不如实机，远处框置信度约 0.25~0.55。
   target_class: 1              # 只接受红方装甲（类别 1）。
   target_confirm_frames: 3
+  # 检测在缩放模型/远处目标上会断续丢帧：0.7 s 内累计 3 次中心命中即可确认，
+  # 不再要求连续 3 帧。0 表示保持旧的连续帧语义。
+  target_confirm_window_s: 0.70
   # 仿真导航直接用 PX4 本地位置，不依赖 VIO 时间基；实机保持 false。
   navigation_px4_fallback: true
 
@@ -56,6 +59,10 @@ mission:
   search_yaw_deadband_px: 35.0
   search_yaw_center_u_px: 320.0
   search_yaw_sweep_rad: 0.90
+  # 看到目标后先停扫保持 0.5 s，给滑动窗口确认留时间；追踪时限速 0.12 rad/s，
+  # 避免 0.25 rad/s 的扫掠速度冲过目标。没有目标时才恢复 0.25 rad/s 开环扫。
+  search_yaw_candidate_hold_s: 0.50
+  search_yaw_candidate_rate_rps: 0.12
   impact_hold_s: 0.8          # 撞板确认后零速悬停 0.8 s，让物理反弹可见，再后撤。
   retreat_distance_m: 2.5      # 撞板确认后沿进场反方向后撤 2.5 m，再回起飞点。
   retreat_speed_mps: 1.0       # 用速度指令后撤 2.5 s，避免追撞后漂移的位置点。

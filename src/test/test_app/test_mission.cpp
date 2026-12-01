@@ -298,6 +298,25 @@ void timeoutsAndCancellation() {
     check(return_timeout.mission.reason() == MissionReason::kStageTimeout, "return deadline did not delegate landing");
 }
 
+void windowedConfirmationAndHold() {
+    MissionConfig config;
+    config.target_confirm_window_s = 0.70;
+    config.search_yaw_candidate_hold_s = 0.50;
+    config.search_yaw_candidate_rate_rps = 0.12;
+    Scenario s(config);
+    s.search();
+    s.target();
+    s.tick();
+    s.input.target.present = false;
+    auto out = s.tick();
+    check(out.state == MissionState::kSearch && out.yaw_rate && !out.setpoint && std::abs(*out.yaw_rate) < 1e-6F, "candidate hold did not freeze yaw after a missed frame");
+    s.target();
+    s.tick();
+    s.target();
+    out = s.tick();
+    check(out.state == MissionState::kStrike, "windowed confirmation did not tolerate a missed frame");
+}
+
 void faultsReleaseControl() {
     for (int fault = 0; fault < 8; ++fault) {
         Scenario s;
@@ -369,6 +388,7 @@ int main() {
         nominalMission();
         preflightAndRequests();
         targetConfirmationAndLoss();
+        windowedConfirmationAndHold();
         rangeLossDuringStrike();
         timeoutsAndCancellation();
         faultsReleaseControl();

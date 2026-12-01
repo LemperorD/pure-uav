@@ -59,6 +59,9 @@ struct MissionConfig {
     double min_target_confidence = 0.60;
     int target_class = -1;  // -1 接受全部类别；与检测配置约定保持一致。
     unsigned target_confirm_frames = 3;
+    // 非零时改用滑动窗口计数：窗口内累计 target_confirm_frames 次命中即可确认，
+    // 允许检测短暂丢帧；0 保持原来的“连续帧”语义。
+    double target_confirm_window_s = 0.0;
     double preflight_timeout_s = 10.0;
     double setup_timeout_s = 10.0;
     double takeoff_timeout_s = 15.0;
@@ -105,6 +108,10 @@ struct MissionConfig {
     double search_yaw_deadband_px = 35.0;
     double search_yaw_center_u_px = 320.0;
     double search_yaw_sweep_rad = 0.90;
+    // 目标短暂丢帧时先停扫保持机头，不要立刻进入开环扫描；0 表示关闭。
+    double search_yaw_candidate_hold_s = 0.0;
+    // 看到目标后追踪时的 yaw 限速；0 表示沿用 search_yaw_rate_rps。
+    double search_yaw_candidate_rate_rps = 0.0;
     // 撞板确认后先零速保持一小段时间，让物理反弹可见；再沿进场反方向后撤。
     double impact_hold_s = 0.8;
     // 撞板确认后沿进场反方向后撤的距离，随后回起飞点降落。
