@@ -55,6 +55,7 @@ bool loadRuntimeConfig(const std::string& path, RuntimeConfig& out, std::string&
                                                            {"strike_speed_mps", &m.strike_speed_mps},
                                                            {"strike_normal_north_m", &m.strike_normal_north_m},
                                                            {"strike_normal_east_m", &m.strike_normal_east_m},
+                                                           {"strike_normal_down_m", &m.strike_normal_down_m},
                                                            {"strike_standoff_m", &m.strike_standoff_m},
                                                            {"press_duration_s", &m.press_duration_s},
                                                            {"press_depth_m", &m.press_depth_m},
@@ -79,6 +80,17 @@ bool loadRuntimeConfig(const std::string& path, RuntimeConfig& out, std::string&
             }
             if (key == "target_class") {
                 m.target_class = entry.second.as<int>();
+                known = true;
+            }
+            if (key == "target_mode") {
+                const auto mode = entry.second.as<std::string>();
+                if (mode == "visual") {
+                    m.target_mode = TargetMode::kVisual;
+                } else if (mode == "known_pose") {
+                    m.target_mode = TargetMode::kKnownPose;
+                } else {
+                    throw std::invalid_argument("target_mode must be visual or known_pose");
+                }
                 known = true;
             }
             if (key == "search_north_m") {

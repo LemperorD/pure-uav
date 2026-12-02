@@ -1,0 +1,90 @@
+# 基地中央板 known-pose 试验配置：不依赖 YOLO 确认，沿已知三维法向进场。
+# 目标为 red_base_armor_0_model，前表面中心 (11.453253, -0.000040, 1.081143)，
+# 外法向 (-0.461749, 0.000000, 0.887011)。前哨站配置 mission_sim.yaml 保持不变。
+mission:
+  takeoff_height_m: 4.4
+  position_tolerance_m: 0.20
+  settled_speed_mps: 0.20
+  settle_time_s: 0.50
+
+  pose_max_age_s: 2.00
+  target_max_age_s: 0.20
+  target_max_range_m: 5.0
+  target_lost_timeout_s: 2.00
+  min_target_confidence: 0.25
+  target_class: 1
+  target_confirm_frames: 3
+  target_confirm_window_s: 0.70
+  navigation_px4_fallback: true
+
+  # 已知目标模式：到 search 点稳定后直接进 strike，不等待检测。
+  target_mode: known_pose
+
+  # 沿板外法向退 2.5 m 的进场点（世界 x/y/z 约 10.298881 / -0.000067 / 3.298671）。
+  search_north_m: 11.398881
+  search_east_m: 1.099933
+  search_altitude_m: 1.638671
+
+  # 基地中板前表面中心相对起飞点 (-1.10,-1.10,0.02) 的 NED 偏移。
+  strike_north_m: 12.553253
+  strike_east_m: 1.099960
+  # known_pose 当前实验目标高度：相对板面中心抬高约 0.10 m，
+  # 用来补偿 x500 底部滑橇碰撞体相对机体质心的偏移，待实飞标定。
+  strike_altitude_m: -0.480000
+  strike_speed_mps: 0.55
+
+  # 板内三维法向（NED）：north/east/down；指向板面内部。
+  strike_normal_north_m: 0.461749
+  strike_normal_east_m: 0.000011
+  strike_normal_down_m: 0.887011
+  strike_standoff_m: 0.80
+
+  camera_height_above_body_m: 0.1188
+  camera_forward_offset_m: 0.06195
+  camera_lateral_offset_m: 0.0
+  # known_pose 不使用视觉 ROI；保留相机参数仅用于录像/诊断。
+  roi_size_px: 0.0
+  roi_max_range_m: 6.0
+  strike_align_u_offset_px: -3.28
+  strike_vertical_gain_m_per_px: 0.000140
+  strike_altitude_trim_limit_m: 0.047
+
+  search_yaw_rate_rps: 0.25
+  search_yaw_gain_rps_per_px: 0.0012
+  search_yaw_deadband_px: 35.0
+  search_yaw_center_u_px: 320.0
+  search_yaw_sweep_rad: 0.90
+  search_yaw_candidate_hold_s: 0.50
+  search_yaw_candidate_rate_rps: 0.12
+
+  impact_hold_s: 0.8
+  retreat_distance_m: 2.5
+  retreat_speed_mps: 1.0
+
+  # 第一轮只验证 known_pose 首次命中；press_duration_s=0 使首次接触后直接返航。
+  press_duration_s: 0.0
+  press_depth_m: 0.14
+  press_forward_speed_mps: 0.12
+  press_altitude_offset_m: -0.03
+  press_contact_loss_timeout_s: 0.35
+  press_wall_timeout_s: 0.0
+  press_recover_backoff_m: 0.40
+  press_recover_timeout_s: 1.00
+  press_reapply_timeout_s: 5.00
+  press_exit_backoff_m: 0.80
+  press_max_recover_count: 0
+  press_max_episodes: 0
+
+  preflight_timeout_s: 10.0
+  setup_timeout_s: 10.0
+  takeoff_timeout_s: 25.0
+  cruise_timeout_s: 20.0
+  search_timeout_s: 20.0
+  strike_timeout_s: 15.0
+  return_timeout_s: 40.0
+  landing_timeout_s: 45.0
+  mission_timeout_s: 100.0
+
+  request_retry_s: 1.0
+  prestream_s: 1.5
+  max_setpoint_gap_s: 0.20

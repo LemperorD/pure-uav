@@ -50,6 +50,10 @@ enum class MissionReason : std::uint8_t {
 // 边沿请求，由宿主异步执行。不要在 tick/VIO 发布线程等待 COMMAND_ACK。
 enum class FlightRequest : std::uint8_t { kNone, kOffboard, kArm, kLand };
 
+// 目标确认方式。kVisual 保持现有“搜索/YOLO 确认后进 strike”；kKnownPose 用于
+// 静态且位姿已知的目标（例如基地中央倾斜装甲板），不等待检测，到已知进场点后直接压入。
+enum class TargetMode : std::uint8_t { kVisual, kKnownPose };
+
 struct MissionConfig {
     double takeoff_height_m = 1.5;  // 相对起飞点的正高度；NED 目标 z = home.z - height。
     double position_tolerance_m = 0.20;
@@ -85,6 +89,9 @@ struct MissionConfig {
     double strike_north_m = 0.0;
     double strike_east_m = 0.0;
     double strike_altitude_m = 0.0;
+    // 目标确认方式；默认保持视觉搜索，基地中央倾斜板用 kKnownPose。
+    TargetMode target_mode = TargetMode::kVisual;
+
     // 机体/相机几何：用于把“板框在画面中的位置”换算成机体高度修正。
     // x500 占位值；换成真机模型后按实际相机光心到机体装甲面的高度改。
     double camera_height_above_body_m = 0.235;
@@ -108,6 +115,8 @@ struct MissionConfig {
     // 这是让机身正对板面、避免斜撞滑走的关键；不填会保留旧的斜向进场。
     double strike_normal_north_m = 0.0;
     double strike_normal_east_m = 0.0;
+    // NED 向下分量；基地中央倾斜板需要约 0.887，旧竖直板保持 0 即可完全兼容。
+    double strike_normal_down_m = 0.0;
     // 进场前先飞到板面法向线上距板 standoff 的点，再沿法向压入；避免从搜索点斜着切进去。
     double strike_standoff_m = 0.80;
     // 首次合格接触后持续顶压的时长；0 表示关闭，保持原来的“撞一次即返航”行为。

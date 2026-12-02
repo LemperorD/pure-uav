@@ -105,7 +105,7 @@ MissionController::MissionController(MissionConfig config) : config_(config) {
     if (!std::isfinite(config.strike_north_m) || !std::isfinite(config.strike_east_m) || !std::isfinite(config.strike_altitude_m) || config.strike_altitude_m < -config.takeoff_height_m || config.strike_altitude_m > config.takeoff_height_m) {
         throw std::invalid_argument("mission: invalid strike waypoint");
     }
-    if (!std::isfinite(config.strike_normal_north_m) || !std::isfinite(config.strike_normal_east_m) || !std::isfinite(config.strike_standoff_m) || config.strike_standoff_m <= 0.0) {
+    if (!std::isfinite(config.strike_normal_north_m) || !std::isfinite(config.strike_normal_east_m) || !std::isfinite(config.strike_normal_down_m) || !std::isfinite(config.strike_standoff_m) || config.strike_standoff_m <= 0.0) {
         throw std::invalid_argument("mission: invalid strike normal/standoff");
     }
     if (!std::isfinite(config.impact_hold_s) || config.impact_hold_s < 0.0) {
@@ -163,7 +163,8 @@ void MissionController::enter(MissionState state, double now_s) {
     holding_after_loss_ = false;
     if (state == MissionState::kStrike) {
         strike_attempted_ = true;
-        strike_aligned_ = false;
+        // known_pose 直接按已知三维目标点进场，不再等待视觉对中。
+        strike_aligned_ = config_.target_mode == TargetMode::kKnownPose;
         strike_align_since_s_ = -1.0;
     }
     if (state == MissionState::kPress) {
@@ -405,10 +406,11 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                 strike_push_ned_ = strike_ned_;
                 strike_standoff_ned_ = strike_ned_;
                 strike_dir_ned_ = Vec3{};
-                Vec3 approach_dir{config_.strike_normal_north_m, config_.strike_normal_east_m, 0.0};
+                Vec3 approach_dir{config_.strike_normal_north_m, config_.strike_normal_east_m, config_.strike_normal_down_m};
                 const double approach_norm = norm(approach_dir);
                 if (approach_norm > 1e-6) {
                     // 已知板内法向：正对板面进场，避免从搜索点斜切造成侧撞滑走。
+                    // 基地中央板是倾斜板，down 分量让 standoff/push 也沿三维法向。
                     strike_dir_ned_ = approach_dir / approach_norm;
                 } else if (fallback_norm > 1e-6) {
                     // 兼容旧配置：没有法向时仍用“搜索点→板中心”。
@@ -418,9 +420,11 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                     // 沿板法向多推 0.02 m：刚好压住板面，又不至于撞穿板后顶到塔身。
                     strike_push_ned_.x += strike_dir_ned_.x * 0.02;
                     strike_push_ned_.y += strike_dir_ned_.y * 0.02;
+                    strike_push_ned_.z += strike_dir_ned_.z * 0.02;
                     // 进场点放在法向线上；机身先退到板外 standoff 处，再直着压进去。
                     strike_standoff_ned_.x -= strike_dir_ned_.x * config_.strike_standoff_m;
                     strike_standoff_ned_.y -= strike_dir_ned_.y * config_.strike_standoff_m;
+                    strike_standoff_ned_.z -= strike_dir_ned_.z * config_.strike_standoff_m;
                 }
                 // 先在同一点位爬高巡航，再垂直下降到搜索高度，避免低空斜穿场地。
                 cruise_ned_ = search_ned_;
@@ -470,6 +474,17 @@ MissionOutput MissionController::tick(const MissionInput& input) {
             // 否则会从巡航高度直接切 Strike，飞过前哨站顶部后才下沉。
             const double arrival_tolerance = std::max(config_.position_tolerance_m, 0.35);
             const bool at_search_point = norm(input.ins.p - search_ned_) <= arrival_tolerance && norm(input.ins.v) <= config_.settled_speed_mps && std::abs(input.ins.v.z) <= 0.03;
+            if (config_.target_mode == TargetMode::kKnownPose) {
+                // 已知位姿目标：不等待 YOLO/ROI，到点并稳定后直接进入 strike。
+                yaw_scan_active_ = false;
+                yaw_rate_cmd_rps_ = 0.0;
+                if (at_search_point && elapsed_s >= config_.settle_time_s) {
+                    enter(MissionState::kStrike, input.now_s);
+                } else if (elapsed_s >= config_.search_timeout_s) {
+                    returnHome(MissionReason::kSearchTimeout, input);
+                }
+                break;
+            }
             const bool target_seen = fresh(input.now_s, input.target_time_s, config_.target_max_age_s) && input.target.present && std::isfinite(input.target.u_px) && std::isfinite(input.target.v_px) && std::isfinite(input.target.conf) && input.target.conf >= config_.min_target_confidence &&
                                      input.target.conf <= 1.0 && (config_.target_class < 0 || input.target.class_id == config_.target_class) && targetGeometryOk(input.target);
             const bool target_centered = targetUsable(input) && std::abs(input.target.u_px - config_.search_yaw_center_u_px) <= config_.search_yaw_deadband_px;
@@ -636,7 +651,7 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                         strike_aligned_ = true;
                     }
                 }
-                if (input.now_s - last_target_s_ >= config_.target_lost_timeout_s) {
+                if (config_.target_mode == TargetMode::kVisual && input.now_s - last_target_s_ >= config_.target_lost_timeout_s) {
                     // 近距末段（测距 <3 m）相机可能因为目标占满/越出视场而丢框，
                     // 此时不退回搜索点，继续沿已知板法向压入。
                     if (!(last_target_range_m_ > 0.0 && last_target_range_m_ < 3.0)) {
@@ -825,15 +840,26 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                 }
                 holding_after_loss_ = false;
             } else {
-                // 机头/高度已对正板面中心：位置目标压进板面 0.02 m，同时给 0.8 m/s 法向前馈。
-                // 位置环负责高度/横向，前馈保证接触瞬间仍有速度，冲量不被末端减速吃掉。
-                Vec3 push = strike_push_ned_;
-                push.z += visual_altitude_trim_m_;
-                // 前飞时 0.8 m/s 会产生低头/下沉，单靠位置环会低 5~10 cm。
-                // 用 INS 高度误差给一个垂直速度前馈：当前低于目标 -> 向上（NED 负）。
-                const double vz_hold = std::clamp(-kStrikeAltitudeHoldGain * (input.ins.p.z - push.z), -kStrikeVerticalSpeedLimit, kStrikeVerticalSpeedLimit);
-                result.setpoint = positionVelocityCommand(push, Vec3{strike_dir_ned_.x * config_.strike_speed_mps, strike_dir_ned_.y * config_.strike_speed_mps, vz_hold});
-                holding_after_loss_ = false;
+                if (config_.target_mode == TargetMode::kKnownPose) {
+                    // known_pose 直接从搜索点飞到已知的板面目标点；目标沿法向多压入 0.10 m，
+                    // 保证接触传感器能拿到正压力，而不是恰好停在板面切点。
+                    Vec3 push = strike_push_ned_;
+                    push.x += strike_dir_ned_.x * 0.10;
+                    push.y += strike_dir_ned_.y * 0.10;
+                    push.z += strike_dir_ned_.z * 0.10;
+                    result.setpoint = positionCommand(push);
+                    holding_after_loss_ = false;
+                } else {
+                    // 机头/高度已对正板面中心：位置目标压进板面 0.02 m，同时给 0.8 m/s 法向前馈。
+                    // 位置环负责高度/横向，前馈保证接触瞬间仍有速度，冲量不被末端减速吃掉。
+                    Vec3 push = strike_push_ned_;
+                    push.z += visual_altitude_trim_m_;
+                    // 前飞时 0.8 m/s 会产生低头/下沉，单靠位置环会低 5~10 cm。
+                    // 用 INS 高度误差给一个垂直速度前馈：当前低于目标 -> 向上（NED 负）。
+                    const double vz_hold = std::clamp(-kStrikeAltitudeHoldGain * (input.ins.p.z - push.z), -kStrikeVerticalSpeedLimit, kStrikeVerticalSpeedLimit);
+                    result.setpoint = positionVelocityCommand(push, Vec3{strike_dir_ned_.x * config_.strike_speed_mps, strike_dir_ned_.y * config_.strike_speed_mps, vz_hold});
+                    holding_after_loss_ = false;
+                }
             }
             break;
         case MissionState::kPress:
