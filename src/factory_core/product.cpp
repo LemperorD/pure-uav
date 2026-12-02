@@ -65,7 +65,7 @@ void PNGuidance::init() {
         throw std::logic_error("initialize VIO before guidance");
     }
     const auto& settings = config_.settings;
-    service_ = std::make_unique<MissionService>(*vio_, config_.comm, settings.mission, settings.guidance, settings.camera, settings.preflight, settings.app.comm.heartbeat_timeout_ms, settings.app.max_age_ms, !config_.options.no_detection);
+    service_ = std::make_unique<MissionService>(*vio_, config_.comm, settings.mission, settings.guidance, settings.camera, settings.preflight, settings.app.comm.heartbeat_timeout_ms, settings.app.max_age_ms, !config_.options.no_detection, config_.options.strike_contact_file);
     initialized_ = true;
     std::printf("[MISSION] enabled send=%s guidance=%s; waiting for navigation\n", config_.options.no_send ? "false" : "true", service_->guidanceReady() ? "ready" : "unconfigured");
     const auto& log = settings.guidance.log;

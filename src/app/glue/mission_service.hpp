@@ -1,5 +1,7 @@
 #pragma once
 
+#include <string>
+
 #include "abstract_factory.hpp"
 #include "glue/guidance_session.hpp"
 #include "glue/mission_ports.hpp"
@@ -14,7 +16,7 @@ namespace pure_uav::app {
 // 生命周期由 main 管理；必须先停止检测监督，再析构本对象的目标通道。
 class MissionService {
   public:
-    MissionService(IVIO& vio, Communicator& comm, mission::RuntimeConfig config, GuidanceAppParams guidance, CameraCalibration camera, PreflightConfig preflight, int heartbeat_max_age_ms, int navigation_max_age_ms, bool detection_enabled);
+    MissionService(IVIO& vio, Communicator& comm, mission::RuntimeConfig config, GuidanceAppParams guidance, CameraCalibration camera, PreflightConfig preflight, int heartbeat_max_age_ms, int navigation_max_age_ms, bool detection_enabled, std::string strike_contact_file = {});
     ~MissionService();
     int targetPublisherFd() const;
     int roiReceiverFd() const;
@@ -29,6 +31,7 @@ class MissionService {
     Communicator& comm_;
     mission::RuntimeConfig config_;
     int navigation_max_age_ms_;
+    std::string contact_state_path_;
     MissionTargetChannel channel_;
     MissionRoiChannel roi_channel_;
     MissionTargetPacket target_;

@@ -59,6 +59,7 @@ const RuntimeStatus& MissionRuntime::tick(const RuntimeSignals& signals) {
     input.return_requested = signals.return_requested;
     input.manual_takeover = signals.manual_takeover;
     input.strike_confirmed = signals.strike_confirmed;
+    input.armor_contact_active = signals.armor_contact_active;
     input.target = signals.target;
     input.target_time_s = signals.target_time_s;
     if (config_.mission.navigation_px4_fallback && input.target.boot_us > 0 && input.ins.has_position && input.pose_time_s >= 0.0 && signals.target_time_s >= 0.0) {

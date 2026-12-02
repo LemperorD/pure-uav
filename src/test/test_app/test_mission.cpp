@@ -317,6 +317,35 @@ void windowedConfirmationAndHold() {
     check(out.state == MissionState::kStrike, "windowed confirmation did not tolerate a missed frame");
 }
 
+void continuousPress() {
+    MissionConfig config;
+    config.press_duration_s = 1.0;
+    config.press_wall_timeout_s = 1.0;
+    config.press_contact_loss_timeout_s = 0.20;
+    config.press_max_recover_count = 1;
+    config.press_max_episodes = 2;
+    Scenario s(config);
+    s.strike();
+    s.input.strike_confirmed = true;
+    s.input.armor_contact_active = true;
+    auto out = s.tick();
+    check(out.state == MissionState::kPress && out.strike_confirmed && out.press_contact_active, "qualified contact did not enter press");
+    check(out.setpoint && out.setpoint->mode == GuidanceMode::POS_WITH_VEL_FEEDFORWARD, "press did not command into the plate");
+    for (int frame = 0; frame < 10; ++frame) {
+        s.input.strike_confirmed = false;
+        s.input.armor_contact_active = true;
+        out = s.tick();
+    }
+    check(out.state == MissionState::kPress && out.press_elapsed_s > 0.0, "press ended before duration");
+    for (int frame = 0; frame < 60; ++frame) {
+        s.input.strike_confirmed = false;
+        s.input.armor_contact_active = false;
+        out = s.tick();
+    }
+    check(out.state == MissionState::kReturnHome && out.strike_confirmed, "press duration did not start retreat");
+    check(out.setpoint && out.setpoint->mode == GuidanceMode::POSITION, "press exit did not command a position backoff");
+}
+
 void faultsReleaseControl() {
     for (int fault = 0; fault < 8; ++fault) {
         Scenario s;
@@ -389,6 +418,7 @@ int main() {
         preflightAndRequests();
         targetConfirmationAndLoss();
         windowedConfirmationAndHold();
+        continuousPress();
         rangeLossDuringStrike();
         timeoutsAndCancellation();
         faultsReleaseControl();

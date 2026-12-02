@@ -49,6 +49,7 @@ struct RuntimeSignals {
     bool navigation_ready = false;
     std::uint64_t navigation_generation = 0;
     bool strike_confirmed = false;
+    bool armor_contact_active = false;
     guidance::flight::GuidanceTargetSample target;
     double target_time_s = -1.0;
 };

@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <utility>
 
@@ -11,8 +13,32 @@
 #include "quat.hpp"
 
 namespace pure_uav::app {
-MissionService::MissionService(IVIO& vio, Communicator& comm, mission::RuntimeConfig config, GuidanceAppParams guidance, CameraCalibration camera, PreflightConfig preflight, int heartbeat_max_age_ms, int navigation_max_age_ms, bool detection_enabled)
-    : vio_(vio), comm_(comm), config_(config), navigation_max_age_ms_(navigation_max_age_ms), camera_model_(guidance.loop.cam), target_adapter_(std::move(camera)), flight_(comm, config.mission.pose_max_age_s, heartbeat_max_age_ms, preflight),
+namespace {
+bool contactStateActive(const std::string& path) {
+    if (path.empty()) {
+        return false;
+    }
+    namespace fs = std::filesystem;
+    if (!fs::exists(path)) {
+        return false;
+    }
+    // watcher 每隔约 50 ms 刷新 0/1；文件过旧按断开处理，避免 watcher 退出后仍持续压板。
+    const auto age = fs::file_time_type::clock::now() - fs::last_write_time(path);
+    if (age > std::chrono::milliseconds(500)) {
+        return false;
+    }
+    std::ifstream input(path);
+    int value = 0;
+    if (!(input >> value)) {
+        return false;
+    }
+    return value != 0;
+}
+}  // namespace
+
+MissionService::MissionService(IVIO& vio, Communicator& comm, mission::RuntimeConfig config, GuidanceAppParams guidance, CameraCalibration camera, PreflightConfig preflight, int heartbeat_max_age_ms, int navigation_max_age_ms, bool detection_enabled, std::string strike_contact_file)
+    : vio_(vio), comm_(comm), config_(config), navigation_max_age_ms_(navigation_max_age_ms), contact_state_path_(strike_contact_file.empty() ? std::string{} : strike_contact_file + ".state"),
+      camera_model_(guidance.loop.cam), target_adapter_(std::move(camera)), flight_(comm, config.mission.pose_max_age_s, heartbeat_max_age_ms, preflight),
       guidance_(std::move(guidance)), runtime_(config, flight_, &guidance_) {
     if (detection_enabled && !channel_.open()) {
         throw std::runtime_error("cannot open mission target channel");
@@ -128,6 +154,7 @@ const mission::RuntimeStatus& MissionService::tick(bool return_requested, bool m
     signals.return_requested = return_requested;
     signals.manual_takeover = manual_takeover;
     signals.strike_confirmed = strike_confirmed;
+    signals.armor_contact_active = contactStateActive(contact_state_path_);
     const auto target_max_age_ns = static_cast<int64_t>(config_.mission.target_max_age_s * 1e9);
     channel_.latest(target_, now_ns, target_max_age_ns);
     uint64_t target_boot_us = 0;

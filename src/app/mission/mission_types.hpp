@@ -18,6 +18,7 @@ enum class MissionState : std::uint8_t {
     kCruise,
     kSearch,
     kStrike,
+    kPress,
     kReturnHome,
     kLanding,
     kCompleted,
@@ -30,6 +31,8 @@ enum class MissionReason : std::uint8_t {
     kStageTimeout,
     kSearchTimeout,
     kStrikeTimeout,
+    kPressContactLost,
+    kPressTimeout,
     kMissionTimeout,
     kOperatorReturn,
     kManualTakeover,
@@ -101,6 +104,36 @@ struct MissionConfig {
     double strike_altitude_trim_limit_m = 0.10;
     // 末段沿板法向的压入速度；默认保持与 guidance 的 terminal_speed_mps 一致的 0.8 m/s。
     double strike_speed_mps = 0.8;
+    // 已知装甲板内法向（从板外指向板面）在 NED 水平面的分量；两项都为 0 时退回“搜索点→板中心”方向。
+    // 这是让机身正对板面、避免斜撞滑走的关键；不填会保留旧的斜向进场。
+    double strike_normal_north_m = 0.0;
+    double strike_normal_east_m = 0.0;
+    // 进场前先飞到板面法向线上距板 standoff 的点，再沿法向压入；避免从搜索点斜着切进去。
+    double strike_standoff_m = 0.80;
+    // 首次合格接触后持续顶压的时长；0 表示关闭，保持原来的“撞一次即返航”行为。
+    double press_duration_s = 0.0;
+    // 顶压时位置目标压入板面的深度。超过机体可用推力后会饱和，不能盲目加大。
+    double press_depth_m = 0.08;
+    // 顶压时沿板法向的速度前馈；0 表示只靠位置环压入。
+    double press_forward_speed_mps = 0.08;
+    // 顶压目标相对板中心的高度偏移（正值抬高，降低扫到底座的概率）。
+    double press_altitude_offset_m = 0.03;
+    // 顶压会话的墙钟上限；0 表示 press_duration_s + 10 s。
+    // 防止接触反复丢失后无限重试，但不应抢占 contact_time 的达标判断。
+    double press_wall_timeout_s = 0.0;
+    // 接触丢失超过该时长后进入恢复。
+    double press_contact_loss_timeout_s = 0.35;
+    // 接触丢失后先沿板法向反向后撤的距离。
+    double press_recover_backoff_m = 0.40;
+    // 后撤后重新压入的最大等待时间。
+    double press_recover_timeout_s = 1.00;
+    // 后撤完成后给位置环重新贴板的时间窗口；窗口内不因“暂时无接触”再次后撤。
+    double press_reapply_timeout_s = 5.00;
+    // 顶压结束后先沿法向反向后撤的距离，到位后再回起飞点。
+    double press_exit_backoff_m = 0.80;
+    // 允许的最大接触恢复次数和接触 episode 数；0 表示不限制。
+    int press_max_recover_count = 2;
+    int press_max_episodes = 3;
     // 搜索阶段原地偏航扫描：目标不在画面中心时，用小的 yaw_rate 转动；
     // 没有检测到目标时按 search_yaw_sweep_rad 来回扫。
     double search_yaw_rate_rps = 0.25;
@@ -140,6 +173,7 @@ struct MissionInput {
     bool offboard_stream_ready = false;  // 宿主确认实际成功发送的 setpoint 预热流达标。
     bool guidance_ready = false;         // 相机标定、测距、制导端口和配置均已就绪。
     bool strike_confirmed = false;       // 撞击传感器/裁判/仿真事件；距离小不等于撞击成功。
+    bool armor_contact_active = false;   // 当前是否仍与装甲板保持接触；用于持续顶压恢复。
 
     guidance::flight::GuidanceInsSample ins;
     double pose_time_s = -1.0;
@@ -160,6 +194,13 @@ struct MissionOutput {
     bool reset_guidance = false;  // 进入 Strike 的首拍；先重置制导记忆，再运行。
     bool state_changed = false;
     bool strike_confirmed = false;
+    // 持续顶压调试量：累计接触时间、会话墙钟时间、接触 episode 数和当前接触状态。
+    // press_elapsed_s 现在是“有效接触累计时间”，不是进入 Press 的墙钟时间。
+    double press_elapsed_s = 0.0;
+    double press_wall_s = 0.0;
+    unsigned press_episode_count = 0;
+    unsigned press_recover_count = 0;
+    bool press_contact_active = false;
 };
 
 const char* toString(MissionState state);

@@ -22,7 +22,8 @@ bool terminal(MissionState state) {
 }
 
 bool airborneStage(MissionState state) {
-    return state == MissionState::kTakeoff || state == MissionState::kCruise || state == MissionState::kSearch || state == MissionState::kStrike || state == MissionState::kReturnHome;
+    return state == MissionState::kTakeoff || state == MissionState::kCruise || state == MissionState::kSearch || state == MissionState::kStrike || state == MissionState::kPress ||
+           state == MissionState::kReturnHome;
 }
 
 GuidanceCmd positionCommand(const Vec3& position) {
@@ -104,8 +105,19 @@ MissionController::MissionController(MissionConfig config) : config_(config) {
     if (!std::isfinite(config.strike_north_m) || !std::isfinite(config.strike_east_m) || !std::isfinite(config.strike_altitude_m) || config.strike_altitude_m < -config.takeoff_height_m || config.strike_altitude_m > config.takeoff_height_m) {
         throw std::invalid_argument("mission: invalid strike waypoint");
     }
+    if (!std::isfinite(config.strike_normal_north_m) || !std::isfinite(config.strike_normal_east_m) || !std::isfinite(config.strike_standoff_m) || config.strike_standoff_m <= 0.0) {
+        throw std::invalid_argument("mission: invalid strike normal/standoff");
+    }
     if (!std::isfinite(config.impact_hold_s) || config.impact_hold_s < 0.0) {
         throw std::invalid_argument("mission: invalid impact hold duration");
+    }
+    if (!std::isfinite(config.press_duration_s) || config.press_duration_s < 0.0 || !std::isfinite(config.press_depth_m) || config.press_depth_m <= 0.0 || !std::isfinite(config.press_forward_speed_mps) ||
+        config.press_forward_speed_mps < 0.0 || !std::isfinite(config.press_altitude_offset_m) || std::abs(config.press_altitude_offset_m) > config.takeoff_height_m || !std::isfinite(config.press_contact_loss_timeout_s) ||
+        config.press_contact_loss_timeout_s <= 0.0 || !std::isfinite(config.press_wall_timeout_s) || config.press_wall_timeout_s < 0.0 || !std::isfinite(config.press_recover_backoff_m) ||
+        config.press_recover_backoff_m <= 0.0 || !std::isfinite(config.press_recover_timeout_s) || config.press_recover_timeout_s <= 0.0 ||
+        !std::isfinite(config.press_reapply_timeout_s) || config.press_reapply_timeout_s <= 0.0 ||
+        !std::isfinite(config.press_exit_backoff_m) || config.press_exit_backoff_m <= 0.0 || config.press_max_recover_count < 0 || config.press_max_episodes < 0) {
+        throw std::invalid_argument("mission: invalid press parameters");
     }
     const double positive_yaw[] = {config.search_yaw_rate_rps, config.search_yaw_gain_rps_per_px, config.search_yaw_center_u_px, config.search_yaw_sweep_rad};
     for (double value : positive_yaw) {
@@ -154,6 +166,24 @@ void MissionController::enter(MissionState state, double now_s) {
         strike_aligned_ = false;
         strike_align_since_s_ = -1.0;
     }
+    if (state == MissionState::kPress) {
+        // 第一次合格接触建立顶压 session；接触丢失后的重新压入不重置累计接触时间。
+        if (press_start_s_ < 0.0) {
+            press_start_s_ = now_s;
+            press_episode_count_ = 1;
+            press_recover_count_ = 0;
+            press_contact_s_ = 0.0;
+            press_contact_run_s_ = 0.0;
+        } else {
+            ++press_episode_count_;
+        }
+        press_last_tick_s_ = now_s;
+        press_last_contact_s_ = now_s;
+        press_reapply_s_ = 0.0;
+        press_recover_ = false;
+        press_recover_start_s_ = -1.0;
+        press_exit_mode_ = false;
+    }
     if (state == MissionState::kSearch) {
         visual_altitude_trim_m_ = 0.0;
         last_target_boot_us_ = 0;
@@ -179,6 +209,18 @@ void MissionController::returnHome(MissionReason reason, const MissionInput& inp
     return_ned_ = takeoff_ned_;
     // 起飞尚未离地就取消时，不再发送升高到返航点的指令。
     enter(input.landed ? MissionState::kLanding : MissionState::kReturnHome, input.now_s);
+}
+
+void MissionController::pressReturn(MissionReason reason, const MissionInput& input) {
+    reason_ = reason;
+    return_ned_ = takeoff_ned_;
+    // 顶压结束后用位置目标先退到板外；纯速度后撤在持续接触下会被接触力抵消，
+    // 实测会卡在板上直到 return/landing 超时。
+    press_exit_ned_ = strike_ned_ - Vec3{strike_dir_ned_.x * config_.press_exit_backoff_m, strike_dir_ned_.y * config_.press_exit_backoff_m, 0.0};
+    press_exit_ned_.z = strike_ned_.z - config_.press_altitude_offset_m;
+    press_exit_mode_ = true;
+    retreat_mode_ = false;
+    enter(MissionState::kReturnHome, input.now_s);
 }
 
 bool MissionController::poseUsable(const MissionInput& input) const {
@@ -285,7 +327,7 @@ MissionOutput MissionController::tick(const MissionInput& input) {
             // 此时已经贴近目标，继续按最后一条有效指令压进去，不能把撞板窗口掐断。
             const bool post_strike_return = strike_confirmed_ && (state_ == MissionState::kReturnHome || state_ == MissionState::kLanding);
             const bool pose_recovery_grace = input.now_s - pose_invalid_since_s_ < 4.0;
-            if (state_ != MissionState::kStrike && !post_strike_return && !pose_recovery_grace) {
+            if (state_ != MissionState::kStrike && state_ != MissionState::kPress && !post_strike_return && !pose_recovery_grace) {
                 abort(MissionReason::kPoseInvalid, input.now_s);
             }
         } else if ((airborneStage(state_) && !input.armed) || (state_ == MissionState::kOffboard && input.armed)) {
@@ -316,7 +358,7 @@ MissionOutput MissionController::tick(const MissionInput& input) {
         }
         return output(input, previous);
     }
-    if (input.strike_confirmed && state_ != MissionState::kStrike && state_ != MissionState::kLanding && airborneStage(state_)) {
+    if (input.strike_confirmed && state_ != MissionState::kStrike && state_ != MissionState::kPress && state_ != MissionState::kLanding && airborneStage(state_)) {
         if (state_ == MissionState::kReturnHome && strike_attempted_) {
             // Strike 超时/目标丢失后刚进入返航才收到 turret 接触：仍算同一次视觉撞击。
             strike_confirmed_ = true;
@@ -358,15 +400,27 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                 strike_ned_.x += config_.strike_north_m;
                 strike_ned_.y += config_.strike_east_m;
                 strike_ned_.z = home_ned_.z - strike_altitude_m;
-                const Vec3 push_dir = strike_ned_ - search_ned_;
-                const double push_norm = norm(Vec3{push_dir.x, push_dir.y, 0.0});
+                const Vec3 fallback_dir = strike_ned_ - search_ned_;
+                const double fallback_norm = norm(Vec3{fallback_dir.x, fallback_dir.y, 0.0});
                 strike_push_ned_ = strike_ned_;
+                strike_standoff_ned_ = strike_ned_;
                 strike_dir_ned_ = Vec3{};
-                if (push_norm > 1e-6) {
-                    strike_dir_ned_ = Vec3{push_dir.x / push_norm, push_dir.y / push_norm, 0.0};
+                Vec3 approach_dir{config_.strike_normal_north_m, config_.strike_normal_east_m, 0.0};
+                const double approach_norm = norm(approach_dir);
+                if (approach_norm > 1e-6) {
+                    // 已知板内法向：正对板面进场，避免从搜索点斜切造成侧撞滑走。
+                    strike_dir_ned_ = approach_dir / approach_norm;
+                } else if (fallback_norm > 1e-6) {
+                    // 兼容旧配置：没有法向时仍用“搜索点→板中心”。
+                    strike_dir_ned_ = Vec3{fallback_dir.x / fallback_norm, fallback_dir.y / fallback_norm, 0.0};
+                }
+                if (norm(strike_dir_ned_) > 1e-6) {
                     // 沿板法向多推 0.02 m：刚好压住板面，又不至于撞穿板后顶到塔身。
                     strike_push_ned_.x += strike_dir_ned_.x * 0.02;
                     strike_push_ned_.y += strike_dir_ned_.y * 0.02;
+                    // 进场点放在法向线上；机身先退到板外 standoff 处，再直着压进去。
+                    strike_standoff_ned_.x -= strike_dir_ned_.x * config_.strike_standoff_m;
+                    strike_standoff_ned_.y -= strike_dir_ned_.y * config_.strike_standoff_m;
                 }
                 // 先在同一点位爬高巡航，再垂直下降到搜索高度，避免低空斜穿场地。
                 cruise_ned_ = search_ned_;
@@ -519,19 +573,29 @@ MissionOutput MissionController::tick(const MissionInput& input) {
         case MissionState::kStrike:
             if (input.strike_confirmed) {
                 strike_confirmed_ = true;
-                // 撞后不停桨：短时速度指令沿进场反方向后撤，随后回起飞点再降落。
-                // return_ned_ 固定为起飞点，不能取撞后 EKF 位置，否则接触漂移会把返航点带偏。
-                return_ned_ = takeoff_ned_;
-                Vec3 away = home_ned_ - search_ned_;
-                away.z = 0.0;
-                const double away_norm = norm(away);
-                retreat_dir_ = Vec3{};
-                if (away_norm > 1e-6) {
-                    retreat_dir_ = away / away_norm;
+                if (config_.press_duration_s > 0.0) {
+                    // 持续顶压模式：首次合格接触不返航，进入 Press 保持板面接触。
+                    enter(MissionState::kPress, input.now_s);
+                } else {
+                    // 撞后不停桨：短时速度指令沿进场反方向后撤，随后回起飞点再降落。
+                    // return_ned_ 固定为起飞点，不能取撞后 EKF 位置，否则接触漂移会把返航点带偏。
+                    return_ned_ = takeoff_ned_;
+                    Vec3 away = home_ned_ - search_ned_;
+                    away.z = 0.0;
+                    const double away_norm = norm(away);
+                    retreat_dir_ = Vec3{};
+                    if (away_norm > 1e-6) {
+                        retreat_dir_ = away / away_norm;
+                    }
+                    retreat_mode_ = true;
+                    reason_ = MissionReason::kNone;
+                    enter(MissionState::kReturnHome, input.now_s);
                 }
-                retreat_mode_ = true;
-                reason_ = MissionReason::kNone;
-                enter(MissionState::kReturnHome, input.now_s);
+            } else if (input.armor_contact_active && config_.press_duration_s > 0.0) {
+                // 初次接触可能因接触点靠近板边而暂时未过 35 mm 中心门限；
+                // 只要装甲板确实有接触，就进入 Press 继续把接触点压向板中心，
+                // 不能把它当成“没撞到”而在 strike_timeout 后提前返航。
+                enter(MissionState::kPress, input.now_s);
             } else if (elapsed_s >= config_.strike_timeout_s) {
                 returnHome(MissionReason::kStrikeTimeout, input);
             } else {
@@ -581,8 +645,77 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                 }
             }
             break;
+        case MissionState::kPress: {
+            if (input.strike_confirmed) {
+                strike_confirmed_ = true;
+            }
+            const double press_wall_s = input.now_s - press_start_s_;
+            const double tick_dt_s = press_last_tick_s_ >= 0.0 ? std::max(0.0, input.now_s - press_last_tick_s_) : 0.0;
+            press_last_tick_s_ = input.now_s;
+            if (input.armor_contact_active) {
+                press_contact_s_ += tick_dt_s;
+                press_contact_run_s_ += tick_dt_s;
+                press_last_contact_s_ = input.now_s;
+                press_reapply_s_ = 0.0;
+                // 连续稳定接触超过 0.5 s 后，之前的恢复次数不再算“连续失败”。
+                if (press_contact_run_s_ >= 0.5) {
+                    press_recover_count_ = 0;
+                }
+            } else {
+                press_contact_run_s_ = 0.0;
+                if (press_reapply_s_ > 0.0) {
+                    press_reapply_s_ = std::max(0.0, press_reapply_s_ - tick_dt_s);
+                }
+            }
+            if (press_contact_s_ >= config_.press_duration_s) {
+                // 只有累计接触时间达标才算顶压完成；墙钟时间不参与达标判断。
+                pressReturn(MissionReason::kNone, input);
+                break;
+            }
+            const double wall_limit_s = config_.press_wall_timeout_s > 0.0 ? config_.press_wall_timeout_s : config_.press_duration_s + 10.0;
+            if (press_wall_s >= wall_limit_s) {
+                // 频繁丢接触/重新压入的超时保护；不能让它替代 contact_time 的达标判断。
+                pressReturn(MissionReason::kPressTimeout, input);
+                break;
+            }
+            if (press_recover_) {
+                if (input.armor_contact_active) {
+                    // 后撤过程中重新接触，直接恢复压入，不浪费一次 episode。
+                    press_recover_ = false;
+                    press_last_contact_s_ = input.now_s;
+                } else if (input.now_s - press_recover_start_s_ >= config_.press_recover_timeout_s) {
+                    // 恢复段结束，直接回到 Press 的位置压入目标；不再进入 kStrike，
+                    // 避免 kStrike 的 strike_timeout 提前结束整个顶压会话。
+                    press_recover_ = false;
+                    press_last_contact_s_ = input.now_s;
+                    // 给位置环一个完整的重新贴板窗口，窗口内不因暂时无接触再次后撤。
+                    press_reapply_s_ = config_.press_reapply_timeout_s;
+                }
+                break;
+            }
+            if (!input.armor_contact_active && press_reapply_s_ <= 0.0 && input.now_s - press_last_contact_s_ >= config_.press_contact_loss_timeout_s) {
+                const bool recover_limit_hit = config_.press_max_recover_count > 0 && static_cast<int>(press_recover_count_) >= config_.press_max_recover_count;
+                const bool episode_limit_hit = config_.press_max_episodes > 0 && static_cast<int>(press_episode_count_) >= config_.press_max_episodes;
+                if (recover_limit_hit || episode_limit_hit) {
+                    pressReturn(MissionReason::kPressContactLost, input);
+                } else {
+                    ++press_recover_count_;
+                    press_recover_ = true;
+                    press_reapply_s_ = 0.0;
+                    press_recover_start_s_ = input.now_s;
+                    press_recover_ned_ = input.ins.p - Vec3{strike_dir_ned_.x * config_.press_recover_backoff_m, strike_dir_ned_.y * config_.press_recover_backoff_m, 0.0};
+                    press_recover_ned_.z = strike_ned_.z - config_.press_altitude_offset_m;
+                }
+            }
+            break;
+        }
         case MissionState::kReturnHome:
-            if (retreat_mode_) {
+            if (press_exit_mode_) {
+                // 顶压退出：位置环退到板外 0.8 m，到位/超时后再飞回起飞点。
+                if (settled(input, press_exit_ned_) || elapsed_s >= config_.press_recover_timeout_s) {
+                    press_exit_mode_ = false;
+                }
+            } else if (retreat_mode_) {
                 const double retreat_time_s = config_.impact_hold_s + config_.retreat_distance_m / config_.retreat_speed_mps;
                 if (elapsed_s >= retreat_time_s) {
                     // 后撤结束不等于返航结束：继续飞回 return_ned_（起飞点），
@@ -618,6 +751,11 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
     result.reason = reason_;
     result.state_changed = state_ != previous;
     result.strike_confirmed = strike_confirmed_;
+    result.press_elapsed_s = press_start_s_ >= 0.0 ? std::max(0.0, press_contact_s_) : 0.0;
+    result.press_wall_s = press_start_s_ >= 0.0 ? std::max(0.0, input.now_s - press_start_s_) : 0.0;
+    result.press_episode_count = press_episode_count_;
+    result.press_recover_count = press_recover_count_;
+    result.press_contact_active = input.armor_contact_active;
     switch (state_) {
         case MissionState::kOffboard:
             result.setpoint = positionCommand(home_ned_);
@@ -638,7 +776,9 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
             result.setpoint = positionCommand(cruise_ned_);
             break;
         case MissionState::kReturnHome:
-            if (retreat_mode_) {
+            if (press_exit_mode_) {
+                result.setpoint = positionCommand(press_exit_ned_);
+            } else if (retreat_mode_) {
                 if (input.now_s - entered_s_ < config_.impact_hold_s) {
                     // 撞板后先零速保持，给 Gazebo 物理反弹留出可见时间；
                     // 立即给后撤速度会把反弹过程覆盖掉。
@@ -667,8 +807,9 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
         case MissionState::kStrike:
             result.reset_guidance = result.state_changed;
             if (!strike_aligned_) {
-                // 对正阶段保持进场点，只用到 u/v 像素误差转机头/修高度；不前进，避免边转边蹭。
-                Vec3 hold = search_ned_;
+                // 对正阶段先退到板面法向线上距板 standoff 的点，机头沿法向指向板中心；
+                // 不再从搜索点斜着切进去，否则接触点容易滑到板边。
+                Vec3 hold = strike_standoff_ned_;
                 hold.z += visual_altitude_trim_m_;
                 result.yaw_hold_ned = hold;
                 if (targetUsable(input)) {
@@ -694,6 +835,22 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                 result.setpoint = positionVelocityCommand(push, Vec3{strike_dir_ned_.x * config_.strike_speed_mps, strike_dir_ned_.y * config_.strike_speed_mps, vz_hold});
                 holding_after_loss_ = false;
             }
+            break;
+        case MissionState::kPress:
+            if (press_recover_) {
+                // 接触丢失后的短后撤：位置环退回板外 0.4 m，给重新接触留出空间。
+                result.setpoint = positionCommand(press_recover_ned_);
+            } else {
+                // 顶压不是“撞一下”：把位置目标持续压进板面 press_depth_m，
+                // 只用很小的法向前馈维持贴板，力主要由位置环的压入量产生。
+                Vec3 push = strike_ned_;
+                push.x += strike_dir_ned_.x * config_.press_depth_m;
+                push.y += strike_dir_ned_.y * config_.press_depth_m;
+                push.z -= config_.press_altitude_offset_m;
+                const double vz_hold = std::clamp(-kStrikeAltitudeHoldGain * (input.ins.p.z - push.z), -kStrikeVerticalSpeedLimit, kStrikeVerticalSpeedLimit);
+                result.setpoint = positionVelocityCommand(push, Vec3{strike_dir_ned_.x * config_.press_forward_speed_mps, strike_dir_ned_.y * config_.press_forward_speed_mps, vz_hold});
+            }
+            holding_after_loss_ = false;
             break;
         case MissionState::kLanding: {
             // 先在起飞点正上方保持 XY 垂直下降，贴近平台后再把控制权交给飞控。
@@ -739,6 +896,8 @@ const char* toString(MissionState state) {
             return "search";
         case MissionState::kStrike:
             return "strike";
+        case MissionState::kPress:
+            return "press";
         case MissionState::kReturnHome:
             return "return_home";
         case MissionState::kLanding:
@@ -763,6 +922,10 @@ const char* toString(MissionReason reason) {
             return "search_timeout";
         case MissionReason::kStrikeTimeout:
             return "strike_timeout";
+        case MissionReason::kPressContactLost:
+            return "press_contact_lost";
+        case MissionReason::kPressTimeout:
+            return "press_timeout";
         case MissionReason::kMissionTimeout:
             return "mission_timeout";
         case MissionReason::kOperatorReturn:

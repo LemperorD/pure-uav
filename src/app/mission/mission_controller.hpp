@@ -34,6 +34,7 @@ class MissionController {
     void enter(MissionState state, double now_s);
     void abort(MissionReason reason, double now_s);
     void returnHome(MissionReason reason, const MissionInput& input);
+    void pressReturn(MissionReason reason, const MissionInput& input);
     bool poseUsable(const MissionInput& input) const;
     bool targetUsable(const MissionInput& input) const;
     bool targetGeometryOk(const guidance::flight::GuidanceTargetSample& target) const;
@@ -67,6 +68,19 @@ class MissionController {
     double strike_align_since_s_ = -1.0;
     double visual_altitude_trim_m_ = 0.0;
     bool retreat_mode_ = false;
+    bool press_exit_mode_ = false;
+    bool press_recover_ = false;
+    double press_start_s_ = -1.0;
+    double press_last_tick_s_ = -1.0;
+    double press_contact_s_ = 0.0;
+    double press_contact_run_s_ = 0.0;
+    double press_reapply_s_ = 0.0;
+    double press_last_contact_s_ = -1.0;
+    double press_recover_start_s_ = -1.0;
+    unsigned press_episode_count_ = 0;
+    unsigned press_recover_count_ = 0;
+    Vec3 press_recover_ned_;
+    Vec3 press_exit_ned_;
     double yaw_rate_cmd_rps_ = 0.0;
     bool yaw_scan_active_ = false;
     double yaw_scan_last_s_ = -1.0;
@@ -79,6 +93,7 @@ class MissionController {
     Vec3 search_ned_;
     Vec3 strike_ned_;
     Vec3 strike_push_ned_;
+    Vec3 strike_standoff_ned_;
     Vec3 strike_dir_ned_;
     Vec3 loss_hold_ned_;
     Vec3 retreat_dir_;

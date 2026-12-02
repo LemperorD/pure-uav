@@ -53,6 +53,19 @@ bool loadRuntimeConfig(const std::string& path, RuntimeConfig& out, std::string&
                                                            {"request_retry_s", &m.request_retry_s},
                                                            {"prestream_s", &config.prestream_s},
                                                            {"strike_speed_mps", &m.strike_speed_mps},
+                                                           {"strike_normal_north_m", &m.strike_normal_north_m},
+                                                           {"strike_normal_east_m", &m.strike_normal_east_m},
+                                                           {"strike_standoff_m", &m.strike_standoff_m},
+                                                           {"press_duration_s", &m.press_duration_s},
+                                                           {"press_depth_m", &m.press_depth_m},
+                                                           {"press_forward_speed_mps", &m.press_forward_speed_mps},
+                                                           {"press_altitude_offset_m", &m.press_altitude_offset_m},
+                                                           {"press_contact_loss_timeout_s", &m.press_contact_loss_timeout_s},
+                                                           {"press_wall_timeout_s", &m.press_wall_timeout_s},
+                                                           {"press_recover_backoff_m", &m.press_recover_backoff_m},
+                                                           {"press_recover_timeout_s", &m.press_recover_timeout_s},
+                                                           {"press_reapply_timeout_s", &m.press_reapply_timeout_s},
+                                                           {"press_exit_backoff_m", &m.press_exit_backoff_m},
                                                            {"max_setpoint_gap_s", &config.max_setpoint_gap_s}};
         for (const auto& entry : root["mission"]) {
             const auto key = entry.first.as<std::string>();
@@ -114,6 +127,22 @@ bool loadRuntimeConfig(const std::string& path, RuntimeConfig& out, std::string&
                     throw std::invalid_argument("target_confirm_frames must be in 1..100");
                 }
                 m.target_confirm_frames = static_cast<unsigned>(frames);
+                known = true;
+            }
+            if (key == "press_max_recover_count") {
+                const int count = entry.second.as<int>();
+                if (count < 0 || count > 100) {
+                    throw std::invalid_argument("press_max_recover_count must be in 0..100");
+                }
+                m.press_max_recover_count = count;
+                known = true;
+            }
+            if (key == "press_max_episodes") {
+                const int count = entry.second.as<int>();
+                if (count < 0 || count > 100) {
+                    throw std::invalid_argument("press_max_episodes must be in 0..100");
+                }
+                m.press_max_episodes = count;
                 known = true;
             }
             if (key == "navigation_px4_fallback") {

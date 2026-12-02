@@ -27,9 +27,9 @@ mission:
   search_east_m: 3.032323
   # 相对起飞点的高度：正值抬高，负值降低。
   # search 负责看见板；strike 沿板法向下压。0.30 m 过渡机按“机体碰撞中心
-  # 落在 plate_2 中心高度 1.480437 m”反算：home base_link 世界 z≈1.7724，
-  # 机体碰撞中心再高 0.0033 m，故相对高度约 -0.295 m。
-  search_altitude_m: -0.295
+  # 落在 plate_2 中心高度 1.480437 m”反算；此前 -0.295 实际落在板下沿，
+  # 长时顶压会从板底滑脱，故改为 -0.180 m（plate_2 中心高度）。
+  search_altitude_m: -0.180
   # 红方 plate_2 真实前表面中心相对起飞点的 NED 偏移：
   # 世界 (2.958178, 3.643151) - 起飞点 (-1.100,-1.100) => 北 4.743151 / 东 4.058178。
   strike_north_m: 4.743151
@@ -37,9 +37,16 @@ mission:
   # 目标是让缩放后机体的碰撞盒中心落在板中心高度 1.480437。
   # x500 原始 base_link 比模型原点高 0.24 m、碰撞中心再高 0.007 m；
   # 0.468187 缩放后分别为 0.112365 m / 0.003277 m。
-  strike_altitude_m: -0.295
+  # 旧的 -0.295 会把目标压到板下沿，接触点反复滑到底边；改为 -0.180 后
+  # 顶压 60 s 的中心误差稳定在 45–57 mm，且不再掉板。
+  strike_altitude_m: -0.180
   # 末段沿板法向的压入速度，保持原 0.8 m/s，不靠提速换冲量。
   strike_speed_mps: 0.8
+  # plate_2 内法向（板外指向板面）：由目标法向 (-0.410342, -0.911932) 取反。
+  # 不填时退回“搜索点→板中心”，会斜着进场，容易侧滑。
+  strike_normal_north_m: 0.911932
+  strike_normal_east_m: 0.410342
+  strike_standoff_m: 0.80
   # 0.30 m 过渡机的相机/对正几何：由 rm_field_sim/models/x500_rm_scale.json
   # 的相机光心 (0.06195, 0, 0.12209) 反算；换真机模型后必须按实测重填。
   camera_height_above_body_m: 0.1188
@@ -66,6 +73,26 @@ mission:
   impact_hold_s: 0.8          # 撞板确认后零速悬停 0.8 s，让物理反弹可见，再后撤。
   retreat_distance_m: 2.5      # 撞板确认后沿进场反方向后撤 2.5 m，再回起飞点。
   retreat_speed_mps: 1.0       # 用速度指令后撤 2.5 s，避免追撞后漂移的位置点。
+  # 持续顶压：首次合格接触后保持板面接触 press_duration_s 秒，用位置压入量累计冲量。
+  # 先取 10 s、压入 0.14 m；press_forward_speed 仅维持贴板，不靠提速换冲量。
+  press_duration_s: 60.0
+  press_depth_m: 0.14
+  press_forward_speed_mps: 0.12
+  # 正值=把顶压目标抬高（NED z 减小）；负值=降低。
+  # 当前 -0.03 略微下移；实测 60 s 接触点 z 从 1.512 漂到 1.463 m，
+  # 仍在 plate_2 中心附近，未滑到板底。
+  press_altitude_offset_m: -0.03
+  press_contact_loss_timeout_s: 0.35
+  # 0 = press_duration_s + 10 s；只作为墙钟安全阀，不参与“接触时间是否达标”判断。
+  press_wall_timeout_s: 0.0
+  press_recover_backoff_m: 0.40
+  press_recover_timeout_s: 1.00
+  # 后撤后给位置环重新贴板的时间窗；窗内无接触不再次后撤。
+  press_reapply_timeout_s: 5.00
+  press_exit_backoff_m: 0.80
+  # 长时顶压默认不做恢复次数硬截断；墙钟安全阀负责兜底。
+  press_max_recover_count: 0
+  press_max_episodes: 0
 
   preflight_timeout_s: 10.0
   setup_timeout_s: 10.0

@@ -206,6 +206,7 @@ struct UavApplication::Impl {
         uint64_t overruns = 0;
         uint64_t last_contact_token = 0;
         float last_yaw_rate = 0.0F;
+        double last_press_log_s = -1.0;
         const auto period = std::chrono::nanoseconds(1000000000LL / config.main_loop_hz);
         auto next_tick = Clock::now();
         auto last_status = next_tick;
@@ -242,6 +243,11 @@ struct UavApplication::Impl {
                     const auto wall_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
                     std::printf("[MISSION] t_ms=%lld state=%s reason=%s strike=%s pos=(%+.2f,%+.2f,%+.2f) setpoints=%llu\n", static_cast<long long>(wall_ms), mission::toString(status.mission.state), mission::toString(status.mission.reason),
                                 status.mission.strike_confirmed ? "confirmed" : "unconfirmed", status.position_ned.x, status.position_ned.y, status.position_ned.z, static_cast<unsigned long long>(status.setpoints_sent));
+                }
+                if (status.mission.state == mission::MissionState::kPress && (status.mission.state_changed || status.mission.press_wall_s - last_press_log_s >= 1.0)) {
+                    std::printf("[PRESS] contact=%.1f/%.1f wall=%.1f episode=%u recover=%u contact=%s\n", status.mission.press_elapsed_s, settings.mission.mission.press_duration_s,
+                                status.mission.press_wall_s, status.mission.press_episode_count, status.mission.press_recover_count, status.mission.press_contact_active ? "active" : "lost");
+                    last_press_log_s = status.mission.press_wall_s;
                 }
                 if (status.mission.yaw_rate) {
                     const float yaw_rate = *status.mission.yaw_rate;
