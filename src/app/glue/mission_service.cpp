@@ -87,7 +87,10 @@ void MissionService::publishRoi(std::int64_t now_ns) {
         return;
     }
     const Vec3 home = runtime_.homeNed();
-    const Vec3 target{home.x + config_.mission.strike_north_m, home.y + config_.mission.strike_east_m, home.z + config_.mission.strike_altitude_m};
+    // 高度必须与 mission_controller 一致：控制器用 home_ned_.z - altitude，
+    // 这里原来写成 home.z + altitude，目标点会跑到飞机头顶约 1 m 的空中，
+    // 相机始终看不到，ROI 只报 behind camera。
+    const Vec3 target{home.x + config_.mission.strike_north_m, home.y + config_.mission.strike_east_m, home.z - config_.mission.strike_altitude_m};
     // 相机光心在机体系 FRD 的安装偏置：前、右、上（FRD 的 z 向下，所以高度取负）。
     const Vec3 camera_offset_body{config_.mission.camera_forward_offset_m, config_.mission.camera_lateral_offset_m, -config_.mission.camera_height_above_body_m};
     const Vec3 camera_ned = input.ins.p + quat_rotate_vec(input.ins.q, camera_offset_body);
@@ -109,7 +112,11 @@ void MissionService::publishRoi(std::int64_t now_ns) {
     }
     const double u = camera_model_.fx * target_from_camera_cam.x / target_from_camera_cam.z + camera_model_.cx;
     const double v = camera_model_.fy * target_from_camera_cam.y / target_from_camera_cam.z + camera_model_.cy;
-    if (!std::isfinite(u) || !std::isfinite(v) || u < 0.0 || v < 0.0 || u >= camera_model_.width || v >= camera_model_.height) {
+    // 允许目标略微越出视场：机头没完全对准时 ROI 贴边发布，检测仍能在边缘找到板；
+    // 只有偏出半幅以上才判失效，避免整帧盲搜。
+    const double margin_x = 0.35 * camera_model_.width;
+    const double margin_y = 0.35 * camera_model_.height;
+    if (!std::isfinite(u) || !std::isfinite(v) || u < -margin_x || v < -margin_y || u >= camera_model_.width + margin_x || v >= camera_model_.height + margin_y) {
         publishInvalid("outside image");
         return;
     }

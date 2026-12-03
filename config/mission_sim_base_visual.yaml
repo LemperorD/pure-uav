@@ -1,0 +1,114 @@
+# 基地中央板视觉闭环 + 多轮撞击配置。
+#
+# 与 mission_sim_base.yaml 的区别：
+#   1. target_mode=visual：进场后用 YOLO 框（u/v 像素误差）对正板心再压入，
+#      不再完全依赖手填坐标。
+#   2. roi_size_px>0：mission_service 用已知几何点反投影生成 ROI 交给 detect_rt，
+#      即“大致位置（几何先验）+ YOLO 精定位”。基地板只有 0.135 m 宽，
+#      全帧检测几乎检不到，必须靠 ROI 放大。
+#   3. multi_hit_count>0：撞中后不进返航，而是沿法向外撤 rehit_backoff_m
+#      再重新对正撞下一次，实现短时间多次撞击。
+#
+# 坐标与 mission_sim_base.yaml 完全一致（红方基地中板，起飞点为蓝方机库）：
+#   板前表面中心世界 (11.453253, -0.000040, 1.081143)，外法向 (-0.461749, 0, 0.887011)
+#   NED 换算 north=世界 Δy，east=世界 Δx，down=-世界 Δz
+mission:
+  takeoff_height_m: 4.4
+  position_tolerance_m: 0.20
+  settled_speed_mps: 0.20
+  settle_time_s: 0.50
+
+  pose_max_age_s: 2.00
+  target_max_age_s: 0.35
+  target_max_range_m: 5.0
+  target_lost_timeout_s: 2.00
+  # 基地板在仿真渲染里置信度偏低，阈值放到 0.20 保证远距离也能进框；
+  # 真正的误检过滤靠 ROI（只框板附近）+ target_class。
+  min_target_confidence: 0.20
+  target_class: 1
+  target_confirm_frames: 3
+  target_confirm_window_s: 0.70
+  navigation_px4_fallback: true
+
+  target_mode: visual
+
+  # 进场点：板前水平 0.85 m、与板心同高，世界约 (10.603, 0, 1.081)。
+  # 不能放到板心沿法向的 0.8 m 处（那会在板上方 0.76 m、前方 0.37 m），
+  # 相机水平前视时对板的俯角约 62°，超出垂直视场，YOLO 永远看不到目标。
+  search_north_m: 1.099951
+  search_east_m: 11.703000
+  search_altitude_m: -0.528857
+
+  strike_north_m: 1.099960
+  strike_east_m: 12.553253
+  strike_altitude_m: -0.528857
+  strike_speed_mps: 0.75
+
+  strike_normal_north_m: 0.000011
+  strike_normal_east_m: 0.461749
+  strike_normal_down_m: 0.887011
+  strike_standoff_m: 0.80
+
+  camera_height_above_body_m: 0.1188
+  camera_forward_offset_m: 0.06195
+  camera_lateral_offset_m: 0.0
+  # ROI 边长：板在 0.8 m 处约占 80 px，200 px 窗口留够投影误差与机身姿态抖动的余量。
+  roi_size_px: 200.0
+  roi_max_range_m: 6.0
+  # 注意：strike 段的 u 误差是 u - (search_yaw_center_u_px + strike_align_u_offset_px)，
+  # 两者是相加关系。中心已由下面 search_yaw_center_u_px 收到 455，这里必须归零，
+  # 否则会再叠一个 -135 px 的假偏置，strike 期间持续左转把机头转离板。
+  strike_align_u_offset_px: 0.0
+  strike_vertical_gain_m_per_px: 0.000140
+  strike_altitude_trim_limit_m: 0.047
+
+  search_yaw_rate_rps: 0.25
+  search_yaw_gain_rps_per_px: 0.0012
+  search_yaw_deadband_px: 40.0
+  search_yaw_center_u_px: 455.0
+  search_yaw_sweep_rad: 0.90
+  search_yaw_candidate_hold_s: 0.50
+  search_yaw_candidate_rate_rps: 0.12
+
+  impact_hold_s: 0.8
+  retreat_distance_m: 2.5
+  retreat_speed_mps: 1.0
+
+  # 多轮撞击：连撞 3 次，每轮后撤 0.45 m 再对正压入。
+  # 单轮节奏 ≈ 后撤 0.75 s + 稳定 0.3 s + 压入 0.8 s ≈ 1.9 s。
+  multi_hit_count: 3
+  rehit_backoff_m: 0.45
+  rehit_backoff_speed_mps: 0.60
+  rehit_settle_s: 0.30
+  rehit_backoff_timeout_s: 1.50
+  rehit_confirm_guard_s: 0.40
+  multi_hit_timeout_s: 40.0
+
+  # 多轮模式下不走持续顶压，命中即进入 Recoil。
+  press_duration_s: 0.0
+  press_depth_m: 0.14
+  press_forward_speed_mps: 0.12
+  press_altitude_offset_m: -0.03
+  press_contact_loss_timeout_s: 0.35
+  press_wall_timeout_s: 0.0
+  press_recover_backoff_m: 0.40
+  press_recover_timeout_s: 1.00
+  press_reapply_timeout_s: 5.00
+  press_exit_backoff_m: 0.80
+  press_max_recover_count: 0
+  press_max_episodes: 0
+
+  preflight_timeout_s: 10.0
+  setup_timeout_s: 10.0
+  takeoff_timeout_s: 25.0
+  cruise_timeout_s: 20.0
+  search_timeout_s: 30.0
+  # 单轮打击窗口：视觉对正 + 压入。
+  strike_timeout_s: 12.0
+  return_timeout_s: 40.0
+  landing_timeout_s: 45.0
+  mission_timeout_s: 120.0
+
+  request_retry_s: 1.0
+  prestream_s: 1.5
+  max_setpoint_gap_s: 0.20

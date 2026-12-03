@@ -129,6 +129,38 @@ bool loadRuntimeConfig(const std::string& path, RuntimeConfig& out, std::string&
                 m.retreat_speed_mps = entry.second.as<double>();
                 known = true;
             }
+            if (key == "multi_hit_count") {
+                const int count = entry.second.as<int>();
+                if (count < 1 || count > 50) {
+                    throw std::invalid_argument("multi_hit_count must be in 1..50");
+                }
+                m.multi_hit_count = count;
+                known = true;
+            }
+            if (key == "rehit_backoff_m") {
+                m.rehit_backoff_m = entry.second.as<double>();
+                known = true;
+            }
+            if (key == "rehit_backoff_speed_mps") {
+                m.rehit_backoff_speed_mps = entry.second.as<double>();
+                known = true;
+            }
+            if (key == "rehit_settle_s") {
+                m.rehit_settle_s = entry.second.as<double>();
+                known = true;
+            }
+            if (key == "rehit_backoff_timeout_s") {
+                m.rehit_backoff_timeout_s = entry.second.as<double>();
+                known = true;
+            }
+            if (key == "rehit_confirm_guard_s") {
+                m.rehit_confirm_guard_s = entry.second.as<double>();
+                known = true;
+            }
+            if (key == "multi_hit_timeout_s") {
+                m.multi_hit_timeout_s = entry.second.as<double>();
+                known = true;
+            }
             if (key == "cruise_timeout_s") {
                 m.cruise_timeout_s = entry.second.as<double>();
                 known = true;

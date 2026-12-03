@@ -21,9 +21,26 @@ bool terminal(MissionState state) {
     return state == MissionState::kCompleted || state == MissionState::kAborted;
 }
 
+// 姿态四元数 [w,x,y,z]（机体→世界）→ NED 航向角（北为 0，顺时针为正）。
+double yawFromQuat(const double q[4]) {
+    const double w = q[0], x = q[1], y = q[2], z = q[3];
+    return std::atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z));
+}
+
+double wrapPi(double angle) {
+    constexpr double kPi = 3.14159265358979323846;
+    while (angle > kPi) {
+        angle -= 2.0 * kPi;
+    }
+    while (angle < -kPi) {
+        angle += 2.0 * kPi;
+    }
+    return angle;
+}
+
 bool airborneStage(MissionState state) {
     return state == MissionState::kTakeoff || state == MissionState::kCruise || state == MissionState::kSearch || state == MissionState::kStrike || state == MissionState::kPress ||
-           state == MissionState::kReturnHome;
+           state == MissionState::kRecoil || state == MissionState::kReturnHome;
 }
 
 GuidanceCmd positionCommand(const Vec3& position) {
@@ -85,6 +102,8 @@ constexpr double kStrikeAltitudeHoldGain = 0.5;     // 1/s：用 INS 高度误�
 constexpr double kStrikeVerticalSpeedLimit = 0.08;  // m/s，NED 正向下
 constexpr double kRetreatClimbMps = 0.8;            // 后撤同时爬高，避开塔身再返航
 constexpr double kStrikeAlignHoldS = 0.25;
+// 撞板掉高后的恢复爬升速度（NED 向上），只爬升不纠横向，保证低空也能起来。
+constexpr double kStrikeLostAltitudeClimbMps = 0.55;
 constexpr double kStrikeAlignTimeoutS = 2.0;
 constexpr double kStrikeAlignGainRpsPerPx = 0.006;
 
@@ -330,7 +349,7 @@ MissionOutput MissionController::tick(const MissionInput& input) {
             // 此时已经贴近目标，继续按最后一条有效指令压进去，不能把撞板窗口掐断。
             const bool post_strike_return = strike_confirmed_ && (state_ == MissionState::kReturnHome || state_ == MissionState::kLanding);
             const bool pose_recovery_grace = input.now_s - pose_invalid_since_s_ < 4.0;
-            if (state_ != MissionState::kStrike && state_ != MissionState::kPress && !post_strike_return && !pose_recovery_grace) {
+            if (state_ != MissionState::kStrike && state_ != MissionState::kPress && state_ != MissionState::kRecoil && !post_strike_return && !pose_recovery_grace) {
                 abort(MissionReason::kPoseInvalid, input.now_s);
             }
         } else if ((airborneStage(state_) && !input.armed) || (state_ == MissionState::kOffboard && input.armed)) {
@@ -361,7 +380,7 @@ MissionOutput MissionController::tick(const MissionInput& input) {
         }
         return output(input, previous);
     }
-    if (input.strike_confirmed && state_ != MissionState::kStrike && state_ != MissionState::kPress && state_ != MissionState::kLanding && airborneStage(state_)) {
+    if (input.strike_confirmed && state_ != MissionState::kStrike && state_ != MissionState::kPress && state_ != MissionState::kRecoil && state_ != MissionState::kLanding && airborneStage(state_)) {
         if (state_ == MissionState::kReturnHome && strike_attempted_) {
             // Strike 超时/目标丢失后刚进入返航才收到 turret 接触：仍算同一次视觉撞击。
             strike_confirmed_ = true;
@@ -522,14 +541,26 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                     yaw_scan_accum_rad_ = 0.0;
                     yaw_scan_active_ = true;
                 } else {
-                    // 没有检测到目标时原地来回扫；每次扫到 ±sweep 就反向。
-                    yaw_scan_accum_rad_ += yaw_scan_dir_ * config_.search_yaw_rate_rps * dt;
-                    if (std::abs(yaw_scan_accum_rad_) >= config_.search_yaw_sweep_rad) {
-                        yaw_scan_dir_ = -yaw_scan_dir_;
+                    // 视觉模式先用已知几何把机头转到板的方向：ROI 先验要求目标落在
+                    // 画面内才会发布，机头偏 30° 以上时 ROI 直接 out-of-image，
+                    // 检测只能在整帧里找 0.135 m 的小板，几乎必然 search_timeout。
+                    const Vec3 to_target{strike_ned_.x - input.ins.p.x, strike_ned_.y - input.ins.p.y, 0.0};
+                    const double geom_yaw = std::atan2(to_target.y, to_target.x);
+                    const double yaw_error = wrapPi(geom_yaw - yawFromQuat(input.ins.q));
+                    if (input.ins.has_attitude && std::abs(yaw_error) > 0.10) {
+                        yaw_rate_cmd_rps_ = std::clamp(1.4 * yaw_error, -config_.search_yaw_rate_rps, config_.search_yaw_rate_rps);
+                        yaw_scan_active_ = true;
                         yaw_scan_accum_rad_ = 0.0;
+                    } else {
+                        // 已经大致指向板：再按原逻辑原地来回扫，覆盖投影/标定误差。
+                        yaw_scan_accum_rad_ += yaw_scan_dir_ * config_.search_yaw_rate_rps * dt;
+                        if (std::abs(yaw_scan_accum_rad_) >= config_.search_yaw_sweep_rad) {
+                            yaw_scan_dir_ = -yaw_scan_dir_;
+                            yaw_scan_accum_rad_ = 0.0;
+                        }
+                        yaw_rate_cmd_rps_ = yaw_scan_dir_ * config_.search_yaw_rate_rps;
+                        yaw_scan_active_ = true;
                     }
-                    yaw_rate_cmd_rps_ = yaw_scan_dir_ * config_.search_yaw_rate_rps;
-                    yaw_scan_active_ = true;
                 }
             } else {
                 yaw_scan_last_s_ = -1.0;
@@ -589,10 +620,21 @@ MissionOutput MissionController::tick(const MissionInput& input) {
         }
         case MissionState::kStrike:
             if (input.strike_confirmed) {
+                // 同一段接触会连续多拍拉高，只在屏蔽窗之外计一次命中。
+                const bool duplicate_hit = last_hit_s_ >= 0.0 && input.now_s - last_hit_s_ < config_.rehit_confirm_guard_s;
+                if (duplicate_hit) {
+                    break;
+                }
+                last_hit_s_ = input.now_s;
+                ++hits_confirmed_;
                 strike_confirmed_ = true;
+                std::printf("[MISSION] hit %d/%d confirm t=%.2f\n", hits_confirmed_, config_.multi_hit_count, input.now_s - started_s_);
                 if (config_.press_duration_s > 0.0) {
                     // 持续顶压模式：首次合格接触不返航，进入 Press 保持板面接触。
                     enter(MissionState::kPress, input.now_s);
+                } else if (hits_confirmed_ < config_.multi_hit_count) {
+                    // 多轮撞击：先沿法向外撤，再重新对正撞下一次，不返航。
+                    enter(MissionState::kRecoil, input.now_s);
                 } else {
                     // 撞后不停桨：短时速度指令沿进场反方向后撤，随后回起飞点再降落。
                     // return_ned_ 固定为起飞点，不能取撞后 EKF 位置，否则接触漂移会把返航点带偏。
@@ -662,6 +704,25 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                 }
             }
             break;
+        case MissionState::kRecoil: {
+            // 撞后沿板法向反向外撤到固定点。目标是相对板心的绝对点，不用“当前位置”
+            // 累积，否则撞后 EKF 漂移会把每一轮的起点越带越偏。
+            const Vec3 back_target{strike_ned_.x - strike_dir_ned_.x * config_.rehit_backoff_m,
+                                   strike_ned_.y - strike_dir_ned_.y * config_.rehit_backoff_m,
+                                   strike_ned_.z - strike_dir_ned_.z * config_.rehit_backoff_m};
+            const bool arrived = norm(input.ins.p - back_target) <= 0.18 && norm(input.ins.v) <= config_.settled_speed_mps;
+            const bool ready = elapsed_s >= config_.rehit_settle_s &&
+                               (arrived || elapsed_s >= config_.rehit_backoff_timeout_s);
+            if (ready) {
+                // 换轮：清掉上一轮的对正/进场状态，重新让视觉把机头对准板心。
+                strike_aligned_ = false;
+                strike_approach_latched_ = false;
+                strike_align_since_s_ = -1.0;
+                strike_stall_since_s_ = -1.0;
+                enter(MissionState::kStrike, input.now_s);
+            }
+            break;
+        }
         case MissionState::kPress: {
             if (input.strike_confirmed) {
                 strike_confirmed_ = true;
@@ -822,6 +883,23 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
             }
             break;
         case MissionState::kStrike:
+            // 撞板后常见“被弹开 + 掉高”：先纯爬升回板心上方，再交给位置环纠横向。
+            // 否则位置环会一边纠横向一边爬升，姿态被占满，实测会在 0.2 m 高度卡住 20 s。
+            if (input.ins.p.z > strike_ned_.z + 0.35) {
+                result.setpoint = velocityCommand(Vec3{0.0, 0.0, -kStrikeLostAltitudeClimbMps});
+                if (input.now_s - strike_diag_last_s_ >= 1.0) {
+                    strike_diag_last_s_ = input.now_s;
+                    std::printf("[STRIKE] recover-alt p_z=%.2f floor=%.2f hits=%d/%d\n", input.ins.p.z, strike_ned_.z + 0.35, hits_confirmed_, config_.multi_hit_count);
+                }
+                break;
+            }
+            if (input.now_s - strike_diag_last_s_ >= 1.0) {
+                strike_diag_last_s_ = input.now_s;
+                std::printf("[STRIKE] p=(%+.2f,%+.2f,%+.2f) v=(%+.2f,%+.2f,%+.2f) latched=%d aligned=%d hits=%d/%d target=%s\n",
+                            input.ins.p.x, input.ins.p.y, input.ins.p.z, input.ins.v.x, input.ins.v.y, input.ins.v.z,
+                            strike_approach_latched_ ? 1 : 0, strike_aligned_ ? 1 : 0, hits_confirmed_, config_.multi_hit_count,
+                            input.target.present ? "on" : "off");
+            }
             result.reset_guidance = result.state_changed;
             if (!strike_aligned_) {
                 // 对正阶段先退到板面法向线上距板 standoff 的点，机头沿法向指向板中心；
@@ -842,7 +920,10 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                 }
                 holding_after_loss_ = false;
             } else {
-                if (config_.target_mode == TargetMode::kKnownPose) {
+                if (config_.target_mode == TargetMode::kKnownPose || config_.target_mode == TargetMode::kVisual) {
+                    // 视觉模式复用同一套压入律：YOLO 负责搜索确认、机头对准和命中后重捕，
+                    // 压入轨迹仍走几何三轴法向（已被 known_pose 验证 8/8 命中）。
+                    // 视觉另写的“水平压入”没有板面约束，实测会侧漂 0.5 m 后撞到基地旁结构。
                     // 近板触发：先在板前 standoff 处稳定，再沿已知三维法向给位置+速度压入。
                     // 基地板是 27.5° 斜面，法向以向下为主（NED down ≈ 0.887），
                     // 必须三轴同向压入；只给水平分量会沿板面滑过去、滑橇碰不到板。
@@ -851,17 +932,30 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         // 从斜上方切入，直接压板会擦到基地塔身/底座，表现为卡住或弹开。
                         Vec3 hold = strike_standoff_ned_;
                         hold.z += visual_altitude_trim_m_;
-                        result.setpoint = positionCommand(hold);
+                        // 接近限速：距离越近速度越低，否则位置环会冲过 standoff 0.2 m 以上，
+                        // 压入时已不在法向线上，会从板上沿擦过去。
+                        const Vec3 to_hold{hold.x - input.ins.p.x, hold.y - input.ins.p.y, hold.z - input.ins.p.z};
+                        const double dist_hold = norm(to_hold);
+                        Vec3 approach_vel{0.0, 0.0, 0.0};
+                        if (dist_hold > 1e-3) {
+                            const double speed = std::min(0.80, 1.20 * dist_hold);
+                            approach_vel.x = to_hold.x / dist_hold * speed;
+                            approach_vel.y = to_hold.y / dist_hold * speed;
+                            approach_vel.z = to_hold.z / dist_hold * speed;
+                        }
+                        result.setpoint = positionVelocityCommand(hold, approach_vel);
                         strike_stall_since_s_ = -1.0;
-                        const bool at_standoff = norm(input.ins.p - strike_standoff_ned_) <= 0.25 && norm(input.ins.v) <= config_.settled_speed_mps;
-                        if (at_standoff || input.now_s - entered_s_ >= 4.0) {
+                        const bool at_standoff = norm(input.ins.p - strike_standoff_ned_) <= 0.18 && norm(input.ins.v) <= config_.settled_speed_mps;
+                        if (at_standoff || input.now_s - entered_s_ >= 6.0) {
                             strike_approach_latched_ = true;
                         }
                     } else {
                         Vec3 push = strike_push_ned_;
-                        push.x += strike_dir_ned_.x * 0.20;
-                        push.y += strike_dir_ned_.y * 0.20;
-                        push.z += strike_dir_ned_.z * 0.20;
+                        // 目标只压进板面 0.02 m：以前用 0.20 m 时目标点落在板心下方 0.18 m，
+                        // 视觉进场从上方斜切进来会先沿板面滑到底座，再压到板下。
+                        push.x += strike_dir_ned_.x * 0.02;
+                        push.y += strike_dir_ned_.y * 0.02;
+                        push.z += strike_dir_ned_.z * 0.02;
                         // 接近控制：位置环只纠横向并把纵向误差钳在 0.10 m 内（防止
                         // 位置环加速超调），高度另加硬下限——不许压到板心以下 0.05 m，
                         // 避免下冲撞到板前底座；推进力由 0.75 m/s 法向速度前馈提供。
@@ -872,7 +966,7 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         aim.x += (err.x - strike_dir_ned_.x * along) + strike_dir_ned_.x * 0.10;
                         aim.y += (err.y - strike_dir_ned_.y * along) + strike_dir_ned_.y * 0.10;
                         aim.z += (err.z - strike_dir_ned_.z * along) + strike_dir_ned_.z * 0.10;
-                        const double z_floor = strike_ned_.z - 0.05;
+                        const double z_floor = strike_ned_.z;
                         if (aim.z > z_floor) {
                             aim.z = z_floor;
                         }
@@ -902,18 +996,44 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                     }
                     holding_after_loss_ = false;
                 } else {
-                    // 机头/高度已对正板面中心：位置目标压进板面 0.02 m，同时给 0.8 m/s 法向前馈。
-                    // 位置环负责高度/横向，前馈保证接触瞬间仍有速度，冲量不被末端减速吃掉。
-                    Vec3 push = strike_push_ned_;
+                    // 视觉压入：机头已由 u 像素误差对准板心，这里水平朝板心飞，
+                    // 高度只由视觉 v 误差（visual_altitude_trim_m_）和高度保持修正。
+                    // 不能再沿几何法向压入（down 0.887）：视觉进场点在板前同高，
+                    // 沿法向会先扎到板下 0.5 m 的底座。水平撞 27.5° 斜板仍有
+                    // 0.46 的法向分量，足以触发接触。
+                    const Vec3 to_board{strike_ned_.x - input.ins.p.x, strike_ned_.y - input.ins.p.y, 0.0};
+                    const double horizontal = norm(to_board);
+                    Vec3 vel{0.0, 0.0, 0.0};
+                    if (horizontal > 1e-3) {
+                        vel.x = to_board.x / horizontal * config_.strike_speed_mps;
+                        vel.y = to_board.y / horizontal * config_.strike_speed_mps;
+                    }
+                    // 纵向只给 0.25 m 前视，避免位置环加速超调；高度目标跟随当前值 + 视觉 trim。
+                    Vec3 push = input.ins.p;
+                    const double step = std::min(horizontal, 0.25);
+                    if (horizontal > 1e-3) {
+                        push.x += to_board.x / horizontal * step;
+                        push.y += to_board.y / horizontal * step;
+                    }
                     push.z += visual_altitude_trim_m_;
-                    // 前飞时 0.8 m/s 会产生低头/下沉，单靠位置环会低 5~10 cm。
-                    // 用 INS 高度误差给一个垂直速度前馈：当前低于目标 -> 向上（NED 负）。
+                    // 前飞时会产生低头/下沉，用 INS 高度误差给垂直速度前馈。
                     const double vz_hold = std::clamp(-kStrikeAltitudeHoldGain * (input.ins.p.z - push.z), -kStrikeVerticalSpeedLimit, kStrikeVerticalSpeedLimit);
-                    result.setpoint = positionVelocityCommand(push, Vec3{strike_dir_ned_.x * config_.strike_speed_mps, strike_dir_ned_.y * config_.strike_speed_mps, vz_hold});
+                    vel.z = vz_hold;
+                    result.setpoint = positionVelocityCommand(push, vel);
                     holding_after_loss_ = false;
                 }
             }
             break;
+        case MissionState::kRecoil: {
+            // 与状态机用同一个固定后撤点，避免贴板时位置环仍朝板里推。
+            Vec3 back_target{strike_ned_.x - strike_dir_ned_.x * config_.rehit_backoff_m,
+                             strike_ned_.y - strike_dir_ned_.y * config_.rehit_backoff_m,
+                             strike_ned_.z - strike_dir_ned_.z * config_.rehit_backoff_m};
+            back_target.z += visual_altitude_trim_m_;
+            result.setpoint = positionCommand(back_target);
+            holding_after_loss_ = false;
+            break;
+        }
         case MissionState::kPress:
             if (press_recover_) {
                 // 接触丢失后的短后撤：位置环退回板外 0.4 m，给重新接触留出空间。
@@ -976,6 +1096,8 @@ const char* toString(MissionState state) {
             return "strike";
         case MissionState::kPress:
             return "press";
+        case MissionState::kRecoil:
+            return "recoil";
         case MissionState::kReturnHome:
             return "return_home";
         case MissionState::kLanding:

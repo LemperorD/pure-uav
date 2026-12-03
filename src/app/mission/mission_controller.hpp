@@ -67,6 +67,9 @@ class MissionController {
     bool strike_aligned_ = false;
     bool strike_approach_latched_ = false;
     double strike_stall_since_s_ = -1.0;
+    int hits_confirmed_ = 0;
+    double last_hit_s_ = -1.0;
+    double strike_diag_last_s_ = -1.0;
     double strike_align_since_s_ = -1.0;
     double visual_altitude_trim_m_ = 0.0;
     bool retreat_mode_ = false;
