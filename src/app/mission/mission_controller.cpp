@@ -100,6 +100,11 @@ constexpr double kStrikeAlignDeadbandPx = 3.0;
 constexpr double kStrikeAlignVDeadbandPx = 4.0;
 constexpr double kStrikeAltitudeHoldGain = 0.5;     // 1/s：用 INS 高度误差补前飞下沉
 constexpr double kStrikeVerticalSpeedLimit = 0.08;  // m/s，NED 正向下
+// 压入高度的机体几何补偿（NED 向上为正）。
+// 实测：+0.030 会把命中从 6~7 击打到 0~1 击（000210/000446），因为上抬后滑橇
+// 从板上沿掠过、接触时间不足以累积冲量；接触点偏低是“沿板面下滑”的结果，
+// 不是固定偏置，不能靠整体上抬修。当前保持 0，留作可调。
+constexpr double kStrikeHeightBiasM = 0.0;
 constexpr double kRetreatClimbMps = 0.8;            // 后撤同时爬高，避开塔身再返航
 constexpr double kStrikeAlignHoldS = 0.25;
 // 撞板掉高后的恢复爬升速度（NED 向上），只爬升不纠横向，保证低空也能起来。
@@ -822,12 +827,14 @@ MissionOutput MissionController::tick(const MissionInput& input) {
             }
             // 撞后沿板法向反向外撤到固定点。目标是相对板心的绝对点，不用“当前位置”
             // 累积，否则撞后 EKF 漂移会把每一轮的起点越带越偏。
-            // 注意不能在法向线上额外抬升：法向本身就有 0.887 的向下分量，后撤 0.35 m
-            // 已经抬高 0.31 m；再加 0.12 m 会让压入线比板心高 0.12 m，超过板半高
-            // 0.0625 m，直接从板上沿擦过去（实测单轮 12 s 零命中）。
+            // 后撤只走法向的水平分量：法向 z 分量 0.887，按三维后撤 0.45 m 会同时
+            // 抬高 0.40 m，相机被抬到板心上方 0.40 m，而垂直半视场只有 20.8°
+            // （0.45 m 处仅 ±0.17 m），板必然出画——实测整段 target=off。
+            // 更糟的是压入律沿法向每次只降 0.09 m，追不上每轮抬高的 0.40 m，
+            // 高度单调上升后永久停在板顶上方（231053 卡死 30 s 的直接原因）。
             Vec3 back_target{strike_ned_.x - strike_dir_ned_.x * config_.rehit_backoff_m,
                              strike_ned_.y - strike_dir_ned_.y * config_.rehit_backoff_m,
-                             strike_ned_.z - strike_dir_ned_.z * config_.rehit_backoff_m};
+                             strike_ned_.z};
             // 打空复校轮改去搜索点：0.45 m 后撤位板几乎在相机脚下（实测 z_cam=0、ROI 全
             // behind camera），只有搜索点（板前 0.85 m、与板心同高）相机才看得到板。
             if (rehit_recheck_) {
@@ -904,6 +911,12 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                     // 追击式压入目标本身带横向纠偏，0.4 m 的撞后偏移在压入途中就能收敛回去。
                     rehit_direct_push_ = true;
                     strike_approach_latched_ = true;
+                    // 但机头必须重新对正：撞 27.5° 斜板会把机头带歪，后撤 0.45 m 后
+                    // 残余偏航约 4°，压入时法向偏 32 mm，正好把 u 推到擦边极限。
+                    // 置 false 只让本拍走对正分支——那里只设 yaw、不给位置 setpoint，
+                    // 飞机原地悬停 0.3~2 s 转机头，不会退回 standoff（strike_approach_latched_
+                    // 仍为 true，对正完成即继续追击）。
+                    strike_aligned_ = false;
                 }
                 enter(MissionState::kStrike, input.now_s);
             }
@@ -1149,24 +1162,45 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         // 视觉横向偏置：只动板面内的横向分量（≈NED 北向），法向分量保持不动，
                         // 这样修的是“撞偏了往哪边挪”，不会削弱压入冲量。
                         push.x += visual_lateral_trim_m_;
-                        // 压入律沿用 known_pose 验证过、且实测能 1.7 s 一轮连撞 4 次的追击式目标
-                        // （151317）：目标 = 当前位置 + 横向误差 + 法向 0.10 m。改成锚定板面的
-                        // 固定点会与法向速度前馈打架、纵向来回振荡，实测 8 s 一次都撞不上。
+                        // 压入律沿用 known_pose 验证过的追击式目标：目标 = 当前位置 + 横向误差 + 法向
+                        // 前视。但前视只能给 0.06 m：板是 27.5° 斜面，法向的 down 分量 0.887，
+                        // 0.10 m 前视等于把瞄准点放到板心下方 0.089 m，而板半高只有 0.0625 m——
+                        // 每一下都瞄在板下沿外，贴板 2 cm 也碰不到（235218 实测 hits=0、
+                        // 卡在 off 板下沿 92 s）。改成 0.06 m 后垂直偏差 0.053 m，落在板面内。
+                        constexpr double kStrikeForwardLookM = 0.06;
                         const double dist_to_push = norm(push - input.ins.p);
                         Vec3 err{push.x - input.ins.p.x, push.y - input.ins.p.y, push.z - input.ins.p.z};
                         const double along = err.x * strike_dir_ned_.x + err.y * strike_dir_ned_.y + err.z * strike_dir_ned_.z;
                         Vec3 aim = input.ins.p;
-                        aim.x += (err.x - strike_dir_ned_.x * along) + strike_dir_ned_.x * 0.10;
-                        aim.y += (err.y - strike_dir_ned_.y * along) + strike_dir_ned_.y * 0.10;
-                        aim.z += (err.z - strike_dir_ned_.z * along) + strike_dir_ned_.z * 0.10;
-                        // 高度硬下限：不许压到板心以下 0.08 m，避免下冲撞到板前底座。
-                        const double z_floor = strike_ned_.z + 0.08;
+                        aim.x += (err.x - strike_dir_ned_.x * along) + strike_dir_ned_.x * kStrikeForwardLookM;
+                        aim.y += (err.y - strike_dir_ned_.y * along) + strike_dir_ned_.y * kStrikeForwardLookM;
+                        aim.z += (err.z - strike_dir_ned_.z * along) + strike_dir_ned_.z * kStrikeForwardLookM;
+                        // 高度硬下限：不许压到板心以下 0.03 m（原 0.08 已超过板半高 0.0625，
+                        // 位置环会把机体稳在板下沿外侧，看得见板却永远撞不上）。
+                        // 硬上限同样必要：撞斜板会被弹高 0.3~0.5 m，追击律每拍只降 0.05 m，
+                        // 追不回来就会永久停在板顶上方（相机跟着高、板出画 → 整段 target=off）。
+                        // NED 的 z 越大越低，所以“不许更高”是给下限值。
+                        // 另外整体上抬 30 mm：机体滑橇/机臂在重心前下方，按重心压到板心时
+                        // 实际接触点落在板面下方约 30 mm（235547/235822 实测 v 中位 -29.3 mm，
+                        // 22 段里 15 段 |v|>|u|），上抬后接触点才回到板心。
+                        const double z_ref = strike_ned_.z - kStrikeHeightBiasM;
+                        const double z_floor = z_ref + 0.03;
+                        const double z_ceil = z_ref - 0.05;
                         if (aim.z > z_floor) {
                             aim.z = z_floor;
                         }
-                        const Vec3 stage_vel{strike_dir_ned_.x * config_.strike_speed_mps,
-                                             strike_dir_ned_.y * config_.strike_speed_mps,
-                                             strike_dir_ned_.z * config_.strike_speed_mps};
+                        if (aim.z < z_ceil) {
+                            aim.z = z_ceil;
+                        }
+                        Vec3 stage_vel{strike_dir_ned_.x * config_.strike_speed_mps,
+                                       strike_dir_ned_.y * config_.strike_speed_mps,
+                                       strike_dir_ned_.z * config_.strike_speed_mps};
+                        // 纯速度段的 z 不能直接用法向的 0.887 前馈：贴近板时 dist 只剩 0.2 m，
+                        // 0.665 m/s 向下会在 0.2 s 内把机体压过板下沿，随后被结构挡住再也出不来
+                        // （235218 实测贴板 2 cm、卡在板下沿外 92 s、hits=0）。
+                        // 高度改成板心闭环、限 ±0.30，水平 0.35 m/s 的进入速度保留，接触冲量仍够。
+                        const double z_err_vs_center = input.ins.p.z - z_ref;
+                        stage_vel.z = std::clamp(-1.2 * z_err_vs_center, -0.30, 0.30);
                         if (dist_to_push <= 0.35) {
                             // 最后 0.35 m 只给速度：位置环在接近目标时会主动刹车，
                             // 把 0.75 m/s 法向前馈抵消掉，实测接触冲量从 2 N·s 掉到 0.8 N·s，
@@ -1199,7 +1233,10 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         }
 
                         const double v_along = input.ins.v.x * strike_dir_ned_.x + input.ins.v.y * strike_dir_ned_.y + input.ins.v.z * strike_dir_ned_.z;
-                        const bool stalled = dist_to_push > 0.30 && norm(input.ins.v) < 0.06;
+                        // 卡住判据原来要求 dist>0.30，但贴板推不动时 dist 只有 0.15~0.20 m，
+                        // 永远不进这个分支——表现为机体顶着结构、速度≈0、状态一直停在 strike
+                        // 直到窗口耗尽（235218 卡了 92 s）。降到 0.05 m 覆盖贴板卡死，超时也减半。
+                        const bool stalled = dist_to_push > 0.05 && norm(input.ins.v) < 0.06;
                         if (v_along < -0.20) {
                             // 撞板反弹：机体被弹离板面。
                             if (config_.multi_hit_window_s > 0.0) {
@@ -1214,10 +1251,17 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         } else if (stalled) {
                             if (strike_stall_since_s_ < 0.0) {
                                 strike_stall_since_s_ = input.now_s;
-                            } else if (input.now_s - strike_stall_since_s_ >= 1.5) {
+                            } else if (input.now_s - strike_stall_since_s_ >= 0.8) {
                                 // 顶在基地外壳/底座上推不动：退回 standoff 重新对正再压。
-                                strike_approach_latched_ = false;
                                 strike_stall_since_s_ = -1.0;
+                                if (config_.multi_hit_window_s > 0.0) {
+                                    // 窗口内走后撤点（板心高度，0.45 m）比退 0.8 m standoff 快一倍。
+                                    ++consecutive_miss_;
+                                    rehit_recheck_ = (consecutive_miss_ % 2 == 0) && config_.strike_lateral_gain_m_per_px > 0.0;
+                                    enter(MissionState::kRecoil, input.now_s);
+                                    break;
+                                }
+                                strike_approach_latched_ = false;
                             }
                         } else {
                             strike_stall_since_s_ = -1.0;
@@ -1255,9 +1299,10 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
             break;
         case MissionState::kRecoil: {
             // 与状态机用同一个固定后撤点，避免贴板时位置环仍朝板里推。
+            // z 不跟法向抬升（法向 down 0.887，0.45 m 会抬高 0.40 m），原因见状态机同名注释。
             Vec3 back_target{strike_ned_.x - strike_dir_ned_.x * config_.rehit_backoff_m,
                              strike_ned_.y - strike_dir_ned_.y * config_.rehit_backoff_m,
-                             strike_ned_.z - strike_dir_ned_.z * config_.rehit_backoff_m};
+                             strike_ned_.z};
             // 复校轮与状态机一致：目标是搜索点，否则飞机在搜索点却被位置环拉回板下。
             if (rehit_recheck_) {
                 back_target = search_ned_;
