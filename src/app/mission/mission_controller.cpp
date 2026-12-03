@@ -676,6 +676,8 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                 // 同一段接触会连续多拍拉高，只在屏蔽窗之外计一次命中。
                 const bool duplicate_hit = last_hit_s_ >= 0.0 && input.now_s - last_hit_s_ < config_.rehit_confirm_guard_s;
                 if (duplicate_hit) {
+                    // 诊断：被去重窗并掉的接触。dt 接近 guard 说明是独立的一段被误并。
+                    std::printf("[MISSION] hit-dup dt=%.3f guard=%.2f t=%.2f\n", input.now_s - last_hit_s_, config_.rehit_confirm_guard_s, input.now_s - started_s_);
                     break;
                 }
                 last_hit_s_ = input.now_s;
@@ -791,6 +793,33 @@ MissionOutput MissionController::tick(const MissionInput& input) {
             }
             break;
         case MissionState::kRecoil: {
+            if (input.strike_confirmed) {
+                // 诊断：后撤途中又撞上。recoil 分支当前不计数，这里显式留痕，
+                // 用来判断“4 段合格接触只记 1 次”里有多少是在后撤过程中被吞掉的。
+                std::printf("[MISSION] contact-in-recoil t=%.2f\n", input.now_s - started_s_);
+                // 后撤途中又撞上也是物理撞击，必须记一次。只登记计数并跳过本拍的
+                // recoil→strike 到位判定（setpoint 仍由 output() 照常生成，后撤不停）。
+                const bool duplicate = last_hit_s_ >= 0.0 && input.now_s - last_hit_s_ < config_.rehit_confirm_guard_s;
+                if (!duplicate) {
+                    last_hit_s_ = input.now_s;
+                    ++hits_confirmed_;
+                    strike_confirmed_ = true;
+                    strike_miss_count_ = 0;
+                    consecutive_miss_ = 0;
+                    if (first_hit_s_ < 0.0) {
+                        first_hit_s_ = input.now_s;
+                    }
+                    const bool window_enabled = config_.multi_hit_window_s > 0.0;
+                    const double window_left_s = window_enabled ? config_.multi_hit_window_s - (input.now_s - first_hit_s_) : -1.0;
+                    const bool count_done = config_.multi_hit_count > 0 && hits_confirmed_ >= config_.multi_hit_count;
+                    const bool window_done = window_enabled && window_left_s <= 0.0;
+                    std::printf("[MISSION] hit %d cap=%d window_left=%.1f t=%.2f recoil=1\n", hits_confirmed_, config_.multi_hit_count, window_left_s, input.now_s - started_s_);
+                    if (count_done || window_done) {
+                        finishMultiHit(input);
+                    }
+                }
+                break;
+            }
             // 撞后沿板法向反向外撤到固定点。目标是相对板心的绝对点，不用“当前位置”
             // 累积，否则撞后 EKF 漂移会把每一轮的起点越带越偏。
             // 注意不能在法向线上额外抬升：法向本身就有 0.887 的向下分量，后撤 0.35 m

@@ -91,7 +91,11 @@ mission:
   rehit_backoff_speed_mps: 0.90
   rehit_settle_s: 0.10
   rehit_backoff_timeout_s: 2.50
-  rehit_confirm_guard_s: 0.40
+  # 去重窗只需覆盖“同一个 token 被重复投递”，不需要覆盖一整段物理接触：
+  # watcher 每段只写一次 token（episode.qualified_written 锁存），poll 又用
+  # token <= last_token 保证只消费一次。原来 0.40 s 会把 0.34 s 间隔的两段
+  # 独立接触并成一次（实测 222453 轮 4 段合格只记 1 次），这里收紧到 0.10 s。
+  rehit_confirm_guard_s: 0.10
 
   # 多轮模式下不走持续顶压，命中即进入 Recoil。
   press_duration_s: 0.0

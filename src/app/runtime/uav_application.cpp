@@ -238,6 +238,12 @@ struct UavApplication::Impl {
 
             if (guidance) {
                 const bool strike_contact = pollStrikeContact(options.strike_contact_file, last_contact_token);
+                if (strike_contact) {
+                    // 诊断：接触事件真正进入主循环的那一拍。用来区分“watcher 没写”/
+                    // “poll 因过期丢弃”/“进了状态机但不在 Strike 被丢掉”三种丢命中。
+                    const auto contact_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+                    std::fprintf(stderr, "[CONTACT] accepted token=%llu age_ms=%lld\n", static_cast<unsigned long long>(last_contact_token), static_cast<long long>(contact_ms - static_cast<long long>(last_contact_token)));
+                }
                 const auto& status = guidance->guide(return_requested.load(std::memory_order_relaxed), false, strike_contact);
                 if (status.mission.state_changed) {
                     const auto wall_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
