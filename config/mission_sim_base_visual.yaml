@@ -74,15 +74,19 @@ mission:
   retreat_distance_m: 2.5
   retreat_speed_mps: 1.0
 
-  # 多轮撞击：连撞 3 次，每轮后撤 0.45 m 再对正压入。
-  # 单轮节奏 ≈ 后撤 0.75 s + 稳定 0.3 s + 压入 0.8 s ≈ 1.9 s。
-  multi_hit_count: 3
+  # 连续撞击：从首次合格命中开始计时，窗口内不限次数地反复撞，到时返航。
+  # multi_hit_count 只作为硬上限（0 = 不限，完全由时间窗收尾）。
+  # multi_hit_window_s 就是“撞多久”，想改持续时间只改这一个数。
+  multi_hit_count: 0
+  multi_hit_window_s: 30.0
+
+  # 单轮节奏：命中后沿法向外撤 → 直接压入（跳过 standoff 对正）。
+  # 0.35 m / 0.9 m/s ≈ 0.39 s 后撤 + 0.12 s 稳定 + ~0.45 s 压入 ≈ 1.0 s 一轮。
   rehit_backoff_m: 0.45
-  rehit_backoff_speed_mps: 0.60
-  rehit_settle_s: 0.30
-  rehit_backoff_timeout_s: 1.50
+  rehit_backoff_speed_mps: 0.90
+  rehit_settle_s: 0.10
+  rehit_backoff_timeout_s: 2.50
   rehit_confirm_guard_s: 0.40
-  multi_hit_timeout_s: 40.0
 
   # 多轮模式下不走持续顶压，命中即进入 Recoil。
   press_duration_s: 0.0

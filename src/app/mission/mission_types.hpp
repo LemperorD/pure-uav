@@ -162,7 +162,7 @@ struct MissionConfig {
     // 撞后后撤速度；用速度指令短时后撤，再交给飞控 LAND，避免位置指令追着
     // 撞击后可能漂移的 EKF 位置跑出场地。
     double retreat_speed_mps = 1.0;
-    // 多轮撞击：合格接触达到该次数才算完成；1 表示撞一次就返航。
+    // 多轮撞击：合格接触达到该次数才算完成；1 表示撞一次就返航；0 表示不限次数。
     int multi_hit_count = 1;
     // 每轮撞击后沿板法向反向外撤的距离；距离短才能做到短时间连续撞。
     double rehit_backoff_m = 0.45;
@@ -174,8 +174,9 @@ struct MissionConfig {
     double rehit_backoff_timeout_s = 2.00;
     // 两轮撞击之间的接触信号屏蔽窗，防止同一段接触被重复计为多次命中。
     double rehit_confirm_guard_s = 0.40;
-    // 多轮撞击的墙钟上限；0 表示 multi_hit_count * 12 s。
-    double multi_hit_timeout_s = 0.0;
+    // 连续撞击时间窗（秒）：从首次合格命中开始计时，窗口内不限次数地反复撞，
+    // 到时停止撞击并返航。0 表示不启用时间窗，只按 multi_hit_count 计次。
+    double multi_hit_window_s = 0.0;
     double cruise_timeout_s = 20.0;
     // 仿真/无 VIO 时允许用飞控本地位置作为任务导航源；预检仍要求本地位置新鲜。
     bool navigation_px4_fallback = false;

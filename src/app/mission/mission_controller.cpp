@@ -104,6 +104,12 @@ constexpr double kRetreatClimbMps = 0.8;            // 后撤同时爬高，避�
 constexpr double kStrikeAlignHoldS = 0.25;
 // 撞板掉高后的恢复爬升速度（NED 向上），只爬升不纠横向，保证低空也能起来。
 constexpr double kStrikeLostAltitudeClimbMps = 0.70;
+// 连续撞击时间窗的收尾余量：剩余不足这么多秒就不再起新一轮（一轮后撤+压入约 1.2 s）。
+constexpr double kMultiHitLastCycleMarginS = 1.40;
+// 单轮没撞到时允许重试的最小剩余时间（重试本身要 ~1.5 s）。
+constexpr double kMultiHitRetryMarginS = 2.50;
+// 连续两次单轮失败就不再重试，避免在窗口里空转。
+constexpr int kMultiHitMaxMiss = 2;
 constexpr double kStrikeAlignTimeoutS = 2.0;
 constexpr double kStrikeAlignGainRpsPerPx = 0.006;
 
@@ -183,9 +189,13 @@ void MissionController::enter(MissionState state, double now_s) {
     if (state == MissionState::kStrike) {
         strike_attempted_ = true;
         // known_pose 直接按已知三维目标点进场，不再等待视觉对中。
-        strike_aligned_ = config_.target_mode == TargetMode::kKnownPose;
+        // 连续撞击的复撞轮（rehit_direct_push_）跳过 standoff 对正：机头在上一轮
+        // 已对准、后撤点本身就在板面法向线上，直接压入可把单轮节奏压到 2 s 以内。
+        const bool direct_rehit = rehit_direct_push_;
+        strike_aligned_ = config_.target_mode == TargetMode::kKnownPose || direct_rehit;
         strike_align_since_s_ = -1.0;
-        strike_approach_latched_ = false;
+        strike_approach_latched_ = direct_rehit;
+        rehit_direct_push_ = false;
         strike_stall_since_s_ = -1.0;
     }
     if (state == MissionState::kPress) {
@@ -231,6 +241,22 @@ void MissionController::returnHome(MissionReason reason, const MissionInput& inp
     return_ned_ = takeoff_ned_;
     // 起飞尚未离地就取消时，不再发送升高到返航点的指令。
     enter(input.landed ? MissionState::kLanding : MissionState::kReturnHome, input.now_s);
+}
+
+void MissionController::finishMultiHit(const MissionInput& input) {
+    // 连续撞击结束：撞后不停桨，沿进场反方向短时后撤，再回起飞点降落。
+    // return_ned_ 固定为起飞点，不能取撞后 EKF 位置，否则接触漂移会把返航点带偏。
+    return_ned_ = takeoff_ned_;
+    Vec3 away = home_ned_ - search_ned_;
+    away.z = 0.0;
+    const double away_norm = norm(away);
+    retreat_dir_ = Vec3{};
+    if (away_norm > 1e-6) {
+        retreat_dir_ = away / away_norm;
+    }
+    retreat_mode_ = true;
+    reason_ = MissionReason::kNone;
+    enter(MissionState::kReturnHome, input.now_s);
 }
 
 void MissionController::pressReturn(MissionReason reason, const MissionInput& input) {
@@ -628,27 +654,26 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                 last_hit_s_ = input.now_s;
                 ++hits_confirmed_;
                 strike_confirmed_ = true;
-                std::printf("[MISSION] hit %d/%d confirm t=%.2f\n", hits_confirmed_, config_.multi_hit_count, input.now_s - started_s_);
+                strike_miss_count_ = 0;
+                if (first_hit_s_ < 0.0) {
+                    // 时间窗从首次合格命中开始算，起飞/巡航/搜索耗时不计入 30 s。
+                    first_hit_s_ = input.now_s;
+                }
+                const bool window_enabled = config_.multi_hit_window_s > 0.0;
+                const double window_left_s = window_enabled ? config_.multi_hit_window_s - (input.now_s - first_hit_s_) : -1.0;
+                const bool count_done = config_.multi_hit_count > 0 && hits_confirmed_ >= config_.multi_hit_count;
+                const bool window_done = window_enabled && window_left_s <= 0.0;
+                std::printf("[MISSION] hit %d cap=%d window_left=%.1f t=%.2f\n", hits_confirmed_, config_.multi_hit_count, window_left_s, input.now_s - started_s_);
                 if (config_.press_duration_s > 0.0) {
                     // 持续顶压模式：首次合格接触不返航，进入 Press 保持板面接触。
                     enter(MissionState::kPress, input.now_s);
-                } else if (hits_confirmed_ < config_.multi_hit_count) {
-                    // 多轮撞击：先沿法向外撤，再重新对正撞下一次，不返航。
+                } else if (!count_done && !window_done) {
+                    // 连续撞击：先沿法向外撤，再直接压下一次，不返航。
                     enter(MissionState::kRecoil, input.now_s);
                 } else {
-                    // 撞后不停桨：短时速度指令沿进场反方向后撤，随后回起飞点再降落。
-                    // return_ned_ 固定为起飞点，不能取撞后 EKF 位置，否则接触漂移会把返航点带偏。
-                    return_ned_ = takeoff_ned_;
-                    Vec3 away = home_ned_ - search_ned_;
-                    away.z = 0.0;
-                    const double away_norm = norm(away);
-                    retreat_dir_ = Vec3{};
-                    if (away_norm > 1e-6) {
-                        retreat_dir_ = away / away_norm;
-                    }
-                    retreat_mode_ = true;
-                    reason_ = MissionReason::kNone;
-                    enter(MissionState::kReturnHome, input.now_s);
+                    // 次数或时间窗已满足：撞后不停桨，短时速度指令沿进场反方向后撤，
+                    // 随后回起飞点再降落。
+                    finishMultiHit(input);
                 }
             } else if (input.armor_contact_active && config_.press_duration_s > 0.0) {
                 // 初次接触可能因接触点靠近板边而暂时未过 35 mm 中心门限；
@@ -656,7 +681,19 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                 // 不能把它当成“没撞到”而在 strike_timeout 后提前返航。
                 enter(MissionState::kPress, input.now_s);
             } else if (elapsed_s >= config_.strike_timeout_s) {
-                returnHome(MissionReason::kStrikeTimeout, input);
+                // 连续撞击阶段单轮没撞到，先回后撤点重试，不要直接收工；
+                // 连续两次都撞不到才判失败返航，避免偶发丢目标提前结束 30 s 窗口。
+                const double window_left_s = config_.multi_hit_window_s > 0.0 && first_hit_s_ >= 0.0
+                                                 ? config_.multi_hit_window_s - (input.now_s - first_hit_s_)
+                                                 : -1.0;
+                const bool retry_allowed = window_left_s > kMultiHitRetryMarginS && strike_miss_count_ < kMultiHitMaxMiss;
+                if (retry_allowed) {
+                    ++strike_miss_count_;
+                    std::printf("[MISSION] strike miss #%d window_left=%.1f retry\n", strike_miss_count_, window_left_s);
+                    enter(MissionState::kRecoil, input.now_s);
+                } else {
+                    returnHome(MissionReason::kStrikeTimeout, input);
+                }
             } else {
                 if (targetUsable(input) && input.target.boot_us > last_target_boot_us_ && input.target_time_s >= last_target_s_) {
                     last_target_boot_us_ = input.target.boot_us;
@@ -707,22 +744,42 @@ MissionOutput MissionController::tick(const MissionInput& input) {
         case MissionState::kRecoil: {
             // 撞后沿板法向反向外撤到固定点。目标是相对板心的绝对点，不用“当前位置”
             // 累积，否则撞后 EKF 漂移会把每一轮的起点越带越偏。
-            // 撞后沿板法向反向外撤到固定点，并抬升 0.12 m。
-            // 撞板瞬间机体常被压低头并掉高，纯后退会让下一轮从板心下方起步，
-            // 压入时直接顶到底座；先抬一点能保证下一轮仍在板心高度附近。
-            Vec3 back_target{strike_ned_.x - strike_dir_ned_.x * config_.rehit_backoff_m,
-                             strike_ned_.y - strike_dir_ned_.y * config_.rehit_backoff_m,
-                             strike_ned_.z - strike_dir_ned_.z * config_.rehit_backoff_m};
-            back_target.z -= 0.12;
-            const bool arrived = norm(input.ins.p - back_target) <= 0.18 && norm(input.ins.v) <= config_.settled_speed_mps;
-            const bool ready = elapsed_s >= config_.rehit_settle_s &&
-                               (arrived || elapsed_s >= config_.rehit_backoff_timeout_s);
+            // 注意不能在法向线上额外抬升：法向本身就有 0.887 的向下分量，后撤 0.35 m
+            // 已经抬高 0.31 m；再加 0.12 m 会让压入线比板心高 0.12 m，超过板半高
+            // 0.0625 m，直接从板上沿擦过去（实测单轮 12 s 零命中）。
+            const Vec3 back_target{strike_ned_.x - strike_dir_ned_.x * config_.rehit_backoff_m,
+                                   strike_ned_.y - strike_dir_ned_.y * config_.rehit_backoff_m,
+                                   strike_ned_.z - strike_dir_ned_.z * config_.rehit_backoff_m};
+            // 到位判据必须远小于装甲板半宽（0.0675 m）和中心门限（0.05 m）：
+            // 带 0.16 m 横向偏差压进去只会擦到板边，接触不达标就不计命中。
+            // 速度门限单列 0.35：撞后回撤是 0.9 m/s 的快速平移，等降到 0.20 才起压
+            // 每轮要多花 0.5–0.8 s，而 0.35 m/s 的残余速度沿法向只会多压 3 cm。
+            const double back_err = norm(input.ins.p - back_target);
+            const bool arrived = back_err <= 0.07 && norm(input.ins.v) <= 0.35;
+            // 超时只在横向偏差已经收敛（<=0.12 m，不到板半宽的两倍）时才放行；
+            // 否则多等最多 2.5 s。实测从 0.10–0.20 m 横向偏差直接压入会擦边，
+            // 擦边后又被弹得更远，一轮空转 8 s。
+            const bool timeout_ok = elapsed_s >= config_.rehit_backoff_timeout_s && (back_err <= 0.12 || elapsed_s >= config_.rehit_backoff_timeout_s + 2.5);
+            const bool ready = elapsed_s >= config_.rehit_settle_s && (arrived || timeout_ok);
+            // 时间窗剩余不足一轮（后撤+压入）就不再起新的一轮，直接收尾返航。
+            const double window_left_s = config_.multi_hit_window_s > 0.0 && first_hit_s_ >= 0.0
+                                             ? config_.multi_hit_window_s - (input.now_s - first_hit_s_)
+                                             : -1.0;
+            if (config_.multi_hit_window_s > 0.0 && first_hit_s_ >= 0.0 && window_left_s < kMultiHitLastCycleMarginS) {
+                finishMultiHit(input);
+                break;
+            }
             if (ready) {
-                // 换轮：清掉上一轮的对正/进场状态，重新让视觉把机头对准板心。
-                strike_aligned_ = false;
-                strike_approach_latched_ = false;
+                // 换轮：位置已经回到法向线上就直接压入；被撞弹偏很多时不能硬压——
+                // 0.16 m 横向偏差就会擦板边、接触不达标，反而在窗口里空转。
+                // 这时退回 standoff 重新对正，宁可多花 1 s也要保证这一下是中心命中。
                 strike_align_since_s_ = -1.0;
                 strike_stall_since_s_ = -1.0;
+                // 窗口模式下一律直接压入：退回 0.8 m standoff 重新对正那条路实测要 5–13 s，
+                // 而且经常钻到板下 0.8 m 触发 recover-alt，在 30 s 窗口里纯属浪费。
+                // 追击式压入目标本身带横向纠偏，0.4 m 的撞后偏移在压入途中就能收敛回去。
+                rehit_direct_push_ = true;
+                strike_approach_latched_ = true;
                 enter(MissionState::kStrike, input.now_s);
             }
             break;
@@ -893,13 +950,13 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                 result.setpoint = velocityCommand(Vec3{0.0, 0.0, -kStrikeLostAltitudeClimbMps});
                 if (input.now_s - strike_diag_last_s_ >= 1.0) {
                     strike_diag_last_s_ = input.now_s;
-                    std::printf("[STRIKE] recover-alt p_z=%.2f floor=%.2f hits=%d/%d\n", input.ins.p.z, strike_ned_.z + 0.22, hits_confirmed_, config_.multi_hit_count);
+                    std::printf("[STRIKE] recover-alt p_z=%.2f floor=%.2f hits=%d cap=%d\n", input.ins.p.z, strike_ned_.z + 0.22, hits_confirmed_, config_.multi_hit_count);
                 }
                 break;
             }
             if (input.now_s - strike_diag_last_s_ >= 1.0) {
                 strike_diag_last_s_ = input.now_s;
-                std::printf("[STRIKE] p=(%+.2f,%+.2f,%+.2f) v=(%+.2f,%+.2f,%+.2f) latched=%d aligned=%d hits=%d/%d target=%s\n",
+                std::printf("[STRIKE] p=(%+.2f,%+.2f,%+.2f) v=(%+.2f,%+.2f,%+.2f) latched=%d aligned=%d hits=%d cap=%d target=%s\n",
                             input.ins.p.x, input.ins.p.y, input.ins.p.z, input.ins.v.x, input.ins.v.y, input.ins.v.z,
                             strike_approach_latched_ ? 1 : 0, strike_aligned_ ? 1 : 0, hits_confirmed_, config_.multi_hit_count,
                             input.target.present ? "on" : "off");
@@ -960,9 +1017,9 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         push.x += strike_dir_ned_.x * 0.02;
                         push.y += strike_dir_ned_.y * 0.02;
                         push.z += strike_dir_ned_.z * 0.02;
-                        // 接近控制：位置环只纠横向并把纵向误差钳在 0.10 m 内（防止
-                        // 位置环加速超调），高度另加硬下限——不许压到板心以下 0.05 m，
-                        // 避免下冲撞到板前底座；推进力由 0.75 m/s 法向速度前馈提供。
+                        // 压入律沿用 known_pose 验证过、且实测能 1.7 s 一轮连撞 4 次的追击式目标
+                        // （151317）：目标 = 当前位置 + 横向误差 + 法向 0.10 m。改成锚定板面的
+                        // 固定点会与法向速度前馈打架、纵向来回振荡，实测 8 s 一次都撞不上。
                         const double dist_to_push = norm(push - input.ins.p);
                         Vec3 err{push.x - input.ins.p.x, push.y - input.ins.p.y, push.z - input.ins.p.z};
                         const double along = err.x * strike_dir_ned_.x + err.y * strike_dir_ned_.y + err.z * strike_dir_ned_.z;
@@ -970,6 +1027,7 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         aim.x += (err.x - strike_dir_ned_.x * along) + strike_dir_ned_.x * 0.10;
                         aim.y += (err.y - strike_dir_ned_.y * along) + strike_dir_ned_.y * 0.10;
                         aim.z += (err.z - strike_dir_ned_.z * along) + strike_dir_ned_.z * 0.10;
+                        // 高度硬下限：不许压到板心以下 0.08 m，避免下冲撞到板前底座。
                         const double z_floor = strike_ned_.z + 0.08;
                         if (aim.z > z_floor) {
                             aim.z = z_floor;
@@ -985,12 +1043,37 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         } else {
                             result.setpoint = positionVelocityCommand(aim, stage_vel);
                         }
+                        if (input.now_s - push_diag_last_s_ >= 0.4) {
+                            push_diag_last_s_ = input.now_s;
+                            const GuidanceCmd& cmd = *result.setpoint;
+                            std::printf("[PUSH] p=(%+.2f,%+.2f,%+.2f) aim=(%+.2f,%+.2f,%+.2f) dist=%.2f mode=%d v_cmd=(%+.2f,%+.2f,%+.2f) p_cmd=(%+.2f,%+.2f,%+.2f)\n",
+                                        input.ins.p.x, input.ins.p.y, input.ins.p.z,
+                                        aim.x, aim.y, aim.z, dist_to_push, static_cast<int>(cmd.mode),
+                                        cmd.vx, cmd.vy, cmd.vz, cmd.x, cmd.y, cmd.z);
+                        }
+                        // 俯冲保护：越过板面 3 cm 还没有接触，说明这一下擦边没撞上，
+                        // 必须立刻收住。否则 0.35 m 的纯速度段会一路下压（0.67 m/s），
+                        // 实测直接扎到板下 1 m 撞地，recover-alt 拉不回来。
+                        if (dist_to_push <= 0.35 && along < -0.03) {
+                            if (config_.multi_hit_window_s > 0.0) {
+                                enter(MissionState::kRecoil, input.now_s);
+                            } else {
+                                strike_approach_latched_ = false;
+                            }
+                            break;
+                        }
 
                         const double v_along = input.ins.v.x * strike_dir_ned_.x + input.ins.v.y * strike_dir_ned_.y + input.ins.v.z * strike_dir_ned_.z;
                         const bool stalled = dist_to_push > 0.30 && norm(input.ins.v) < 0.06;
                         if (v_along < -0.20) {
-                            // 撞板反弹：机体被弹离板面后重新回 standoff 对正，避免原地
-                            // 顶着空气/结构耗到 strike 超时。
+                            // 撞板反弹：机体被弹离板面。
+                            if (config_.multi_hit_window_s > 0.0) {
+                                // 连续撞击模式：反弹说明这一下没达标（多半偏了），
+                                // 直接回后撤点重新从法向线上压，比退回 0.8 m standoff 省一半时间。
+                                enter(MissionState::kRecoil, input.now_s);
+                                break;
+                            }
+                            // 单次撞击模式：退回 standoff 重新对正，避免原地顶着空气耗到超时。
                             strike_approach_latched_ = false;
                             strike_stall_since_s_ = -1.0;
                         } else if (stalled) {
@@ -1040,9 +1123,21 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
             Vec3 back_target{strike_ned_.x - strike_dir_ned_.x * config_.rehit_backoff_m,
                              strike_ned_.y - strike_dir_ned_.y * config_.rehit_backoff_m,
                              strike_ned_.z - strike_dir_ned_.z * config_.rehit_backoff_m};
-            back_target.z -= 0.12;
+            // 与状态机投的 back_target 必须逐字一致，否则到位判据永远不满足。
             back_target.z += visual_altitude_trim_m_;
-            result.setpoint = positionCommand(back_target);
+            // 后撤用“位置 + 限速速度”而不是纯位置：撞后高度/侧向常被弹开 0.3 m 以上，
+            // 纯位置指令会在目标附近反复过冲（实测 z 在 0.05/-0.04/0.56 之间摆），
+            // 限速接近能把收敛时间压到 0.5 s 内，也让 rehit 到位判据能真正满足。
+            const Vec3 to_back{back_target.x - input.ins.p.x, back_target.y - input.ins.p.y, back_target.z - input.ins.p.z};
+            const double back_dist = norm(to_back);
+            Vec3 back_vel{0.0, 0.0, 0.0};
+            if (back_dist > 1e-3) {
+                const double speed = std::min(config_.rehit_backoff_speed_mps, 1.4 * back_dist);
+                back_vel.x = to_back.x / back_dist * speed;
+                back_vel.y = to_back.y / back_dist * speed;
+                back_vel.z = to_back.z / back_dist * speed;
+            }
+            result.setpoint = positionVelocityCommand(back_target, back_vel);
             holding_after_loss_ = false;
             break;
         }

@@ -34,6 +34,8 @@ class MissionController {
     void enter(MissionState state, double now_s);
     void abort(MissionReason reason, double now_s);
     void returnHome(MissionReason reason, const MissionInput& input);
+    // 多轮撞击收尾：沿进场反方向短时后撤，再回起飞点降落。
+    void finishMultiHit(const MissionInput& input);
     void pressReturn(MissionReason reason, const MissionInput& input);
     bool poseUsable(const MissionInput& input) const;
     bool targetUsable(const MissionInput& input) const;
@@ -69,7 +71,14 @@ class MissionController {
     double strike_stall_since_s_ = -1.0;
     int hits_confirmed_ = 0;
     double last_hit_s_ = -1.0;
+    // 首次合格命中的时刻，为 multi_hit_window_s 的计时起点。
+    double first_hit_s_ = -1.0;
+    // 连续撞击模式下单轮 strike 失败次数；用于区分“偶发丢目标”和“彻底撞不到”。
+    int strike_miss_count_ = 0;
+    // 下一轮是否跳过 standoff 对正、直接从后撤点压入（命中后走这条快路径）。
+    bool rehit_direct_push_ = false;
     double strike_diag_last_s_ = -1.0;
+    double push_diag_last_s_ = -1.0;
     double strike_align_since_s_ = -1.0;
     double visual_altitude_trim_m_ = 0.0;
     bool retreat_mode_ = false;

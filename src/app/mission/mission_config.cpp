@@ -131,8 +131,9 @@ bool loadRuntimeConfig(const std::string& path, RuntimeConfig& out, std::string&
             }
             if (key == "multi_hit_count") {
                 const int count = entry.second.as<int>();
-                if (count < 1 || count > 50) {
-                    throw std::invalid_argument("multi_hit_count must be in 1..50");
+                // 0 = 不限次数，完全由 multi_hit_window_s 的时间窗收尾。
+                if (count < 0 || count > 200) {
+                    throw std::invalid_argument("multi_hit_count must be in 0..200");
                 }
                 m.multi_hit_count = count;
                 known = true;
@@ -157,8 +158,9 @@ bool loadRuntimeConfig(const std::string& path, RuntimeConfig& out, std::string&
                 m.rehit_confirm_guard_s = entry.second.as<double>();
                 known = true;
             }
-            if (key == "multi_hit_timeout_s") {
-                m.multi_hit_timeout_s = entry.second.as<double>();
+            if (key == "multi_hit_window_s" || key == "multi_hit_timeout_s") {
+                // multi_hit_timeout_s 是旧名，保留解析避免历史配置报未知键。
+                m.multi_hit_window_s = entry.second.as<double>();
                 known = true;
             }
             if (key == "cruise_timeout_s") {
