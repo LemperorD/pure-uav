@@ -141,6 +141,11 @@ void MissionService::publishRoi(std::int64_t now_ns) {
     packet.w = size;
     packet.h = size;
     roi_channel_.publish(packet);
+    // 成功也要留痕：核对 ROI 是否真的框在装甲板附近（画面中心 cx/cy 应约为 320/180）。
+    if (now_ns - last_roi_log_ns >= 2'000'000'000LL) {
+        last_roi_log_ns = now_ns;
+        std::fprintf(stderr, "[ROI] ok x=%d y=%d w=%d h=%d u=%.0f v=%.0f range=%.2f z_cam=%.2f\n", x, y, size, size, u, v, range, target_from_camera_cam.z);
+    }
 }
 const mission::RuntimeStatus& MissionService::tick(bool return_requested, bool manual_takeover, bool strike_confirmed) {
     // 持锁到 Runtime 最终发送，VIO 重建不能越过本拍的检查和串口写。

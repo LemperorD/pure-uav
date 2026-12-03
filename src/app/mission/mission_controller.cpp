@@ -525,7 +525,12 @@ MissionOutput MissionController::tick(const MissionInput& input) {
             // 目标在高空巡航段就可能被看到；必须先降到进场点并稳定，才允许确认撞板，
             // 否则会从巡航高度直接切 Strike，飞过前哨站顶部后才下沉。
             const double arrival_tolerance = std::max(config_.position_tolerance_m, 0.35);
-            const bool at_search_point = norm(input.ins.p - search_ned_) <= arrival_tolerance && norm(input.ins.v) <= config_.settled_speed_mps && std::abs(input.ins.v.z) <= 0.03;
+            // 垂直速度门限原为硬编码 0.03 m/s。PX4 EKF 悬停时 vz 噪声通常在 0.05~0.09，
+            // 会把"已到点且悬停稳定"的拍次长期判成未到点：既不转机头也不扫描，
+            // ROI 一直投到画面外（u≈700），整场 detected=0，30 s 后 search_timeout。
+            // 到点本身由三维距离 dp<=0.35 保证（巡航高度与搜索高度差约 5 m，
+            // 不可能在下降途中满足），这里只拦"仍在明显下沉/爬升"，放宽到与水平同量级。
+            const bool at_search_point = norm(input.ins.p - search_ned_) <= arrival_tolerance && norm(input.ins.v) <= config_.settled_speed_mps && std::abs(input.ins.v.z) <= 0.10;
             if (config_.target_mode == TargetMode::kKnownPose) {
                 // 已知位姿目标：不等待 YOLO/ROI，到点并稳定后直接进入 strike。
                 yaw_scan_active_ = false;
@@ -547,6 +552,23 @@ MissionOutput MissionController::tick(const MissionInput& input) {
             }
             const bool candidate_hold_enabled = config_.search_yaw_candidate_hold_s > 0.0;
             const bool candidate_hold = candidate_hold_enabled && at_search_point && last_target_seen_s_ >= 0.0 && input.now_s - last_target_seen_s_ <= config_.search_yaw_candidate_hold_s;
+
+            // 诊断：search 阶段每秒输出一次到点判据与目标可见性。
+            // 用于定位"整场 detected=0"到底是没到点、没对准，还是 ROI/检测失效。
+            {
+                static double last_search_diag_s = -1.0;
+                if (input.now_s - last_search_diag_s >= 1.0) {
+                    last_search_diag_s = input.now_s;
+                    const Vec3 dp = input.ins.p - search_ned_;
+                    double yaw_err_deg = 0.0;
+                    if (input.ins.has_attitude) {
+                        const Vec3 to_target{strike_ned_.x - input.ins.p.x, strike_ned_.y - input.ins.p.y, 0.0};
+                        yaw_err_deg = wrapPi(std::atan2(to_target.y, to_target.x) - yawFromQuat(input.ins.q)) * 57.29577951308232;
+                    }
+                    std::printf("[SEARCH] dp=%.2f |v|=%.3f |vz|=%.3f at_point=%d seen=%d centered=%d yaw_err=%.0f has_att=%d\n", norm(dp), norm(input.ins.v), std::abs(input.ins.v.z), at_search_point ? 1 : 0, target_seen ? 1 : 0,
+                                target_centered ? 1 : 0, yaw_err_deg, input.ins.has_attitude ? 1 : 0);
+                }
+            }
 
             yaw_scan_active_ = false;
             yaw_rate_cmd_rps_ = 0.0;
