@@ -832,7 +832,7 @@ MissionOutput MissionController::tick(const MissionInput& input) {
             // （0.45 m 处仅 ±0.17 m），板必然出画——实测整段 target=off。
             // 更糟的是压入律沿法向每次只降 0.09 m，追不上每轮抬高的 0.40 m，
             // 高度单调上升后永久停在板顶上方（231053 卡死 30 s 的直接原因）。
-            Vec3 back_target{strike_ned_.x - strike_dir_ned_.x * config_.rehit_backoff_m,
+            Vec3 back_target{strike_ned_.x - strike_dir_ned_.x * config_.rehit_backoff_m + config_.strike_lateral_bias_m,
                              strike_ned_.y - strike_dir_ned_.y * config_.rehit_backoff_m,
                              strike_ned_.z};
             // 打空复校轮改去搜索点：0.45 m 后撤位板几乎在相机脚下（实测 z_cam=0、ROI 全
@@ -1123,7 +1123,7 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                 // 实测每击被拖到 5 s（v1.3 是 1.7~3 s）。位置同时保持在板心高度的
                 // 后撤点，边转机头边等，对正完成立刻接追击压入。
                 if (rehit_direct_push_) {
-                    Vec3 hold_pos{strike_ned_.x - strike_dir_ned_.x * config_.rehit_backoff_m,
+                    Vec3 hold_pos{strike_ned_.x - strike_dir_ned_.x * config_.rehit_backoff_m + config_.strike_lateral_bias_m,
                                   strike_ned_.y - strike_dir_ned_.y * config_.rehit_backoff_m,
                                   strike_ned_.z + visual_altitude_trim_m_};
                     result.setpoint = positionVelocityCommand(hold_pos, Vec3{0.0, 0.0, 0.0});
@@ -1143,7 +1143,7 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         Vec3 hold = strike_standoff_ned_;
                         hold.z += visual_altitude_trim_m_;
                         // 横向偏置同样叠到 standoff 点，保证压入线与板宽方向的修正一致。
-                        hold.x += visual_lateral_trim_m_;
+                        hold.x += visual_lateral_trim_m_ + config_.strike_lateral_bias_m;
                         // 接近限速：距离越近速度越低，否则位置环会冲过 standoff 0.2 m 以上，
                         // 压入时已不在法向线上，会从板上沿擦过去。
                         const Vec3 to_hold{hold.x - input.ins.p.x, hold.y - input.ins.p.y, hold.z - input.ins.p.z};
@@ -1170,7 +1170,7 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         push.z += strike_dir_ned_.z * 0.02;
                         // 视觉横向偏置：只动板面内的横向分量（≈NED 北向），法向分量保持不动，
                         // 这样修的是“撞偏了往哪边挪”，不会削弱压入冲量。
-                        push.x += visual_lateral_trim_m_;
+                        push.x += visual_lateral_trim_m_ + config_.strike_lateral_bias_m;
                         // 压入律沿用 known_pose 验证过的追击式目标：目标 = 当前位置 + 横向误差 + 法向
                         // 前视。但前视只能给 0.06 m：板是 27.5° 斜面，法向的 down 分量 0.887，
                         // 0.10 m 前视等于把瞄准点放到板心下方 0.089 m，而板半高只有 0.0625 m——
@@ -1309,7 +1309,7 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
         case MissionState::kRecoil: {
             // 与状态机用同一个固定后撤点，避免贴板时位置环仍朝板里推。
             // z 不跟法向抬升（法向 down 0.887，0.45 m 会抬高 0.40 m），原因见状态机同名注释。
-            Vec3 back_target{strike_ned_.x - strike_dir_ned_.x * config_.rehit_backoff_m,
+            Vec3 back_target{strike_ned_.x - strike_dir_ned_.x * config_.rehit_backoff_m + config_.strike_lateral_bias_m,
                              strike_ned_.y - strike_dir_ned_.y * config_.rehit_backoff_m,
                              strike_ned_.z};
             // 复校轮与状态机一致：目标是搜索点，否则飞机在搜索点却被位置环拉回板下。

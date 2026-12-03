@@ -48,6 +48,7 @@ bool loadRuntimeConfig(const std::string& path, RuntimeConfig& out, std::string&
                                                            {"strike_altitude_trim_limit_m", &m.strike_altitude_trim_limit_m},
     {"strike_lateral_gain_m_per_px", &m.strike_lateral_gain_m_per_px},
     {"strike_lateral_trim_limit_m", &m.strike_lateral_trim_limit_m},
+    {"strike_lateral_bias_m", &m.strike_lateral_bias_m},
                                                            {"strike_timeout_s", &m.strike_timeout_s},
                                                            {"return_timeout_s", &m.return_timeout_s},
                                                            {"landing_timeout_s", &m.landing_timeout_s},

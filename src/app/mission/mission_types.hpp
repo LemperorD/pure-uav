@@ -115,6 +115,11 @@ struct MissionConfig {
     double strike_lateral_gain_m_per_px = 0.0008;
     // 横向偏置上限（m）；板半宽 0.0675 m，0.08 覆盖到板边即可，超过说明该复校了。
     double strike_lateral_trim_limit_m = 0.08;
+    // 开环横向偏置（m，NED 北向为正）：机身滑橇/机臂不在重心正下方，按重心压到板心
+    // 时接触点会沿板面固定偏一侧（实测 u 稳定偏 +16~+21 mm、north 无偏移，属结构偏置）。
+    // 闭环 gain 对结构偏置无效（没有误差可收敛，四轮实测 2/6/3/2 击），故用常值抵消。
+    // 负值 = 推进点往南挪；符号需实测确认（偏置翻倍说明符号反了）。
+    double strike_lateral_bias_m = 0.0;
     // 末段沿板法向的压入速度；默认保持与 guidance 的 terminal_speed_mps 一致的 0.8 m/s。
     double strike_speed_mps = 0.8;
     // 已知装甲板内法向（从板外指向板面）在 NED 水平面的分量；两项都为 0 时退回“搜索点→板中心”方向。
