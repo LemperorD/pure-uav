@@ -166,6 +166,8 @@ void MissionController::enter(MissionState state, double now_s) {
         // known_pose 直接按已知三维目标点进场，不再等待视觉对中。
         strike_aligned_ = config_.target_mode == TargetMode::kKnownPose;
         strike_align_since_s_ = -1.0;
+        strike_approach_latched_ = false;
+        strike_stall_since_s_ = -1.0;
     }
     if (state == MissionState::kPress) {
         // 第一次合格接触建立顶压 session；接触丢失后的重新压入不重置累计接触时间。
@@ -841,13 +843,63 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                 holding_after_loss_ = false;
             } else {
                 if (config_.target_mode == TargetMode::kKnownPose) {
-                    // known_pose 直接从搜索点飞到已知的板面目标点；目标沿法向多压入 0.10 m，
-                    // 保证接触传感器能拿到正压力，而不是恰好停在板面切点。
-                    Vec3 push = strike_push_ned_;
-                    push.x += strike_dir_ned_.x * 0.10;
-                    push.y += strike_dir_ned_.y * 0.10;
-                    push.z += strike_dir_ned_.z * 0.10;
-                    result.setpoint = positionCommand(push);
+                    // 近板触发：先在板前 standoff 处稳定，再沿已知三维法向给位置+速度压入。
+                    // 基地板是 27.5° 斜面，法向以向下为主（NED down ≈ 0.887），
+                    // 必须三轴同向压入；只给水平分量会沿板面滑过去、滑橇碰不到板。
+                    if (!strike_approach_latched_) {
+                        // 第一段：沿法向线退到 standoff 点并悬停。搜索点若被风吹偏或
+                        // 从斜上方切入，直接压板会擦到基地塔身/底座，表现为卡住或弹开。
+                        Vec3 hold = strike_standoff_ned_;
+                        hold.z += visual_altitude_trim_m_;
+                        result.setpoint = positionCommand(hold);
+                        strike_stall_since_s_ = -1.0;
+                        const bool at_standoff = norm(input.ins.p - strike_standoff_ned_) <= 0.25 && norm(input.ins.v) <= config_.settled_speed_mps;
+                        if (at_standoff || input.now_s - entered_s_ >= 4.0) {
+                            strike_approach_latched_ = true;
+                        }
+                    } else {
+                        Vec3 push = strike_push_ned_;
+                        push.x += strike_dir_ned_.x * 0.20;
+                        push.y += strike_dir_ned_.y * 0.20;
+                        push.z += strike_dir_ned_.z * 0.20;
+                        // 接近控制：位置环只纠横向并把纵向误差钳在 0.10 m 内（防止
+                        // 位置环加速超调），高度另加硬下限——不许压到板心以下 0.05 m，
+                        // 避免下冲撞到板前底座；推进力由 0.75 m/s 法向速度前馈提供。
+                        const double dist_to_push = norm(push - input.ins.p);
+                        Vec3 err{push.x - input.ins.p.x, push.y - input.ins.p.y, push.z - input.ins.p.z};
+                        const double along = err.x * strike_dir_ned_.x + err.y * strike_dir_ned_.y + err.z * strike_dir_ned_.z;
+                        Vec3 aim = input.ins.p;
+                        aim.x += (err.x - strike_dir_ned_.x * along) + strike_dir_ned_.x * 0.10;
+                        aim.y += (err.y - strike_dir_ned_.y * along) + strike_dir_ned_.y * 0.10;
+                        aim.z += (err.z - strike_dir_ned_.z * along) + strike_dir_ned_.z * 0.10;
+                        const double z_floor = strike_ned_.z - 0.05;
+                        if (aim.z > z_floor) {
+                            aim.z = z_floor;
+                        }
+                        const Vec3 stage_vel{strike_dir_ned_.x * config_.strike_speed_mps,
+                                             strike_dir_ned_.y * config_.strike_speed_mps,
+                                             strike_dir_ned_.z * config_.strike_speed_mps};
+                        result.setpoint = positionVelocityCommand(aim, stage_vel);
+
+                        const double v_along = input.ins.v.x * strike_dir_ned_.x + input.ins.v.y * strike_dir_ned_.y + input.ins.v.z * strike_dir_ned_.z;
+                        const bool stalled = dist_to_push > 0.30 && norm(input.ins.v) < 0.06;
+                        if (v_along < -0.20) {
+                            // 撞板反弹：机体被弹离板面后重新回 standoff 对正，避免原地
+                            // 顶着空气/结构耗到 strike 超时。
+                            strike_approach_latched_ = false;
+                            strike_stall_since_s_ = -1.0;
+                        } else if (stalled) {
+                            if (strike_stall_since_s_ < 0.0) {
+                                strike_stall_since_s_ = input.now_s;
+                            } else if (input.now_s - strike_stall_since_s_ >= 1.5) {
+                                // 顶在基地外壳/底座上推不动：退回 standoff 重新对正再压。
+                                strike_approach_latched_ = false;
+                                strike_stall_since_s_ = -1.0;
+                            }
+                        } else {
+                            strike_stall_since_s_ = -1.0;
+                        }
+                    }
                     holding_after_loss_ = false;
                 } else {
                     // 机头/高度已对正板面中心：位置目标压进板面 0.02 m，同时给 0.8 m/s 法向前馈。

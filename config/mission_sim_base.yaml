@@ -1,6 +1,11 @@
 # 基地中央板 known-pose 试验配置：不依赖 YOLO 确认，沿已知三维法向进场。
-# 目标为 red_base_armor_0_model，前表面中心 (11.453253, -0.000040, 1.081143)，
-# 外法向 (-0.461749, 0.000000, 0.887011)。前哨站配置 mission_sim.yaml 保持不变。
+# 起飞点在蓝方机库 (-1.10,-1.10)，敌方是红方基地，目标为 red_base_armor_0_model，
+# 板前表面中心世界坐标 (11.453253, -0.000040, 1.081143)，外法向 (-0.461749, 0, 0.887011)。
+#
+# 坐标换算（2026-12-03 修正）：gz_ground_truth_odometry.py 给 PX4 的 NED 是
+#   north = 世界 Δy，east = 世界 Δx，down = -世界 Δz
+# 之前把世界 Δx 当 north、Δy 当 east，目标被旋转 90°，飞机一直飞到世界 ±y 界外。
+# 下面所有数值由仿真仓库 tools/base_strike_coords.py 生成，不要手算。
 mission:
   takeoff_height_m: 4.4
   position_tolerance_m: 0.20
@@ -17,25 +22,28 @@ mission:
   target_confirm_window_s: 0.70
   navigation_px4_fallback: true
 
-  # 已知目标模式：到 search 点稳定后直接进 strike，不等待检测。
+  # 已知目标模式：先飞到装甲板正前方 0.8 m 的进场点，稳定后触发 strike。
+  # 不再从 2.5 m 外的远搜索点直接压向板心，避免长距离斜穿和越过基地。
   target_mode: known_pose
 
-  # 沿板外法向退 2.5 m 的进场点（世界 x/y/z 约 10.298881 / -0.000067 / 3.298671）。
-  search_north_m: 11.398881
-  search_east_m: 1.099933
-  search_altitude_m: 1.638671
+  # 进场点 = 板前表面中心 + 外法向 × 0.8 m：
+  # 世界约 (11.083854, -0.000049, 1.790752)。
+  search_north_m: 1.099951
+  search_east_m: 12.183854
+  search_altitude_m: 0.180752
 
-  # 基地中板前表面中心相对起飞点 (-1.10,-1.10,0.02) 的 NED 偏移。
-  strike_north_m: 12.553253
-  strike_east_m: 1.099960
-  # known_pose 当前实验目标高度：相对板面中心抬高约 0.10 m，
-  # 用来补偿 x500 底部滑橇碰撞体相对机体质心的偏移，待实飞标定。
-  strike_altitude_m: -0.480000
-  strike_speed_mps: 0.55
+  # 红方基地中板前表面中心：世界 (11.453253, -0.000040, 1.081143)。
+  # 位置目标放在板心（碰撞盒内部），飞机被板面挡住时滑橇刚好贴板。
+  strike_north_m: 1.099960
+  strike_east_m: 12.553253
+  strike_altitude_m: -0.528857
+  # 沿三维法向压入的终端速度；0.8 m 进场约 2.7 s。
+  strike_speed_mps: 0.75
 
-  # 板内三维法向（NED）：north/east/down；指向板面内部。
-  strike_normal_north_m: 0.461749
-  strike_normal_east_m: 0.000011
+  # 板内法向（NED）：north=世界 n_y，east=世界 n_x，down=-世界 n_z。
+  # 基地板是 27.5° 斜面，法向以向下为主，必须三轴同向压入。
+  strike_normal_north_m: 0.000011
+  strike_normal_east_m: 0.461749
   strike_normal_down_m: 0.887011
   strike_standoff_m: 0.80
 
@@ -79,8 +87,8 @@ mission:
   setup_timeout_s: 10.0
   takeoff_timeout_s: 25.0
   cruise_timeout_s: 20.0
-  search_timeout_s: 20.0
-  strike_timeout_s: 15.0
+  search_timeout_s: 30.0
+  strike_timeout_s: 22.0
   return_timeout_s: 40.0
   landing_timeout_s: 45.0
   mission_timeout_s: 100.0
