@@ -72,7 +72,8 @@ void MissionService::publishRoi(std::int64_t now_ns) {
     auto logInvalid = [&](const char* reason) {
         if (now_ns - last_roi_log_ns >= 2'000'000'000LL) {
             last_roi_log_ns = now_ns;
-            std::fprintf(stderr, "[ROI] invalid: %s\n", reason);
+            std::fprintf(stderr, "[ROI] invalid: %s (u=%.0f v=%.0f range=%.2f z_cam=%.2f)\n",
+                         reason, roi_dbg_u_, roi_dbg_v_, roi_dbg_range_, roi_dbg_z_cam_);
         }
     };
     auto publishInvalid = [&](const char* reason) {
@@ -96,6 +97,10 @@ void MissionService::publishRoi(std::int64_t now_ns) {
     const Vec3 camera_ned = input.ins.p + quat_rotate_vec(input.ins.q, camera_offset_body);
     const Vec3 target_from_camera_ned = target - camera_ned;
     const double range = norm(target_from_camera_ned);
+    roi_dbg_range_ = range;
+    roi_dbg_z_cam_ = 0.0;
+    roi_dbg_u_ = 0.0;
+    roi_dbg_v_ = 0.0;
     if (!(range > 0.15) || range > config_.mission.roi_max_range_m) {
         publishInvalid("range");
         return;
@@ -112,6 +117,9 @@ void MissionService::publishRoi(std::int64_t now_ns) {
     }
     const double u = camera_model_.fx * target_from_camera_cam.x / target_from_camera_cam.z + camera_model_.cx;
     const double v = camera_model_.fy * target_from_camera_cam.y / target_from_camera_cam.z + camera_model_.cy;
+    roi_dbg_u_ = u;
+    roi_dbg_v_ = v;
+    roi_dbg_z_cam_ = target_from_camera_cam.z;
     // 允许目标略微越出视场：机头没完全对准时 ROI 贴边发布，检测仍能在边缘找到板；
     // 只有偏出半幅以上才判失效，避免整帧盲搜。
     const double margin_x = 0.35 * camera_model_.width;

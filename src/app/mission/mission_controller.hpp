@@ -81,6 +81,19 @@ class MissionController {
     double push_diag_last_s_ = -1.0;
     double strike_align_since_s_ = -1.0;
     double visual_altitude_trim_m_ = 0.0;
+    // 视觉横向偏置：u 像素误差算出的板宽方向修正，只叠到推进点/后撤点横向，不动法向速度。
+    double visual_lateral_trim_m_ = 0.0;
+    // 打空后先退回搜索点做一次视觉复校再重新进场；成功后清掉，不拖慢正常快循环。
+    bool rehit_recheck_ = false;
+    double recheck_diag_last_s_ = -1.0;
+    // 连续打空轮数；只有连空两轮才值得花约 5 s 回搜索点做一次视觉复校。
+    int consecutive_miss_ = 0;
+    // 最近一次机头对正成功时的 u 像素值；复校时用 u - 该值判断板在画面里偏了多少，
+    // 这样偏航安装偏置和“对正死区”都被消掉，只剩横向位置差。
+    double strike_align_u_ref_px_ = 455.0;
+    bool has_strike_align_u_ref_ = false;
+    // 对正之后是否又下发过 yaw 指令；下发过就说明机头朝向变了，复校的 u 不再等价于横向位置。
+    bool yaw_cmd_since_align_ = false;
     bool retreat_mode_ = false;
     bool press_exit_mode_ = false;
     bool press_recover_ = false;

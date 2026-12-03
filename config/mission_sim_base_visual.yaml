@@ -61,6 +61,11 @@ mission:
   strike_align_u_offset_px: 0.0
   strike_vertical_gain_m_per_px: 0.000140
   strike_altitude_trim_limit_m: 0.047
+  # 横向视觉修正当前关闭（=0）。实测结论：复校点的 u 误差混了机头偏航，
+  # 直接比例修正会把接触中心误差从 7 mm 拉到 33 mm；而回搜索点复校一次要 7–14 s，
+  # 在 30 s 窗口里不划算。>0 才会同时开启“连空两轮回搜索点复校 + 横向偏置”。
+  strike_lateral_gain_m_per_px: 0.0
+  strike_lateral_trim_limit_m: 0.08
 
   search_yaw_rate_rps: 0.25
   search_yaw_gain_rps_per_px: 0.0012

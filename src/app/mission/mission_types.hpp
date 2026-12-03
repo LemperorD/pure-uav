@@ -110,6 +110,11 @@ struct MissionConfig {
     double strike_vertical_gain_m_per_px = 0.0003;
     // 视觉高度修剪的绝对值上限（m）。
     double strike_altitude_trim_limit_m = 0.10;
+    // 横向（板宽方向，约等于 NED 北向）像素误差 -> 推进点横向偏置（m/px）。
+    // u 误差为正表示板在画面右侧，此时需要把推进点往南挪，故符号在控制器里取负。
+    double strike_lateral_gain_m_per_px = 0.0008;
+    // 横向偏置上限（m）；板半宽 0.0675 m，0.08 覆盖到板边即可，超过说明该复校了。
+    double strike_lateral_trim_limit_m = 0.08;
     // 末段沿板法向的压入速度；默认保持与 guidance 的 terminal_speed_mps 一致的 0.8 m/s。
     double strike_speed_mps = 0.8;
     // 已知装甲板内法向（从板外指向板面）在 NED 水平面的分量；两项都为 0 时退回“搜索点→板中心”方向。

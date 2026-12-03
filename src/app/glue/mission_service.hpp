@@ -40,6 +40,11 @@ class MissionService {
     MavlinkMissionPort flight_;
     MissionGuidanceRunner guidance_;
     mission::MissionRuntime runtime_;
+    // ROI 失效诊断：记录最近一次反投影的 u/v/range，输出到 [ROI] invalid 行。
+    double roi_dbg_u_ = 0.0;
+    double roi_dbg_v_ = 0.0;
+    double roi_dbg_range_ = 0.0;
+    double roi_dbg_z_cam_ = 0.0;
 };
 
 }  // namespace pure_uav::app

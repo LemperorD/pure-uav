@@ -218,6 +218,11 @@ void MissionController::enter(MissionState state, double now_s) {
     }
     if (state == MissionState::kSearch) {
         visual_altitude_trim_m_ = 0.0;
+        visual_lateral_trim_m_ = 0.0;
+        rehit_recheck_ = false;
+        consecutive_miss_ = 0;
+        has_strike_align_u_ref_ = false;
+        yaw_cmd_since_align_ = false;
         last_target_boot_us_ = 0;
         last_target_s_ = -1.0;
         yaw_scan_last_s_ = -1.0;
@@ -655,6 +660,8 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                 ++hits_confirmed_;
                 strike_confirmed_ = true;
                 strike_miss_count_ = 0;
+                // 命中即清零连空计数；只有连续打空才去搜索点复校（一次复校约 5 s）。
+                consecutive_miss_ = 0;
                 if (first_hit_s_ < 0.0) {
                     // 时间窗从首次合格命中开始算，起飞/巡航/搜索耗时不计入 30 s。
                     first_hit_s_ = input.now_s;
@@ -690,6 +697,9 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                 if (retry_allowed) {
                     ++strike_miss_count_;
                     std::printf("[MISSION] strike miss #%d window_left=%.1f retry\n", strike_miss_count_, window_left_s);
+                    // 整轮超时也属于打空：连续两轮打空才回搜索点复校一次（一次约 5 s）。
+                    ++consecutive_miss_;
+                    rehit_recheck_ = (consecutive_miss_ % 2 == 0) && config_.strike_lateral_gain_m_per_px > 0.0;
                     enter(MissionState::kRecoil, input.now_s);
                 } else {
                     returnHome(MissionReason::kStrikeTimeout, input);
@@ -714,12 +724,20 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                         if (std::abs(v_error_px) > kStrikeAlignVDeadbandPx) {
                             visual_altitude_trim_m_ = std::clamp(visual_altitude_trim_m_ + config_.strike_vertical_gain_m_per_px * v_error_px, -config_.strike_altitude_trim_limit_m, config_.strike_altitude_trim_limit_m);
                         }
+                        // 视觉横向偏置只在“复校点 + 机头没再动”的条件下更新（见 kRecoil 分支）：
+                        // 对正阶段的 u 误差里混着机头偏航量，拿它直接修横向实测会把接触中心误差
+                        // 从 7 mm 拉到 33 mm，所以这里不再从 u 更新横向偏置。
                         if (std::abs(u_error_px) <= kStrikeAlignDeadbandPx && std::abs(v_error_px) <= kStrikeAlignVDeadbandPx) {
                             if (strike_align_since_s_ < 0.0) {
                                 strike_align_since_s_ = input.now_s;
                             }
                             if (input.now_s - strike_align_since_s_ >= kStrikeAlignHoldS) {
                                 strike_aligned_ = true;
+                                // 记下这次“机头已经对准板”时的 u 像素值，复校时用 u - 该值
+                                // 衡量横向偏差：偏航安装偏置与对正死区都会被消掉。
+                                strike_align_u_ref_px_ = input.target.u_px;
+                                has_strike_align_u_ref_ = true;
+                                yaw_cmd_since_align_ = false;
                             }
                         } else {
                             strike_align_since_s_ = -1.0;
@@ -730,6 +748,15 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                     if (!strike_aligned_ && input.now_s - entered_s_ >= kStrikeAlignTimeoutS) {
                         // 目标在进场点丢框时不无限等；几何法向已知，按已知法向压进去。
                         strike_aligned_ = true;
+                        // 兜底放行时如果还有检测，就拿当前 u 当参考：复校时量的是“相对此刻
+                        // 偏了多少”，机头此后不再动，这个差值仍然等价于横向位置差。
+                        if (targetUsable(input)) {
+                            strike_align_u_ref_px_ = input.target.u_px;
+                            has_strike_align_u_ref_ = true;
+                        } else {
+                            has_strike_align_u_ref_ = false;
+                        }
+                        yaw_cmd_since_align_ = false;
                     }
                 }
                 if (config_.target_mode == TargetMode::kVisual && input.now_s - last_target_s_ >= config_.target_lost_timeout_s) {
@@ -747,9 +774,41 @@ MissionOutput MissionController::tick(const MissionInput& input) {
             // 注意不能在法向线上额外抬升：法向本身就有 0.887 的向下分量，后撤 0.35 m
             // 已经抬高 0.31 m；再加 0.12 m 会让压入线比板心高 0.12 m，超过板半高
             // 0.0625 m，直接从板上沿擦过去（实测单轮 12 s 零命中）。
-            const Vec3 back_target{strike_ned_.x - strike_dir_ned_.x * config_.rehit_backoff_m,
-                                   strike_ned_.y - strike_dir_ned_.y * config_.rehit_backoff_m,
-                                   strike_ned_.z - strike_dir_ned_.z * config_.rehit_backoff_m};
+            Vec3 back_target{strike_ned_.x - strike_dir_ned_.x * config_.rehit_backoff_m,
+                             strike_ned_.y - strike_dir_ned_.y * config_.rehit_backoff_m,
+                             strike_ned_.z - strike_dir_ned_.z * config_.rehit_backoff_m};
+            // 打空复校轮改去搜索点：0.45 m 后撤位板几乎在相机脚下（实测 z_cam=0、ROI 全
+            // behind camera），只有搜索点（板前 0.85 m、与板心同高）相机才看得到板。
+            if (rehit_recheck_) {
+                back_target = search_ned_;
+            }
+            // 复撞轮若不先把视觉量一遍就压进去，等于开着旧偏置盲撞；到搜索点后
+            // 必须等检测真正可用（或硬超时兜底）才起下一轮。
+            if (rehit_recheck_ && targetUsable(input)) {
+                const double range_for_v = input.target.has_range && std::isfinite(input.target.range_m) && input.target.range_m > 0.1 ? input.target.range_m : last_target_range_m_;
+                const double v_error_px = input.target.v_px - targetVCenterPx(range_for_v, config_.camera_height_above_body_m);
+                // u 只是“目标相对机头的方位”，机头转过几度它就会整体平移几度：实测复校点
+                // u 偏 82–133 px，但机体横向其实只偏了几厘米，偏置全被机头偏航污染，
+                // 硬修会把接触中心误差从 7 mm 拉到 33 mm。所以只在对正之后机头没再动过
+                // 的情况下才认这个 u 差值（yaw 指令一旦下发就作废，等下一次对正重建参考）。
+                const double u_delta_px = input.target.u_px - strike_align_u_ref_px_;
+                const bool trim_trusted = has_strike_align_u_ref_ && !yaw_cmd_since_align_;
+                if (trim_trusted && std::abs(u_delta_px) > kStrikeAlignDeadbandPx) {
+                    const double lateral_target = std::clamp(-config_.strike_lateral_gain_m_per_px * u_delta_px,
+                                                             -config_.strike_lateral_trim_limit_m,
+                                                             config_.strike_lateral_trim_limit_m);
+                    visual_lateral_trim_m_ = 0.7 * visual_lateral_trim_m_ + 0.3 * lateral_target;
+                }
+                if (std::abs(v_error_px) > kStrikeAlignVDeadbandPx) {
+                    visual_altitude_trim_m_ = std::clamp(visual_altitude_trim_m_ + config_.strike_vertical_gain_m_per_px * v_error_px, -config_.strike_altitude_trim_limit_m, config_.strike_altitude_trim_limit_m);
+                }
+                if (input.now_s - recheck_diag_last_s_ >= 0.5) {
+                    recheck_diag_last_s_ = input.now_s;
+                    std::printf("[RECHECK] u=%+.0f u_ref=%+.0f u_d=%+.0f v_err=%+.0f trusted=%d lat_trim=%+.3f alt_trim=%+.3f\n",
+                                input.target.u_px, strike_align_u_ref_px_, u_delta_px, v_error_px, trim_trusted ? 1 : 0,
+                                visual_lateral_trim_m_, visual_altitude_trim_m_);
+                }
+            }
             // 到位判据必须远小于装甲板半宽（0.0675 m）和中心门限（0.05 m）：
             // 带 0.16 m 横向偏差压进去只会擦到板边，接触不达标就不计命中。
             // 速度门限单列 0.35：撞后回撤是 0.9 m/s 的快速平移，等降到 0.20 才起压
@@ -761,6 +820,10 @@ MissionOutput MissionController::tick(const MissionInput& input) {
             // 擦边后又被弹得更远，一轮空转 8 s。
             const bool timeout_ok = elapsed_s >= config_.rehit_backoff_timeout_s && (back_err <= 0.12 || elapsed_s >= config_.rehit_backoff_timeout_s + 2.5);
             const bool ready = elapsed_s >= config_.rehit_settle_s && (arrived || timeout_ok);
+            // 复校轮额外要求：检测真的可用，或已经等够硬超时兜底（3 帧/0.7 s 会吃光
+            // 一轮节奏，这里只在打空后的补校用，正常命中不进这条分支）。
+            const bool recheck_wait = rehit_recheck_ && !targetUsable(input) && elapsed_s < config_.rehit_backoff_timeout_s + 2.0;
+            const bool recheck_starved = rehit_recheck_ && elapsed_s >= config_.rehit_backoff_timeout_s + 2.0;
             // 时间窗剩余不足一轮（后撤+压入）就不再起新的一轮，直接收尾返航。
             const double window_left_s = config_.multi_hit_window_s > 0.0 && first_hit_s_ >= 0.0
                                              ? config_.multi_hit_window_s - (input.now_s - first_hit_s_)
@@ -769,17 +832,28 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                 finishMultiHit(input);
                 break;
             }
-            if (ready) {
+            if (ready && !recheck_wait) {
                 // 换轮：位置已经回到法向线上就直接压入；被撞弹偏很多时不能硬压——
                 // 0.16 m 横向偏差就会擦板边、接触不达标，反而在窗口里空转。
                 // 这时退回 standoff 重新对正，宁可多花 1 s也要保证这一下是中心命中。
                 strike_align_since_s_ = -1.0;
                 strike_stall_since_s_ = -1.0;
-                // 窗口模式下一律直接压入：退回 0.8 m standoff 重新对正那条路实测要 5–13 s，
-                // 而且经常钻到板下 0.8 m 触发 recover-alt，在 30 s 窗口里纯属浪费。
-                // 追击式压入目标本身带横向纠偏，0.4 m 的撞后偏移在压入途中就能收敛回去。
-                rehit_direct_push_ = true;
-                strike_approach_latched_ = true;
+                if (rehit_recheck_) {
+                    // 视觉复校轮：回到搜索点已经把 u/v 量过一遍，横向偏置已更新，
+                    // 这一轮走已知可用的 standoff → 压入路径，机头也重新对正。
+                    std::printf("[MISSION] rehit recheck done lat_trim=%+.3f alt_trim=%+.3f starved=%d\n",
+                                visual_lateral_trim_m_, visual_altitude_trim_m_, recheck_starved ? 1 : 0);
+                    rehit_recheck_ = false;
+                    rehit_direct_push_ = false;
+                    strike_approach_latched_ = false;
+                    strike_aligned_ = false;
+                } else {
+                    // 窗口模式下一律直接压入：退回 0.8 m standoff 重新对正那条路实测要 5–13 s，
+                    // 而且经常钻到板下 0.8 m 触发 recover-alt，在 30 s 窗口里纯属浪费。
+                    // 追击式压入目标本身带横向纠偏，0.4 m 的撞后偏移在压入途中就能收敛回去。
+                    rehit_direct_push_ = true;
+                    strike_approach_latched_ = true;
+                }
                 enter(MissionState::kStrike, input.now_s);
             }
             break;
@@ -973,6 +1047,8 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                     if (std::abs(u_error_px) > kStrikeAlignDeadbandPx) {
                         const double rate = std::clamp(kStrikeAlignGainRpsPerPx * u_error_px, -config_.search_yaw_rate_rps, config_.search_yaw_rate_rps);
                         result.yaw_rate = static_cast<float>(rate);
+                        // 机头正在被转动：此后复校点测到的 u 不再等价于横向位置，先作废参考。
+                        yaw_cmd_since_align_ = true;
                     } else {
                         result.yaw_rate = 0.0F;
                     }
@@ -993,6 +1069,8 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         // 从斜上方切入，直接压板会擦到基地塔身/底座，表现为卡住或弹开。
                         Vec3 hold = strike_standoff_ned_;
                         hold.z += visual_altitude_trim_m_;
+                        // 横向偏置同样叠到 standoff 点，保证压入线与板宽方向的修正一致。
+                        hold.x += visual_lateral_trim_m_;
                         // 接近限速：距离越近速度越低，否则位置环会冲过 standoff 0.2 m 以上，
                         // 压入时已不在法向线上，会从板上沿擦过去。
                         const Vec3 to_hold{hold.x - input.ins.p.x, hold.y - input.ins.p.y, hold.z - input.ins.p.z};
@@ -1017,6 +1095,9 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         push.x += strike_dir_ned_.x * 0.02;
                         push.y += strike_dir_ned_.y * 0.02;
                         push.z += strike_dir_ned_.z * 0.02;
+                        // 视觉横向偏置：只动板面内的横向分量（≈NED 北向），法向分量保持不动，
+                        // 这样修的是“撞偏了往哪边挪”，不会削弱压入冲量。
+                        push.x += visual_lateral_trim_m_;
                         // 压入律沿用 known_pose 验证过、且实测能 1.7 s 一轮连撞 4 次的追击式目标
                         // （151317）：目标 = 当前位置 + 横向误差 + 法向 0.10 m。改成锚定板面的
                         // 固定点会与法向速度前馈打架、纵向来回振荡，实测 8 s 一次都撞不上。
@@ -1056,6 +1137,9 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         // 实测直接扎到板下 1 m 撞地，recover-alt 拉不回来。
                         if (dist_to_push <= 0.35 && along < -0.03) {
                             if (config_.multi_hit_window_s > 0.0) {
+                                // 擦边没撞上：连空两轮才回搜索点复校，单次擦边仍走快循环。
+                                ++consecutive_miss_;
+                                rehit_recheck_ = (consecutive_miss_ % 2 == 0) && config_.strike_lateral_gain_m_per_px > 0.0;
                                 enter(MissionState::kRecoil, input.now_s);
                             } else {
                                 strike_approach_latched_ = false;
@@ -1123,6 +1207,10 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
             Vec3 back_target{strike_ned_.x - strike_dir_ned_.x * config_.rehit_backoff_m,
                              strike_ned_.y - strike_dir_ned_.y * config_.rehit_backoff_m,
                              strike_ned_.z - strike_dir_ned_.z * config_.rehit_backoff_m};
+            // 复校轮与状态机一致：目标是搜索点，否则飞机在搜索点却被位置环拉回板下。
+            if (rehit_recheck_) {
+                back_target = search_ned_;
+            }
             // 与状态机投的 back_target 必须逐字一致，否则到位判据永远不满足。
             back_target.z += visual_altitude_trim_m_;
             // 后撤用“位置 + 限速速度”而不是纯位置：撞后高度/侧向常被弹开 0.3 m 以上，
