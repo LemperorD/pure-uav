@@ -103,7 +103,7 @@ constexpr double kStrikeVerticalSpeedLimit = 0.08;  // m/s，NED 正向下
 constexpr double kRetreatClimbMps = 0.8;            // 后撤同时爬高，避开塔身再返航
 constexpr double kStrikeAlignHoldS = 0.25;
 // 撞板掉高后的恢复爬升速度（NED 向上），只爬升不纠横向，保证低空也能起来。
-constexpr double kStrikeLostAltitudeClimbMps = 0.55;
+constexpr double kStrikeLostAltitudeClimbMps = 0.70;
 constexpr double kStrikeAlignTimeoutS = 2.0;
 constexpr double kStrikeAlignGainRpsPerPx = 0.006;
 
@@ -707,9 +707,13 @@ MissionOutput MissionController::tick(const MissionInput& input) {
         case MissionState::kRecoil: {
             // 撞后沿板法向反向外撤到固定点。目标是相对板心的绝对点，不用“当前位置”
             // 累积，否则撞后 EKF 漂移会把每一轮的起点越带越偏。
-            const Vec3 back_target{strike_ned_.x - strike_dir_ned_.x * config_.rehit_backoff_m,
-                                   strike_ned_.y - strike_dir_ned_.y * config_.rehit_backoff_m,
-                                   strike_ned_.z - strike_dir_ned_.z * config_.rehit_backoff_m};
+            // 撞后沿板法向反向外撤到固定点，并抬升 0.12 m。
+            // 撞板瞬间机体常被压低头并掉高，纯后退会让下一轮从板心下方起步，
+            // 压入时直接顶到底座；先抬一点能保证下一轮仍在板心高度附近。
+            Vec3 back_target{strike_ned_.x - strike_dir_ned_.x * config_.rehit_backoff_m,
+                             strike_ned_.y - strike_dir_ned_.y * config_.rehit_backoff_m,
+                             strike_ned_.z - strike_dir_ned_.z * config_.rehit_backoff_m};
+            back_target.z -= 0.12;
             const bool arrived = norm(input.ins.p - back_target) <= 0.18 && norm(input.ins.v) <= config_.settled_speed_mps;
             const bool ready = elapsed_s >= config_.rehit_settle_s &&
                                (arrived || elapsed_s >= config_.rehit_backoff_timeout_s);
@@ -885,11 +889,11 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
         case MissionState::kStrike:
             // 撞板后常见“被弹开 + 掉高”：先纯爬升回板心上方，再交给位置环纠横向。
             // 否则位置环会一边纠横向一边爬升，姿态被占满，实测会在 0.2 m 高度卡住 20 s。
-            if (input.ins.p.z > strike_ned_.z + 0.35) {
+            if (input.ins.p.z > strike_ned_.z + 0.22) {
                 result.setpoint = velocityCommand(Vec3{0.0, 0.0, -kStrikeLostAltitudeClimbMps});
                 if (input.now_s - strike_diag_last_s_ >= 1.0) {
                     strike_diag_last_s_ = input.now_s;
-                    std::printf("[STRIKE] recover-alt p_z=%.2f floor=%.2f hits=%d/%d\n", input.ins.p.z, strike_ned_.z + 0.35, hits_confirmed_, config_.multi_hit_count);
+                    std::printf("[STRIKE] recover-alt p_z=%.2f floor=%.2f hits=%d/%d\n", input.ins.p.z, strike_ned_.z + 0.22, hits_confirmed_, config_.multi_hit_count);
                 }
                 break;
             }
@@ -966,14 +970,21 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         aim.x += (err.x - strike_dir_ned_.x * along) + strike_dir_ned_.x * 0.10;
                         aim.y += (err.y - strike_dir_ned_.y * along) + strike_dir_ned_.y * 0.10;
                         aim.z += (err.z - strike_dir_ned_.z * along) + strike_dir_ned_.z * 0.10;
-                        const double z_floor = strike_ned_.z;
+                        const double z_floor = strike_ned_.z + 0.08;
                         if (aim.z > z_floor) {
                             aim.z = z_floor;
                         }
                         const Vec3 stage_vel{strike_dir_ned_.x * config_.strike_speed_mps,
                                              strike_dir_ned_.y * config_.strike_speed_mps,
                                              strike_dir_ned_.z * config_.strike_speed_mps};
-                        result.setpoint = positionVelocityCommand(aim, stage_vel);
+                        if (dist_to_push <= 0.35) {
+                            // 最后 0.35 m 只给速度：位置环在接近目标时会主动刹车，
+                            // 把 0.75 m/s 法向前馈抵消掉，实测接触冲量从 2 N·s 掉到 0.8 N·s，
+                            // 冲量不足就过不了 contact watcher 的中心门限。
+                            result.setpoint = velocityCommand(stage_vel);
+                        } else {
+                            result.setpoint = positionVelocityCommand(aim, stage_vel);
+                        }
 
                         const double v_along = input.ins.v.x * strike_dir_ned_.x + input.ins.v.y * strike_dir_ned_.y + input.ins.v.z * strike_dir_ned_.z;
                         const bool stalled = dist_to_push > 0.30 && norm(input.ins.v) < 0.06;
@@ -1029,6 +1040,7 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
             Vec3 back_target{strike_ned_.x - strike_dir_ned_.x * config_.rehit_backoff_m,
                              strike_ned_.y - strike_dir_ned_.y * config_.rehit_backoff_m,
                              strike_ned_.z - strike_dir_ned_.z * config_.rehit_backoff_m};
+            back_target.z -= 0.12;
             back_target.z += visual_altitude_trim_m_;
             result.setpoint = positionCommand(back_target);
             holding_after_loss_ = false;
