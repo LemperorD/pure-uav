@@ -115,7 +115,7 @@ constexpr double kMultiHitLastCycleMarginS = 1.40;
 constexpr double kMultiHitRetryMarginS = 2.50;
 // 连续两次单轮失败就不再重试，避免在窗口里空转。
 constexpr int kMultiHitMaxMiss = 2;
-constexpr double kStrikeAlignTimeoutS = 2.0;
+constexpr double kStrikeAlignTimeoutS = 1.0;
 constexpr double kStrikeAlignGainRpsPerPx = 0.006;
 
 }  // namespace
@@ -1118,6 +1118,15 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                     }
                 } else {
                     result.yaw_rate = 0.0F;
+                }
+                // 复撞轮对正时不要空转：只发 yaw 会让飞机悬停等满对正超时，
+                // 实测每击被拖到 5 s（v1.3 是 1.7~3 s）。位置同时保持在板心高度的
+                // 后撤点，边转机头边等，对正完成立刻接追击压入。
+                if (rehit_direct_push_) {
+                    Vec3 hold_pos{strike_ned_.x - strike_dir_ned_.x * config_.rehit_backoff_m,
+                                  strike_ned_.y - strike_dir_ned_.y * config_.rehit_backoff_m,
+                                  strike_ned_.z + visual_altitude_trim_m_};
+                    result.setpoint = positionVelocityCommand(hold_pos, Vec3{0.0, 0.0, 0.0});
                 }
                 holding_after_loss_ = false;
             } else {
