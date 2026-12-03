@@ -115,7 +115,7 @@ constexpr double kMultiHitLastCycleMarginS = 1.40;
 constexpr double kMultiHitRetryMarginS = 2.50;
 // 连续两次单轮失败就不再重试，避免在窗口里空转。
 constexpr int kMultiHitMaxMiss = 2;
-constexpr double kStrikeAlignTimeoutS = 1.0;
+constexpr double kStrikeAlignTimeoutS = 0.5;
 constexpr double kStrikeAlignGainRpsPerPx = 0.006;
 
 }  // namespace
