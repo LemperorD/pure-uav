@@ -102,6 +102,18 @@ void MissionService::publishRoi(std::int64_t now_ns) {
     roi_dbg_u_ = 0.0;
     roi_dbg_v_ = 0.0;
     if (!(range > 0.15) || range > config_.mission.roi_max_range_m) {
+        // 诊断：盲轮（detected=0、seen=0 全程）时 range 会固定在 12.5 左右，
+        // 而控制器同时报 dp=0.06 已到搜索点。两边用的是同一个 ins.p，所以差异
+        // 只能来自 home：ROI 用 runtime_.homeNed()，控制器用 home_ned_。
+        // 打出三者即可判定是否 home 不一致。
+        static std::int64_t last_range_dbg_ns = 0;
+        if (now_ns - last_range_dbg_ns >= 2'000'000'000LL) {
+            last_range_dbg_ns = now_ns;
+            std::fprintf(stderr,
+                         "[ROI] range-dbg home=(%.2f,%.2f,%.2f) p=(%.2f,%.2f,%.2f) target=(%.2f,%.2f,%.2f) range=%.2f max=%.1f\n",
+                         home.x, home.y, home.z, input.ins.p.x, input.ins.p.y, input.ins.p.z,
+                         target.x, target.y, target.z, range, config_.mission.roi_max_range_m);
+        }
         publishInvalid("range");
         return;
     }
