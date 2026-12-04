@@ -43,6 +43,10 @@ mission:
   strike_east_m: 12.553253
   strike_altitude_m: -0.528857
   strike_speed_mps: 0.75
+  # 末段 0.25 m 内的压入加速：0.75*(1+boost*t)。A/B 实测 boost=2.0 五轮
+  # 1/1/4/6/5（均值 3.4）低于 boost=0.6 的 4.4：末段过猛会把机体弹飞、偏航也变大，
+  # 先保持基线值，等高度对准问题修完再重扫。
+  strike_press_boost: 0.6
 
   strike_normal_north_m: 0.000011
   strike_normal_east_m: 0.461749
@@ -90,9 +94,11 @@ mission:
   multi_hit_count: 0
   multi_hit_window_s: 30.0
 
-  # 单轮节奏：命中后沿法向外撤 → 直接压入（跳过 standoff 对正）。
-  # 0.35 m / 0.9 m/s ≈ 0.39 s 后撤 + 0.12 s 稳定 + ~0.45 s 压入 ≈ 1.0 s 一轮。
-  rehit_backoff_m: 0.45
+  # 单轮节奏：命中后沿“法向的水平投影”后撤 → 直接压入（跳过 standoff 对正）。
+  # 这里填真实水平间距。0.35 m 实测 5 轮 10/0/0/7/0：后撤越远，无视觉段的
+  # 高度漂移越大，3 轮一次都没碰到板。回到 0.21 m（等价于旧 0.45 m 三维法向
+  # 退出来的 0.208 m 水平间距，历史最优），语义改成水平但距离不变。
+  rehit_backoff_m: 0.21
   rehit_backoff_speed_mps: 0.90
   rehit_settle_s: 0.10
   rehit_backoff_timeout_s: 2.50

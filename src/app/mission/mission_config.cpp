@@ -56,6 +56,7 @@ bool loadRuntimeConfig(const std::string& path, RuntimeConfig& out, std::string&
                                                            {"request_retry_s", &m.request_retry_s},
                                                            {"prestream_s", &config.prestream_s},
                                                            {"strike_speed_mps", &m.strike_speed_mps},
+                                                           {"strike_press_boost", &m.strike_press_boost},
                                                            {"strike_normal_north_m", &m.strike_normal_north_m},
                                                            {"strike_normal_east_m", &m.strike_normal_east_m},
                                                            {"strike_normal_down_m", &m.strike_normal_down_m},

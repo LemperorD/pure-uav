@@ -122,6 +122,12 @@ struct MissionConfig {
     double strike_lateral_bias_m = 0.0;
     // 末段沿板法向的压入速度；默认保持与 guidance 的 terminal_speed_mps 一致的 0.8 m/s。
     double strike_speed_mps = 0.8;
+    // 末段（dist < 0.30 m）压入速度放大系数：press_speed = strike_speed*(1+boost*t)。
+    // 实测合格线附近 J 只有 0.10~0.14 N·s，卡在 0.15 门限下；根因是末段水平速度
+    // 只有 0.46~0.48 m/s，法向分量 0.21~0.22 m/s。boost 从 0.6 提到 2.0 可把
+    // 接触前的水平速度拉到 ~0.8 m/s，法向 ~0.37 m/s。只在最后 0.3 m 生效，
+    // 不改进场速度，也不影响 episode 数量。
+    double strike_press_boost = 0.6;
     // 已知装甲板内法向（从板外指向板面）在 NED 水平面的分量；两项都为 0 时退回“搜索点→板中心”方向。
     // 这是让机身正对板面、避免斜撞滑走的关键；不填会保留旧的斜向进场。
     double strike_normal_north_m = 0.0;

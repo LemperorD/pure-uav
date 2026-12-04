@@ -346,6 +346,18 @@ bool MissionController::requestDue(double now_s) {
     return true;
 }
 
+Vec3 MissionController::recoilTargetNed() const {
+    Vec3 back_dir{strike_dir_ned_.x, strike_dir_ned_.y, 0.0};
+    const double horizontal = norm(back_dir);
+    if (horizontal > 1e-6) {
+        back_dir = back_dir / horizontal;
+    }
+    // 只退水平分量：按法向退 0.45 m 里约 0.40 m 是竖直抬升，相机被抬到板顶以上，
+    // 真实水平间距只剩 0.208 m，复撞既没有加速距离，视觉也回不到 340 px 以内。
+    return Vec3{strike_ned_.x - back_dir.x * config_.rehit_backoff_m + config_.strike_lateral_bias_m,
+                strike_ned_.y - back_dir.y * config_.rehit_backoff_m, strike_ned_.z};
+}
+
 MissionOutput MissionController::tick(const MissionInput& input) {
     const auto previous = state_;
     if (terminal(state_)) {
@@ -843,11 +855,12 @@ MissionOutput MissionController::tick(const MissionInput& input) {
             // （0.45 m 处仅 ±0.17 m），板必然出画——实测整段 target=off。
             // 更糟的是压入律沿法向每次只降 0.09 m，追不上每轮抬高的 0.40 m，
             // 高度单调上升后永久停在板顶上方（231053 卡死 30 s 的直接原因）。
-            Vec3 back_target{strike_ned_.x - strike_dir_ned_.x * config_.rehit_backoff_m + config_.strike_lateral_bias_m,
-                             strike_ned_.y - strike_dir_ned_.y * config_.rehit_backoff_m,
-                             strike_ned_.z};
-            // 打空复校轮改去搜索点：0.45 m 后撤位板几乎在相机脚下（实测 z_cam=0、ROI 全
-            // behind camera），只有搜索点（板前 0.85 m、与板心同高）相机才看得到板。
+            // 后撤只走法向的水平分量，且 rehit_backoff_m 直接表示“水平间距”：
+            // 之前按三维法向退 0.45 m，其中 0.40 m 变成竖直抬升，真实水平间距只剩
+            // 0.208 m，既没有加速距离（复撞法向速度上不去），相机也被抬到板顶上。
+            Vec3 back_target = recoilTargetNed();
+            // 打空复校轮改去搜索点：0.35 m 后撤位仍在垂直视场下沿之外，只有搜索点
+            // （板前 0.85 m、与板心同高）相机才看得到板。
             if (rehit_recheck_) {
                 back_target = search_ned_;
             }
@@ -888,7 +901,11 @@ MissionOutput MissionController::tick(const MissionInput& input) {
             // 否则多等最多 2.5 s。实测从 0.10–0.20 m 横向偏差直接压入会擦边，
             // 擦边后又被弹得更远，一轮空转 8 s。
             const bool timeout_ok = elapsed_s >= config_.rehit_backoff_timeout_s && (back_err <= 0.12 || elapsed_s >= config_.rehit_backoff_timeout_s + 2.5);
-            const bool ready = elapsed_s >= config_.rehit_settle_s && (arrived || timeout_ok);
+            // 撞歪超过 12° 先在后撤位把机头转回来再压：偏航锁定在 Recoil 一直在生效，
+            // 这里只是“等它收敛”，不再另起对正状态。硬超时多给 1 s 兜底，避免卡死。
+            const double yaw_err_rad = (strike_yaw_valid_ && input.ins.has_attitude) ? std::abs(wrapPi(strike_yaw_ref_rad_ - yawFromQuat(input.ins.q))) : 0.0;
+            const bool yaw_ok = yaw_err_rad <= 0.21 || elapsed_s >= config_.rehit_backoff_timeout_s + 3.5;
+            const bool ready = elapsed_s >= config_.rehit_settle_s && (arrived || timeout_ok) && yaw_ok;
             // 复校轮额外要求：检测真的可用，或已经等够硬超时兜底（3 帧/0.7 s 会吃光
             // 一轮节奏，这里只在打空后的补校用，正常命中不进这条分支）。
             const bool recheck_wait = rehit_recheck_ && !targetUsable(input) && elapsed_s < config_.rehit_backoff_timeout_s + 2.0;
@@ -922,12 +939,9 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                     // 追击式压入目标本身带横向纠偏，0.4 m 的撞后偏移在压入途中就能收敛回去。
                     rehit_direct_push_ = true;
                     strike_approach_latched_ = true;
-                    // 但机头必须重新对正：撞 27.5° 斜板会把机头带歪，后撤 0.45 m 后
-                    // 残余偏航约 4°，压入时法向偏 32 mm，正好把 u 推到擦边极限。
-                    // 置 false 只让本拍走对正分支——那里只设 yaw、不给位置 setpoint，
-                    // 飞机原地悬停 0.3~2 s 转机头，不会退回 standoff（strike_approach_latched_
-                    // 仍为 true，对正完成即继续追击）。
-                    strike_aligned_ = false;
+                    // 机头不再单独“对正”：P0-2 之后 Recoil 每一拍都在下发绝对 yaw，
+                    // 后撤途中航向已经收敛到 yaw_ref（实测 p90 3°），这里置 false 只会
+                    // 被 enter() 里的 direct_rehit 覆盖，属于死代码，直接删掉。
                 }
                 enter(MissionState::kStrike, input.now_s);
             }
@@ -1136,9 +1150,8 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                 // 实测每击被拖到 5 s（v1.3 是 1.7~3 s）。位置同时保持在板心高度的
                 // 后撤点，边转机头边等，对正完成立刻接追击压入。
                 if (rehit_direct_push_) {
-                    Vec3 hold_pos{strike_ned_.x - strike_dir_ned_.x * config_.rehit_backoff_m + config_.strike_lateral_bias_m,
-                                  strike_ned_.y - strike_dir_ned_.y * config_.rehit_backoff_m,
-                                  strike_ned_.z + visual_altitude_trim_m_};
+                    Vec3 hold_pos = recoilTargetNed();
+                    hold_pos.z += visual_altitude_trim_m_;
                     result.setpoint = positionVelocityCommand(hold_pos, Vec3{0.0, 0.0, 0.0});
                 }
                 holding_after_loss_ = false;
@@ -1222,7 +1235,7 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         double press_speed = config_.strike_speed_mps;
                         if (dist_to_push < 0.25) {
                             const double t = 1.0 - std::clamp(dist_to_push / 0.25, 0.0, 1.0);
-                            press_speed = config_.strike_speed_mps * (1.0 + 0.6 * t);
+                            press_speed = config_.strike_speed_mps * (1.0 + config_.strike_press_boost * t);
                         }
                         Vec3 stage_vel{strike_dir_ned_.x * press_speed,
                                        strike_dir_ned_.y * press_speed,
@@ -1344,11 +1357,8 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
             }
             break;
         case MissionState::kRecoil: {
-            // 与状态机用同一个固定后撤点，避免贴板时位置环仍朝板里推。
-            // z 不跟法向抬升（法向 down 0.887，0.45 m 会抬高 0.40 m），原因见状态机同名注释。
-            Vec3 back_target{strike_ned_.x - strike_dir_ned_.x * config_.rehit_backoff_m + config_.strike_lateral_bias_m,
-                             strike_ned_.y - strike_dir_ned_.y * config_.rehit_backoff_m,
-                             strike_ned_.z};
+            // 与状态机共用 recoilTargetNed()：rehit_backoff_m 是水平间距，z 固定在板心高度。
+            Vec3 back_target = recoilTargetNed();
             // 复校轮与状态机一致：目标是搜索点，否则飞机在搜索点却被位置环拉回板下。
             if (rehit_recheck_) {
                 back_target = search_ned_;
@@ -1367,6 +1377,11 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                 back_vel.y = to_back.y / back_dist * speed;
                 back_vel.z = to_back.z / back_dist * speed;
             }
+            // 试过“仍接触时先沿外法向+上拉一把”的逃逸：单轮 7 击、随后两轮 2/0 击，
+            // 三轮回退到 P0-2 均值以下（4.4）。原因是 watcher 的 contact_active 在
+            // episode 收尾后还会保持 0.3~0.5 s，逃逸被反复触发，把本来要压上去的
+            // 机体又拉开；0 击那轮 120 s 只有 0.08 s 接触。此处回退，接触分离仍交给
+            // 位置目标 + 限速后撤。
             result.setpoint = positionVelocityCommand(back_target, back_vel);
             holding_after_loss_ = false;
             break;

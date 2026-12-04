@@ -42,6 +42,9 @@ class MissionController {
     bool targetGeometryOk(const guidance::flight::GuidanceTargetSample& target) const;
     bool settled(const MissionInput& input, const Vec3& destination);
     bool requestDue(double now_s);
+    // 复撞后撤点：以“实际水平距离”rehit_backoff_m 沿板法向的水平投影后退，
+    // z 固定在板心高度（不跟着法向抬升，否则相机被抬到板顶以上）。
+    Vec3 recoilTargetNed() const;
     MissionOutput output(const MissionInput& input, MissionState previous);
 
     MissionConfig config_;
