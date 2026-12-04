@@ -122,6 +122,11 @@ class MissionController {
     Vec3 strike_push_ned_;
     Vec3 strike_standoff_ned_;
     Vec3 strike_dir_ned_;
+    // 撞板/后撤段的锁定偏航（rad，NED，0=北）。由板面法向在预检阶段算出：
+    // 机头必须沿法向指向板心，否则两条滑橇（横向 ±61.8 mm，板半宽 67.5 mm）
+    // 只有 5.5 mm 边距，偏航 7° 就会单侧擦边并放大偏航。
+    double strike_yaw_ref_rad_ = 0.0;
+    bool strike_yaw_valid_ = false;
     Vec3 loss_hold_ned_;
     Vec3 retreat_dir_;
 };

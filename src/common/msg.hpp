@@ -111,6 +111,12 @@ struct GuidanceCmd {
     float afx = 0.0F;  // 期望加速度（mode=ACCELERATION 时有效）
     float afy = 0.0F;
     float afz = 0.0F;
+    // 可选绝对偏航角（rad，NED：0=北，顺时针为正）。
+    // has_yaw=false 时通信层照旧置 YAW_IGNORE，保持“制导律不管航向”的老行为；
+    // 任务层的撞板/后撤段置 true，让航向和位置/速度同帧下发，避免接触力矩把
+    // 机头推走（实测命中窗口内偏航相对板法向偏差 12°~175°，而滑橇边距只有 5.5 mm）。
+    bool has_yaw = false;
+    float yaw = 0.0F;
 };
 
 // ---------- 飞行模式常量 ----------

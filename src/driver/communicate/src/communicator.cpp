@@ -661,12 +661,17 @@ bool Communicator::pushGuidanceCmdForSession(const GuidanceCmd& c, uint64_t expe
 bool Communicator::sendGuidanceCmd(const GuidanceCmd& c, std::optional<uint64_t> expected_session) {  // 发送制导律
     mavlink_message_t msg;
     uint8_t buf[MAVLINK_MAX_PACKET_LEN];
-    //   制导律不输出航向，所有模式都完全忽略 yaw + yaw_rate
+    //   制导律默认不输出航向：未置 has_yaw 时，所有模式都忽略 yaw + yaw_rate
+    //   （保持旧契约）。任务层的撞板/后撤段会置 has_yaw，此时只发 yaw、忽略 yaw_rate。
     //   POSITION：忽略速度 + 加速度，只发位置
     //   VELOCITY：忽略位置 + 加速度，只发速度
     //   POS_WITH_VEL_FEEDFORWARD：忽略加速度，位置 + 速度
     //   ACCELERATION：忽略位置 + 速度，只发加速度
-    uint16_t type_mask = POSITION_TARGET_TYPEMASK_YAW_RATE_IGNORE | POSITION_TARGET_TYPEMASK_YAW_IGNORE;
+    const bool yaw_valid = c.has_yaw && std::isfinite(c.yaw);
+    uint16_t type_mask = POSITION_TARGET_TYPEMASK_YAW_RATE_IGNORE;
+    if (!yaw_valid) {
+        type_mask |= POSITION_TARGET_TYPEMASK_YAW_IGNORE;
+    }
     if (c.mode == GuidanceMode::POSITION) {
         // 纯位置闭环：忽略速度 + 加速度
         type_mask |= POSITION_TARGET_TYPEMASK_VX_IGNORE | POSITION_TARGET_TYPEMASK_VY_IGNORE | POSITION_TARGET_TYPEMASK_VZ_IGNORE | POSITION_TARGET_TYPEMASK_AX_IGNORE | POSITION_TARGET_TYPEMASK_AY_IGNORE | POSITION_TARGET_TYPEMASK_AZ_IGNORE;
@@ -682,7 +687,7 @@ bool Communicator::sendGuidanceCmd(const GuidanceCmd& c, std::optional<uint64_t>
     } else {
         return false;  // 未知 mode，拒绝发送
     }
-    packMessage(mavlink_msg_set_position_target_local_ned_pack, sysid_, compid_, &msg, timeBootMs(), fcu_sysid_.load(), fcu_compid_.load(), MAV_FRAME_LOCAL_NED, type_mask, c.x, c.y, c.z, c.vx, c.vy, c.vz, c.afx, c.afy, c.afz, 0.0f, 0.0f);
+    packMessage(mavlink_msg_set_position_target_local_ned_pack, sysid_, compid_, &msg, timeBootMs(), fcu_sysid_.load(), fcu_compid_.load(), MAV_FRAME_LOCAL_NED, type_mask, c.x, c.y, c.z, c.vx, c.vy, c.vz, c.afx, c.afy, c.afz, yaw_valid ? c.yaw : 0.0F, 0.0F);
     uint16_t len = mavlink_msg_to_send_buffer(buf, &msg);
     return sendMessage(buf, len, true, expected_session);
 }

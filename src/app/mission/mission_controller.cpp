@@ -487,6 +487,13 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                     strike_standoff_ned_.y -= strike_dir_ned_.y * config_.strike_standoff_m;
                     strike_standoff_ned_.z -= strike_dir_ned_.z * config_.strike_standoff_m;
                 }
+                // 撞板段锁定偏航 = 板内法向的水平投影方向（NED yaw：北 0、顺时针正）。
+                // 之前 Strike/Recoil 完全不下发 yaw（通信层统一忽略），接触力矩把机头
+                // 推走 7°~15°，滑橇单侧擦板又反过来放大偏航，形成正反馈。
+                // 纯竖直板（水平法向≈0）没有唯一朝向，保持不锁定。
+                const double dir_horizontal_m = std::hypot(strike_dir_ned_.x, strike_dir_ned_.y);
+                strike_yaw_valid_ = dir_horizontal_m > 1e-3;
+                strike_yaw_ref_rad_ = strike_yaw_valid_ ? std::atan2(strike_dir_ned_.y, strike_dir_ned_.x) : 0.0;
                 // 先在同一点位爬高巡航，再垂直下降到搜索高度，避免低空斜穿场地。
                 cruise_ned_ = search_ned_;
                 cruise_ned_.z = takeoff_ned_.z;
@@ -1098,10 +1105,12 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
             }
             if (input.now_s - strike_diag_last_s_ >= 1.0) {
                 strike_diag_last_s_ = input.now_s;
-                std::printf("[STRIKE] p=(%+.2f,%+.2f,%+.2f) v=(%+.2f,%+.2f,%+.2f) latched=%d aligned=%d hits=%d cap=%d target=%s\n",
+                const double yaw_now_deg = input.ins.has_attitude ? yawFromQuat(input.ins.q) * 57.29577951308232 : 0.0;
+                const double yaw_err_deg = input.ins.has_attitude && strike_yaw_valid_ ? wrapPi(strike_yaw_ref_rad_ - yawFromQuat(input.ins.q)) * 57.29577951308232 : 0.0;
+                std::printf("[STRIKE] p=(%+.2f,%+.2f,%+.2f) v=(%+.2f,%+.2f,%+.2f) latched=%d aligned=%d hits=%d cap=%d target=%s yaw=%+.1f yaw_ref=%+.1f yaw_err=%+.1f\n",
                             input.ins.p.x, input.ins.p.y, input.ins.p.z, input.ins.v.x, input.ins.v.y, input.ins.v.z,
                             strike_approach_latched_ ? 1 : 0, strike_aligned_ ? 1 : 0, hits_confirmed_, config_.multi_hit_count,
-                            input.target.present ? "on" : "off");
+                            input.target.present ? "on" : "off", yaw_now_deg, strike_yaw_ref_rad_ * 57.29577951308232, yaw_err_deg);
             }
             result.reset_guidance = result.state_changed;
             if (!strike_aligned_) {
@@ -1400,6 +1409,14 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
         case MissionState::kCompleted:
         case MissionState::kAborted:
             break;
+    }
+    // 撞击/后撤段把锁定偏航和位置或速度指令同帧下发。
+    // 只在没有 yaw_rate 控制的拍次挂 yaw：对正段用的是 yaw_rate（视觉 u 误差），
+    // 两个航向环同时生效会互相打架。这里用绝对角而不是 yaw_rate，PX4 航向环自带
+    // 积分，稳态无差，也不会因为接触力矩产生长期漂移。
+    if (result.setpoint && !result.yaw_rate && strike_yaw_valid_ && (state_ == MissionState::kStrike || state_ == MissionState::kRecoil)) {
+        result.setpoint->has_yaw = true;
+        result.setpoint->yaw = static_cast<float>(strike_yaw_ref_rad_);
     }
     return result;
 }
