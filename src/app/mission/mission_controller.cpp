@@ -1205,9 +1205,19 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         if (aim.z < z_ceil) {
                             aim.z = z_ceil;
                         }
-                        Vec3 stage_vel{strike_dir_ned_.x * config_.strike_speed_mps,
-                                       strike_dir_ned_.y * config_.strike_speed_mps,
-                                       strike_dir_ned_.z * config_.strike_speed_mps};
+                        // 贴住后加压：dist 越小，法向前馈越大。已经被板挡住时这部分速度
+                        // 不会真的跑出去，只会转成接触力；万一没挡住，下面的 along < -0.03
+                        // 越界保护会立刻收住。
+                        // 120425 实测：dist 在 0.09~0.19 之间震荡 100 s，stage_vel 恒为
+                        // 0.35 east，3 个 episode 的冲量 0.000/0.060/0.110 N·s 全部不合格。
+                        double press_speed = config_.strike_speed_mps;
+                        if (dist_to_push < 0.25) {
+                            const double t = 1.0 - std::clamp(dist_to_push / 0.25, 0.0, 1.0);
+                            press_speed = config_.strike_speed_mps * (1.0 + 0.6 * t);
+                        }
+                        Vec3 stage_vel{strike_dir_ned_.x * press_speed,
+                                       strike_dir_ned_.y * press_speed,
+                                       strike_dir_ned_.z * press_speed};
                         // 纯速度段的 z 不能直接用法向的 0.887 前馈：贴近板时 dist 只剩 0.2 m，
                         // 0.665 m/s 向下会在 0.2 s 内把机体压过板下沿，随后被结构挡住再也出不来
                         // （235218 实测贴板 2 cm、卡在板下沿外 92 s、hits=0）。
@@ -1249,7 +1259,11 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         // 卡住判据原来要求 dist>0.30，但贴板推不动时 dist 只有 0.15~0.20 m，
                         // 永远不进这个分支——表现为机体顶着结构、速度≈0、状态一直停在 strike
                         // 直到窗口耗尽（235218 卡了 92 s）。降到 0.05 m 覆盖贴板卡死，超时也减半。
-                        const bool stalled = dist_to_push > 0.05 && norm(input.ins.v) < 0.06;
+                        // 卡住判据用“沿法向的推进速度”而不是总速度：贴着板蹭的时候
+                        // 横向抖动会把 norm(v) 抬到 0.05~0.15，旧的 norm(v)<0.06 永远
+                        // 不成立，表现为顶在板上一直不动也不退（120425 卡了 100 s，
+                        // hits 停在 1，直到 RUN_TIMEOUT 掐断）。
+                        const bool stalled = dist_to_push > 0.05 && v_along < 0.06;
                         if (v_along < -0.20) {
                             // 撞板反弹：机体被弹离板面。
                             if (config_.multi_hit_window_s > 0.0) {
