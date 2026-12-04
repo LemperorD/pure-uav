@@ -77,9 +77,13 @@ void selectPrimary(FrameResult& result, PrimaryTrack& track) {
             return false;
         }
         // 低空正对装甲时，装甲板中心应在画面中部；贴地的底座/地面红块会落到
-        // 画面下缘（v>300），首次捕获时排除。
+        // 画面下缘，首次捕获时排除。
+        // 门限原为 300，但实测正常工作的板心就在 v=294~334：相机水平安装、
+        // 机体又略高于板心，板天生落在画面下部 1/6 处。300 正好切在板上，
+        // 导致姿态差 20 px（约 2.4°）就整轮 detected=0（105916/084742/003728）。
+        // 放到 340（画面 94%）仍能挡掉贴底的横条与底座（v>=344）。
         const double center_v = (static_cast<double>(box.y1) + box.y2) * 0.5;
-        if (!track.valid && center_v > 300.0) {
+        if (!track.valid && center_v > 340.0) {
             return false;
         }
         return true;

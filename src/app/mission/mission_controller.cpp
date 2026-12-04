@@ -83,7 +83,11 @@ constexpr double kTargetMinHeightPx = 5.0;
 constexpr double kTargetMaxHeightPx = 140.0;
 // 确认/末段只接受画面中央附近的目标框；远处右侧的红色灯带/竖框会被挡掉。
 constexpr double kTargetCenterGateUPx = 140.0;
-constexpr double kTargetCenterGateVPx = 120.0;
+// 下界原为 120（v<=300），但实测板心稳态在 v=294~334：相机水平安装 + 机体
+// 略高于板心，板本来就落在画面下部。300 恰好压在板上，好轮 v=294~300 擦边
+// 通过、盲轮 v=314~334 全被拒，20 px 姿态差就决定整轮 0 击还是 6 击。
+// 放到 160（v<=340）后与 detection_runtime 的 plausible 门限一致。
+constexpr double kTargetCenterGateVPx = 160.0;
 constexpr double kTargetImageCenterVPx = 180.0;
 // 相机比机体装甲面高多少由模型决定，已移到 MissionConfig；这里只保留图像中心。
 constexpr double kVerticalFyPx = 510.0;
