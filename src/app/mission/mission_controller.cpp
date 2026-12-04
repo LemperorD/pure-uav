@@ -1183,9 +1183,26 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         }
                         result.setpoint = positionVelocityCommand(hold, approach_vel);
                         strike_stall_since_s_ = -1.0;
-                        const bool at_standoff = norm(input.ins.p - strike_standoff_ned_) <= 0.18 && norm(input.ins.v) <= config_.settled_speed_mps;
-                        if (at_standoff || input.now_s - entered_s_ >= 6.0) {
+                        // 到位判据按“板面内 / 法向”分解，不再用 0.18 m 的三维球：
+                        // 法向误差只是压入距离长短，无害；板面内误差会原样带到板上，
+                        // 直接决定这一下是撞中心还是擦边。0.18 m 的球允许 0.17 m 的
+                        // 板面内偏差（板半宽才 0.0675 m），实测 0 击轮就是带着这么大的
+                        // 偏差从板上沿/基座旁边滑过去。这里卡板面内 5 cm。
+                        const Vec3 dp_hold{input.ins.p.x - hold.x, input.ins.p.y - hold.y, input.ins.p.z - hold.z};
+                        const double along_hold = dp_hold.x * strike_dir_ned_.x + dp_hold.y * strike_dir_ned_.y + dp_hold.z * strike_dir_ned_.z;
+                        const Vec3 ip_hold{dp_hold.x - strike_dir_ned_.x * along_hold,
+                                           dp_hold.y - strike_dir_ned_.y * along_hold,
+                                           dp_hold.z - strike_dir_ned_.z * along_hold};
+                        const double ip_err = norm(ip_hold);
+                        const bool at_standoff = ip_err <= 0.05 && std::abs(along_hold) <= 0.12 && norm(input.ins.v) <= config_.settled_speed_mps;
+                        const double standoff_elapsed = input.now_s - entered_s_;
+                        const bool standoff_timeout = standoff_elapsed >= 6.0 && (ip_err <= 0.08 || standoff_elapsed >= 8.5);
+                        if (at_standoff || standoff_timeout) {
                             strike_approach_latched_ = true;
+                            if (!at_standoff) {
+                                // 没对正就放行时必须留证据：擦边失败的复盘全靠这一行。
+                                std::fprintf(stderr, "[STRIKE] standoff timeout ip_err=%.3f along=%.3f t=%.1f\n", ip_err, along_hold, standoff_elapsed);
+                            }
                         }
                     } else {
                         Vec3 push = strike_push_ned_;
