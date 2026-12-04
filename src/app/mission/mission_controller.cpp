@@ -1223,7 +1223,12 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         // （235218 实测贴板 2 cm、卡在板下沿外 92 s、hits=0）。
                         // 高度改成板心闭环、限 ±0.30，水平 0.35 m/s 的进入速度保留，接触冲量仍够。
                         const double z_err_vs_center = input.ins.p.z - z_ref;
-                        stage_vel.z = std::clamp(-1.2 * z_err_vs_center, -0.30, 0.30);
+                        // 低于板心时（NED z 更大 = 更低）要更强的上拉：122910 实测 p.z 漂到
+                        // 0.64，而板底只有 0.6314——飞机整段贴在板下沿外，34 条 [PUSH] 里
+                        // dist 一次都没进到 0.09，顶着空转 12 s 直到 strike_timeout。
+                        // 1.2 增益在 7 cm 偏差下只给 0.085 m/s，拉不回来。
+                        const double vz_limit = (z_err_vs_center > 0.0) ? 0.40 : 0.30;
+                        stage_vel.z = std::clamp(-2.0 * z_err_vs_center, -vz_limit, vz_limit);
                         if (dist_to_push <= 0.35) {
                             // 最后 0.35 m 只给速度：位置环在接近目标时会主动刹车，
                             // 把 0.75 m/s 法向前馈抵消掉，实测接触冲量从 2 N·s 掉到 0.8 N·s，
