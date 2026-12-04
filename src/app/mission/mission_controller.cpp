@@ -1287,8 +1287,13 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                     const double horizontal = norm(to_board);
                     Vec3 vel{0.0, 0.0, 0.0};
                     if (horizontal > 1e-3) {
-                        vel.x = to_board.x / horizontal * config_.strike_speed_mps;
-                        vel.y = to_board.y / horizontal * config_.strike_speed_mps;
+                        // 接近限速：贴到 0.3 m 内还按 0.75 m/s 冲，接触一旦没挡住就会直接
+                        // 穿过 27.5° 斜板落到板后 1 m，剩下整段窗口都在慢慢爬回来
+                        // （085546 就是这样：hits=6 之后 p 停在 east=12.5，板在 11.45）。
+                        // 与几何分支的 speed = min(0.80, 1.20*dist) 保持同一口径。
+                        const double speed = std::min(config_.strike_speed_mps, 1.20 * horizontal);
+                        vel.x = to_board.x / horizontal * speed;
+                        vel.y = to_board.y / horizontal * speed;
                     }
                     // 纵向只给 0.25 m 前视，避免位置环加速超调；高度目标跟随当前值 + 视觉 trim。
                     Vec3 push = input.ins.p;
