@@ -49,14 +49,20 @@ void FramePublisher::publish(const CameraFrames& frames) noexcept {
     try {
         // 共享内存只接受连续字节；SDK 解码结果通常连续，非连续时才 clone 一次。
         cv::Mat gray_copy;
+        cv::Mat right_copy;
         cv::Mat depth_copy;
         cv::Mat color_copy;
         const cv::Mat* gray = &frames.gray;
+        const cv::Mat* right = &frames.gray_right;
         const cv::Mat* depth = &frames.depth_mm;
         const cv::Mat* color = &frames.color_encoded;
         if (!gray->empty() && !gray->isContinuous()) {
             gray_copy = gray->clone();
             gray = &gray_copy;
+        }
+        if (!right->empty() && !right->isContinuous()) {
+            right_copy = right->clone();
+            right = &right_copy;
         }
         if (!depth->empty() && !depth->isContinuous()) {
             depth_copy = depth->clone();
@@ -68,6 +74,8 @@ void FramePublisher::publish(const CameraFrames& frames) noexcept {
         }
 
         const size_t gray_bytes = gray->empty() ? 0 : gray->total() * gray->elemSize();
+        const size_t right_bytes = right->empty() ? 0 : right->total() * right->elemSize();
+        const size_t imu_bytes = frames.imu.empty() ? 0 : frames.imu.size() * sizeof(ShmImuSample);
         const size_t depth_bytes = depth->empty() ? 0 : depth->total() * depth->elemSize();
         const size_t color_bytes = color->empty() ? 0 : color->total() * color->elemSize();
 
@@ -77,12 +85,16 @@ void FramePublisher::publish(const CameraFrames& frames) noexcept {
         vio_meta.device_us = frames.device_us;
         vio_meta.sys_us = frames.sys_us;
         vio_meta.depth_device_us = frames.depth_device_us;
+        vio_meta.exposure_mid_us = frames.exposure_mid_us;
         vio_meta.gray_bytes = static_cast<uint32_t>(gray_bytes);
+        vio_meta.right_bytes = static_cast<uint32_t>(right_bytes);
+        vio_meta.imu_bytes = static_cast<uint32_t>(imu_bytes);
         vio_meta.depth_bytes = static_cast<uint32_t>(depth_bytes);
         vio_meta.width = static_cast<uint32_t>(frames.width);
         vio_meta.height = static_cast<uint32_t>(frames.height);
-        vio_meta.flags = frames.has_depth ? kFrameHasDepth : 0U;
-        if (gray_bytes == 0 || !vio_.publish(vio_meta, gray->data, depth_bytes != 0 ? depth->data : nullptr, nullptr)) {
+        vio_meta.flags = (frames.has_depth ? kFrameHasDepth : 0U) | (right_bytes != 0 ? kFrameHasStereo : 0U) | (imu_bytes != 0 ? kFrameHasImu : 0U);
+        if (gray_bytes == 0 || !vio_.publish(vio_meta, gray->data, right_bytes != 0 ? right->data : nullptr, imu_bytes != 0 ? reinterpret_cast<const uint8_t*>(frames.imu.data()) : nullptr,
+                                            depth_bytes != 0 ? depth->data : nullptr, nullptr)) {
             dropped_.fetch_add(1, std::memory_order_relaxed);
         } else {
             vio_frames_.fetch_add(1, std::memory_order_relaxed);
@@ -110,7 +122,7 @@ void FramePublisher::publish(const CameraFrames& frames) noexcept {
         color_meta.color_encoding = static_cast<uint32_t>(frames.encoding);
         color_meta.width = static_cast<uint32_t>(frames.width);
         color_meta.height = static_cast<uint32_t>(frames.height);
-        if (!color_.publish(color_meta, nullptr, depth_bytes != 0 ? depth->data : nullptr, color->data)) {
+        if (!color_.publish(color_meta, nullptr, nullptr, nullptr, depth_bytes != 0 ? depth->data : nullptr, color->data)) {
             dropped_.fetch_add(1, std::memory_order_relaxed);
             return;
         }

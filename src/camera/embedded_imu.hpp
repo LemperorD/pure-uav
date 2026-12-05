@@ -24,7 +24,7 @@ struct EmbeddedImuFrame {
     uint32_t magic = 0;
     uint32_t t_soe_us = 0;  // 曝光起始
     uint32_t t_eoe_us = 0;  // 曝光结束
-    std::vector<ImuSample> samples;  // 11 组；device_us 存放 32 位原始时间戳
+    std::vector<CameraImuSample> samples;  // 11 组；device_us 存放 32 位原始时间戳
 };
 
 /// 从整幅灰度图（含左侧数据条）解码一帧。

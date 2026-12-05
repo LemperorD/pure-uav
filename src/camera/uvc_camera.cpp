@@ -518,9 +518,9 @@ struct UvcCamera::Impl {
                                 std::fprintf(stderr, "[uvc_camera] 内嵌 IMU 条码解码失败（累计 %llu 帧）\n", static_cast<unsigned long long>(imu_missing_frames));
                             }
                         } else {
-                            std::vector<ImuSample> filtered;
+                            std::vector<CameraImuSample> filtered;
                             filtered.reserve(frames.imu.size());
-                            for (ImuSample sample : frames.imu) {
+                            for (CameraImuSample sample : frames.imu) {
                                 uint64_t timestamp = imu_wrap + static_cast<uint32_t>(sample.device_us);
                                 if (imu_last_us >= 0 && static_cast<int64_t>(timestamp) + (1LL << 31) < imu_last_us) {
                                     imu_wrap += 1ULL << 32;

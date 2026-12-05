@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <iterator>
@@ -140,9 +141,15 @@ bool ShmCameraSource::pop(VioFrame& out, int timeout_ms) {
             last_seq_ = meta.seq;
             const uint64_t gray_bytes = static_cast<uint64_t>(config_.width) * config_.height;
             const uint64_t depth_bytes = static_cast<uint64_t>(depth_info_.width) * depth_info_.height * sizeof(uint16_t);
+            const uint64_t right_bytes = static_cast<uint64_t>(config_.width) * config_.height;
+            const uint64_t imu_bytes = meta.imu_bytes;
+            const bool has_stereo = (meta.flags & camera::kFrameHasStereo) != 0U;
+            const bool has_imu = (meta.flags & camera::kFrameHasImu) != 0U;
             if (meta.width != static_cast<uint32_t>(config_.width) || meta.height != static_cast<uint32_t>(config_.height) || meta.gray_bytes != gray_bytes || meta.color_bytes != 0 || meta.host_ns <= 0 ||
+                meta.right_bytes != (has_stereo ? right_bytes : 0U) || has_stereo != (reader_.streamMeta().has_stereo != 0U) || imu_bytes % sizeof(CameraImuSample) != 0U ||
+                imu_bytes > 11U * sizeof(CameraImuSample) || has_imu != (imu_bytes != 0U) ||
                 (meta.depth_bytes != 0 && ((reader_.streamMeta().has_depth == 0u) || !depth_info_.valid() || meta.depth_bytes != depth_bytes || ((meta.flags & camera::kFrameHasDepth) == 0u)))) {
-                failLocked("Malformed camera_server VIO frame dimensions, lengths or depth metadata");
+                failLocked("Malformed camera_server VIO frame dimensions, lengths, stereo, IMU or depth metadata");
                 return false;
             }
             if (meta.host_ns < discard_before_ns_) {
@@ -150,10 +157,22 @@ bool ShmCameraSource::pop(VioFrame& out, int timeout_ms) {
             } else {
                 try {
                     VioFrame frame;
-                    frame.gray = cv::Mat(config_.height, config_.width, CV_8UC1, payload_.data()).clone();
-                    if (config_.use_depth && meta.depth_bytes != 0) {
-                        frame.depth_mm = cv::Mat(depth_info_.height, depth_info_.width, CV_16UC1, payload_.data() + meta.gray_bytes).clone();
+                    uint8_t* cursor = payload_.data();
+                    frame.gray = cv::Mat(config_.height, config_.width, CV_8UC1, cursor).clone();
+                    cursor += meta.gray_bytes;
+                    if (has_stereo) {
+                        frame.gray_right = cv::Mat(config_.height, config_.width, CV_8UC1, cursor).clone();
+                        cursor += meta.right_bytes;
                     }
+                    if (imu_bytes != 0) {
+                        frame.imu.resize(imu_bytes / sizeof(CameraImuSample));
+                        std::memcpy(frame.imu.data(), cursor, imu_bytes);
+                        cursor += imu_bytes;
+                    }
+                    if (config_.use_depth && meta.depth_bytes != 0) {
+                        frame.depth_mm = cv::Mat(depth_info_.height, depth_info_.width, CV_16UC1, cursor).clone();
+                    }
+                    frame.exposure_mid_us = meta.exposure_mid_us;
                     frame.host_ns = meta.host_ns;
                     frame.device_us = meta.device_us;
                     frame.depth_device_us = meta.depth_device_us;

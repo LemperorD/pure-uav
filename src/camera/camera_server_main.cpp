@@ -283,6 +283,8 @@ StreamMeta buildUvcStreamMeta(const ServerConfig& cfg) {
     meta.width = static_cast<uint32_t>(cfg.uvc.outputWidth());
     meta.height = static_cast<uint32_t>(cfg.uvc.outputHeight());
     meta.fps = static_cast<uint32_t>(cfg.uvc.fps);
+    meta.has_stereo = cfg.uvc.view == pure_uav::UvcView::stereo ? 1U : 0U;
+    meta.has_imu = cfg.uvc.embedded_imu ? 1U : 0U;
     const bool encoded_stitched = cfg.uvc.view == pure_uav::UvcView::stitched && cfg.uvc.pixel_format == pure_uav::ColorEncoding::jpeg;
     meta.color_encoding = static_cast<uint32_t>(encoded_stitched ? pure_uav::ColorEncoding::jpeg : pure_uav::ColorEncoding::bgr);
     return meta;

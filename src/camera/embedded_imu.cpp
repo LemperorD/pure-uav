@@ -92,7 +92,7 @@ bool decodeEmbeddedImuStrip(const cv::Mat& gray_full, int strip_width, EmbeddedI
     frame.samples.reserve(kSamplesPerFrame);
     for (int index = 0; index < kSamplesPerFrame; ++index) {
         const uint8_t* base = payload.data() + 16 + index * 16;
-        ImuSample sample;
+        CameraImuSample sample;
         sample.device_us = static_cast<int64_t>(readBe32(base));
         sample.ax = static_cast<float>(static_cast<double>(readBeI16(base + 4)) / kAccelLsbPerG * kGravity);
         sample.ay = static_cast<float>(static_cast<double>(readBeI16(base + 6)) / kAccelLsbPerG * kGravity);
