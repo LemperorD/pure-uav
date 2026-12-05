@@ -209,6 +209,9 @@ bool UvcCamera::validateConfig(const Config& cfg, std::string* error) {
     if (cfg.warmup_frames < 0 || cfg.warmup_frames > 120) {
         return fail(error, "UVC warmup_frames must be 0..120");
     }
+    if (cfg.color_hz < 0 || cfg.color_hz > 60) {
+        return fail(error, "UVC color_hz must be 0..60");
+    }
     const cv::Rect output = selectedRect(cfg);
     if (!validRect(output, cfg.width, cfg.height)) {
         return fail(error, "UVC selected view rectangle is outside the source frame");
@@ -225,7 +228,8 @@ bool UvcCamera::validateConfig(const Config& cfg, std::string* error) {
     return true;
 }
 
-bool UvcCamera::convertFrame(const Config& cfg, const cv::Mat& source, uint64_t seq, int64_t host_ns, int64_t device_us, CameraFrames& out, std::string* error) {
+bool UvcCamera::convertFrame(const Config& cfg, const cv::Mat& source, uint64_t seq, int64_t host_ns, int64_t device_us, CameraFrames& out, std::string* error,
+                             bool want_color) {
     out = {};
     if (!validateConfig(cfg, error)) {
         return false;
@@ -235,39 +239,57 @@ bool UvcCamera::convertFrame(const Config& cfg, const cv::Mat& source, uint64_t 
     }
 
     try {
-        cv::Mat decoded;
+        // VIO 只需要灰度：直接按灰度解码（约为 BGR 解码的 1/3 耗时）。
+        // 彩色只在检测需要的那一帧再解一次 BGR；其余帧 color_encoded 留空。
+        cv::Mat gray_full;
+        cv::Mat decoded;  // 只有 want_color（或 stitched+MJPG 直传）时才使用
         if (cfg.pixel_format == ColorEncoding::jpeg) {
             if (source.type() != CV_8UC1 || source.rows != 1 || source.cols < 1 || !source.isContinuous()) {
                 return fail(error, "UVC MJPG source must be a continuous CV_8UC1 byte row");
             }
-            decoded = cv::imdecode(source, cv::IMREAD_COLOR);
+            gray_full = cv::imdecode(source, cv::IMREAD_GRAYSCALE);
+            if (want_color && cfg.view != UvcView::stitched) {
+                decoded = cv::imdecode(source, cv::IMREAD_COLOR);
+            }
         } else {
             if (source.type() != CV_8UC2 || source.cols != cfg.width || source.rows != cfg.height || source.step < static_cast<size_t>(cfg.width) * 2U) {
                 return fail(error, "UVC YUYV source dimensions/type/stride are invalid");
             }
-            cv::cvtColor(source, decoded, cv::COLOR_YUV2BGR_YUYV);
+            cv::cvtColor(source, gray_full, cv::COLOR_YUV2GRAY_YUYV);
+            if (want_color) {
+                cv::cvtColor(source, decoded, cv::COLOR_YUV2BGR_YUYV);
+            }
         }
-        if (decoded.type() != CV_8UC3 || decoded.cols != cfg.width || decoded.rows != cfg.height) {
-            return fail(error, "UVC decoded frame does not match the requested source mode");
+        if (gray_full.type() != CV_8UC1 || gray_full.cols != cfg.width || gray_full.rows != cfg.height) {
+            return fail(error, "UVC decoded gray frame does not match the requested source mode");
         }
-
-        cv::Mat gray_full;
-        cv::cvtColor(decoded, gray_full, cv::COLOR_BGR2GRAY);
+        if (!decoded.empty() && (decoded.type() != CV_8UC3 || decoded.cols != cfg.width || decoded.rows != cfg.height)) {
+            return fail(error, "UVC decoded BGR frame does not match the requested source mode");
+        }
 
         CameraFrames converted;
         if (cfg.view == UvcView::stereo) {
             converted.gray = gray_full(cfg.left_rect).clone();
             converted.gray_right = gray_full(cfg.right_rect).clone();
-            converted.color_encoded = decoded(cfg.left_rect).clone();
-            converted.encoding = ColorEncoding::bgr;
-        } else {
-            const cv::Mat view = cfg.view == UvcView::stitched ? decoded : decoded(selectedRect(cfg));
-            cv::cvtColor(view, converted.gray, cv::COLOR_BGR2GRAY);
-            if (cfg.view == UvcView::stitched && cfg.pixel_format == ColorEncoding::jpeg) {
+            if (want_color) {
+                converted.color_encoded = decoded(cfg.left_rect).clone();
+                converted.encoding = ColorEncoding::bgr;
+            }
+        } else if (cfg.view == UvcView::stitched) {
+            converted.gray = gray_full.clone();
+            if (cfg.pixel_format == ColorEncoding::jpeg) {
+                // 原始 MJPG 直接透传，零解码成本。
                 converted.color_encoded = source;
                 converted.encoding = ColorEncoding::jpeg;
-            } else {
-                converted.color_encoded = view.isContinuous() ? view : view.clone();
+            } else if (want_color) {
+                converted.color_encoded = decoded.clone();
+                converted.encoding = ColorEncoding::bgr;
+            }
+        } else {
+            const cv::Rect rect = selectedRect(cfg);
+            converted.gray = gray_full(rect).clone();
+            if (want_color) {
+                converted.color_encoded = decoded(rect).clone();
                 converted.encoding = ColorEncoding::bgr;
             }
         }
@@ -436,6 +458,9 @@ struct UvcCamera::Impl {
         uint64_t next_seq = 1;
         int warmup_remaining = config.warmup_frames;
         int timeout_count = 0;
+        // 彩色解码节流：VIO 每帧都要灰度，彩色只在需要的那一帧解 BGR。
+        const int64_t color_period_ns = config.color_hz > 0 ? 1000000000LL / config.color_hz : 0;
+        int64_t last_color_ns = 0;
         // 内嵌 IMU 的 32 位微秒时钟回绕展开（约 71.6 min 一圈）与跨帧去重。
         uint64_t imu_wrap = 0;
         int64_t imu_last_us = -1;
@@ -506,9 +531,13 @@ struct UvcCamera::Impl {
                 if (warmup_remaining > 0) {
                     --warmup_remaining;
                 } else {
+                    const bool want_color = color_period_ns > 0 && (last_color_ns == 0 || host_ns - last_color_ns >= color_period_ns);
+                    if (want_color) {
+                        last_color_ns = host_ns;
+                    }
                     CameraFrames frames;
                     std::string conversion_error;
-                    if (!convertFrame(config, source, next_seq, host_ns, bufferTimestampUs(buffer), frames, &conversion_error)) {
+                    if (!convertFrame(config, source, next_seq, host_ns, bufferTimestampUs(buffer), frames, &conversion_error, want_color)) {
                         throw std::runtime_error(conversion_error);
                     }
                     if (config.embedded_imu) {

@@ -35,6 +35,11 @@ class UvcCamera {
         cv::Rect right_rect{2080, 0, 1920, 1200};
         int warmup_frames = 0;
 
+        // 彩色解码频率（Hz）。VIO 只要灰度，灰度解码约为 BGR 的 1/3 成本；
+        // 彩色只在检测需要的时刻解码，其余帧 color_encoded 为空。0 = 永不解彩色。
+        // 通常与 channels.color_max_hz 对齐，采集服务器会覆盖为同一个值。
+        int color_hz = 10;
+
         // 左侧数据条内嵌 IMU：开启后每帧解出 11 组 IMU 与曝光时间，填入 CameraFrames::imu。
         bool embedded_imu = false;
         int strip_width = 160;  // 数据条宽度，标准 160（20 个 8 px 块）
@@ -74,7 +79,9 @@ class UvcCamera {
     static bool validateConfig(const Config& cfg, std::string* error);
     /// 转换一帧 MJPG/YUYV 数据，供采集线程和离线回归共用。
     /// MJPG 输入为连续 CV_8UC1 字节流；YUYV 输入为带可选行 stride 的 CV_8UC2 图。
-    static bool convertFrame(const Config& cfg, const cv::Mat& source, uint64_t seq, int64_t host_ns, int64_t device_us, CameraFrames& out, std::string* error);
+    /// want_color=false 时只解灰度（约为 BGR 解码的 1/3 耗时），color_encoded 留空。
+    static bool convertFrame(const Config& cfg, const cv::Mat& source, uint64_t seq, int64_t host_ns, int64_t device_us, CameraFrames& out, std::string* error,
+                             bool want_color = true);
 
   private:
     struct Impl;

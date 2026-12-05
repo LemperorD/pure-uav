@@ -110,7 +110,7 @@ void FramePublisher::publish(const CameraFrames& frames) noexcept {
             return;
         }
         if (color_bytes == 0) {
-            dropped_.fetch_add(1, std::memory_order_relaxed);
+            // UVC 采集按 color_hz 只解码部分帧；这一帧没有彩色属于正常节流，不是丢帧。
             return;
         }
         FrameMeta color_meta;

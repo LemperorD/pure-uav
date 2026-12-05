@@ -210,6 +210,11 @@ bool loadConfig(const YAML::Node& root, ServerConfig& out, std::string& error) {
         read(channels, "color_max_hz", out.publisher.color_max_hz);
         read(channels, "ready_timeout_ms", out.ready_timeout_ms);
 
+        // UVC 只在彩色通道真正需要的那一帧解码 BGR（VIO 每帧只解灰度）。
+        if (out.backend == "uvc") {
+            out.uvc.color_hz = out.publisher.color_max_hz;
+        }
+
         const YAML::Node runtime = root["runtime"];
         read(runtime, "status_period_s", out.status_period_s);
 
