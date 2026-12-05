@@ -22,8 +22,6 @@ target_link_libraries(
   OrbbecSDK
 )
 
-message(${CMAKE_CURRENT_SOURCE_DIR})
-
 add_executable(test_math test_common/test_math.cpp)
 # 2026-10-20：删掉了指向 ${CMAKE_CURRENT_SOURCE_DIR}/common_libs/include 的**死路径**
 # （src/test/ 下并没有 common_libs 目录）；include 目录由 pure_math_tools 的 PUBLIC include
