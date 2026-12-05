@@ -6,7 +6,15 @@ if(NOT TARGET vio_camera)
 endif()
 
 find_package(OpenCV 4 REQUIRED)
+find_package(Threads REQUIRED)
 find_package(yaml-cpp REQUIRED)
+
+add_library(uvc_camera STATIC uvc_camera.cpp)
+target_include_directories(
+  uvc_camera PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src/common
+                    ${OpenCV_INCLUDE_DIRS}
+)
+target_link_libraries(uvc_camera PUBLIC ${OpenCV_LIBS} Threads::Threads)
 
 add_executable(camera_server camera_server_main.cpp frame_publisher.cpp)
 if(PURE_VIO_PERF_FLAGS)
@@ -18,7 +26,8 @@ target_include_directories(
           ${CMAKE_SOURCE_DIR}/src/vio/src ${OpenCV_INCLUDE_DIRS}
 )
 target_link_libraries(
-  camera_server PRIVATE pure_camera_config pure_camera_ipc vio_camera ${OpenCV_LIBS}
+  camera_server PRIVATE pure_camera_config pure_camera_ipc uvc_camera vio_camera
+                        ${OpenCV_LIBS} yaml-cpp
 )
 
 # 相机服务直接链接 OrbbecSDK，把 SDK 目录写进 RPATH，运行时无需 LD_LIBRARY_PATH。

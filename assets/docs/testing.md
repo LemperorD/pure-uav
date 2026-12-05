@@ -14,6 +14,7 @@
 | `bin/test/test_mavlink_units` | MAVLink 单位换算 + 回绕/哨兵 | **120 通过** |
 | `bin/test/test_math` | `pure_math_tools` 冒烟 | 运行正常 |
 | `bin/test/test_camera` | Orbbec 取流 | 需要相机/SDK |
+| `bin/test/test_uvc_camera` | UVC MJPG/YUYV 转换、三视图、行填充和配置校验 | 无硬件基线通过 |
 | `bin/test/test_command` / `test_communicate` / `test_frequency` | 通信 | 需要串口/飞控 |
 
 段覆盖（`test_guidance`）：

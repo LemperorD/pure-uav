@@ -9,7 +9,9 @@ template <class Target>
 bool fillTargetDepthRange(Target& target, const DepthRangeProjector& depth, uint64_t color_timestamp_us) {
     target.has_range = false;
     target.range_m = 0.0;
-    if (!target.present) return false;
+    if (!target.present) {
+        return false;
+    }
     const auto range = depth.sample(target.u_px, target.v_px, color_timestamp_us);
     target.has_range = range.has_range;
     target.range_m = range.range_m;
