@@ -56,6 +56,19 @@ find_package(Eigen3 REQUIRED)
 find_package(OpenCV 4 REQUIRED)
 find_package(Boost 1.65 REQUIRED COMPONENTS filesystem date_time)
 find_package(Ceres REQUIRED)
+# Ceres 2.0 起才导出 namespaced imported target `Ceres::ceres`；Debian 11 / Ubuntu 20.04 自带的
+# Ceres 1.14 只有 `CERES_LIBRARIES` / `CERES_INCLUDE_DIRS` 变量和未加命名空间的 `ceres` target。
+# 板端（Orange Pi, Debian 11）必须走兼容分支，否则 CMake 生成阶段报 "target Ceres::ceres was not found"。
+if(TARGET Ceres::ceres)
+  set(PURE_UAV_CERES_TARGET Ceres::ceres)
+  set(PURE_UAV_CERES_INCLUDE_DIRS "")
+else()
+  message(
+    STATUS "Ceres 未导出 Ceres::ceres（版本 < 2.0），回退到 CERES_LIBRARIES 兼容模式"
+  )
+  set(PURE_UAV_CERES_TARGET ${CERES_LIBRARIES})
+  set(PURE_UAV_CERES_INCLUDE_DIRS ${CERES_INCLUDE_DIRS})
+endif()
 find_package(Threads REQUIRED)
 include(CheckCXXCompilerFlag)
 
@@ -141,8 +154,14 @@ target_include_directories(
 )
 target_link_libraries(
   openvins_core PUBLIC Eigen3::Eigen ${OpenCV_LIBS} Boost::filesystem
-                       Boost::date_time Ceres::ceres Threads::Threads
+                       Boost::date_time ${PURE_UAV_CERES_TARGET}
+                       Threads::Threads
 )
+if(PURE_UAV_CERES_INCLUDE_DIRS)
+  target_include_directories(
+    openvins_core PUBLIC ${PURE_UAV_CERES_INCLUDE_DIRS}
+  )
+endif()
 message(STATUS "OpenVINS sources: ${OPENVINS_SOURCE_COUNT} (ROS-free)")
 
 # ------------------------------------------------------------------------------
@@ -286,7 +305,11 @@ if(_build_live)
   add_library(vio_camera STATIC src/orbbec_camera.cpp)
   target_compile_options(vio_camera PRIVATE ${PURE_VIO_PERF_FLAGS})
   target_include_directories(vio_camera PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  target_link_libraries(vio_camera PUBLIC pure_depth_range OrbbecSDK)
+  # orbbec_camera.cpp 内部起 std::thread；glibc < 2.34（Debian 11）里 pthread_create 不在 libc，
+  # 必须显式带上 Threads::Threads，否则 camera_server / depth_range_probe 链接时报 DSO missing。
+  target_link_libraries(
+    vio_camera PUBLIC pure_depth_range OrbbecSDK Threads::Threads
+  )
   target_include_directories(
     vio_camera PUBLIC "${_pure_uav_repo_root}/src/common"
   )

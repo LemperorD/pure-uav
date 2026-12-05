@@ -59,14 +59,16 @@ if [ "${CLEAN_BUILD}" = true ]; then
 
     echo "[Clean] Removing build directory..."
     if [ -d "${BUILD_DIR}" ]; then
-        find "${BUILD_DIR}" -mindepth 1 \
+        # -maxdepth 1 很关键：不加的话 find 会一边遍历一边被 rm -rf 删掉目录，
+        # 随后报 "No such file or directory" 并以非 0 退出，配合 set -e 直接把脚本打断。
+        find "${BUILD_DIR}" -mindepth 1 -maxdepth 1 \
             ! -name ".gitkeep" \
             -exec rm -rf {} +
     fi
 
     echo "[Clean] Removing binary directory..."
     if [ -d "${BIN_DIR}" ]; then
-        find "${BIN_DIR}" -mindepth 1 \
+        find "${BIN_DIR}" -mindepth 1 -maxdepth 1 \
             ! -name ".gitkeep" \
             -exec rm -rf {} +
     fi

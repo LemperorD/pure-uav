@@ -27,6 +27,7 @@
 | 目标检测任务书 | [detection.md](detection.md) |
 | VIO 任务书 | [vio.md](vio.md) |
 | 香橙派接入 | [orange-pi-zero-3w连接方式.md](orange-pi-zero-3w连接方式.md) |
+| 换新板子 / 重装系统（从零到能跑） | [新系统构建.md](新系统构建.md) |
 | 香橙派将动捕位置转发给 PX4 | [app/mocap-to-px4.md](app/mocap-to-px4.md) |
 | Orbbec 相机 | [src/driver/README.md](../../src/driver/README.md) |
 
