@@ -13,7 +13,7 @@ sudo密码：orangepi
 3. 在电脑上用ssh进行连接
 
     ```bash
-    ssh orangepi@192.168.3.163
+    ssh orangepi@192.168.1.250
     ```
 
     密码：orangepi
@@ -34,7 +34,9 @@ sudo nmcli device wifi connect "name" password "pwd"
 ```
 
 ## 设置电脑代理
-```
+
+```bash
+hostname -I
 export http_proxy="http://172.20.10.2:7897"
 export https_proxy="http://172.20.10.2:7897"
 export all_proxy="socks5://172.20.10.2:7897"

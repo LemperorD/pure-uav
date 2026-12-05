@@ -141,7 +141,7 @@ void UpdaterSLAM::delayed_init(std::shared_ptr<State> state, std::vector<std::sh
       success_refine = initializer_feat->single_gaussnewton(*it1, clones_cam);
     }
 
-    // 弱视差/零视差时回退到深度初始化（与 MSCKF 一致：>=3 帧观测、深度 [0.30, 4.5]m、折算 640p 中位重投影误差 <= 2.0 px）
+    // 弱视差/零视差时回退到深度初始化（与 MSCKF 一致：>=3 帧观测、配置的深度范围、折算 640p 中位重投影误差 <= 2.0 px）
     if ((!success_tri || !success_refine) && depth_lookup_ && !(*it1)->timestamps.empty() &&
         static_cast<int>((*it1)->featid) >= state->_options.max_aruco_features &&
         (state->_options.feat_rep_slam == LandmarkRepresentation::Representation::ANCHORED_MSCKF_INVERSE_DEPTH ||
@@ -154,7 +154,7 @@ void UpdaterSLAM::delayed_init(std::shared_ptr<State> state, std::vector<std::sh
         const float u0 = uv_list.back()(0);
         const float v0 = uv_list.back()(1);
         const float z_meas = depth_lookup_(t_anchor, u0, v0);
-        if (std::isfinite(z_meas) && z_meas >= 0.30f && z_meas <= 4.5f) {
+        if (std::isfinite(z_meas) && z_meas >= 0.30f && z_meas <= static_cast<float>(_options_slam.depth_max_m)) {
           auto it_cam = clones_cam.find(cam_id0);
           auto it_intr = state->_cam_intrinsics_cameras.find(cam_id0);
           if (it_cam != clones_cam.end() && it_intr != state->_cam_intrinsics_cameras.end()) {

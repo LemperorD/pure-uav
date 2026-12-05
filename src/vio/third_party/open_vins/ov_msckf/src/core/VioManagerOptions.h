@@ -22,6 +22,9 @@
 #ifndef OV_MSCKF_VIOMANAGEROPTIONS_H
 #define OV_MSCKF_VIOMANAGEROPTIONS_H
 
+#include <cmath>
+#include <stdexcept>
+
 #include <Eigen/Eigen>
 #include <iostream>
 #include <memory>
@@ -190,6 +193,15 @@ struct VioManagerOptions {
     if (parser != nullptr) {
       parser->parse_config("up_msckf_sigma_px", msckf_options.sigma_pix);
       parser->parse_config("up_msckf_chi2_multipler", msckf_options.chi2_multipler);
+      parser->parse_config("feature_depth_max_m", msckf_options.depth_max_m, false);
+      slam_options.depth_max_m = msckf_options.depth_max_m;
+      parser->parse_config("up_msckf_depth_relative_sigma", msckf_options.depth_relative_sigma, false);
+      parser->parse_config("up_msckf_depth_reprojection_px", msckf_options.depth_reprojection_gate, false);
+      if (!std::isfinite(msckf_options.depth_max_m) || msckf_options.depth_max_m < 0.30 ||
+          !std::isfinite(msckf_options.depth_relative_sigma) || msckf_options.depth_relative_sigma < 0 ||
+          !std::isfinite(msckf_options.depth_reprojection_gate) || msckf_options.depth_reprojection_gate <= 0) {
+        throw std::invalid_argument("invalid feature depth range, uncertainty, or reprojection gate");
+      }
       parser->parse_config("up_slam_sigma_px", slam_options.sigma_pix);
       parser->parse_config("up_slam_chi2_multipler", slam_options.chi2_multipler);
       parser->parse_config("up_aruco_sigma_px", aruco_options.sigma_pix);
