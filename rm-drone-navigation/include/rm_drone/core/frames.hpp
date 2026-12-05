@@ -8,4 +8,4 @@ Eigen::Vector3d nedVectorToEnu(const Eigen::Vector3d& ned);
 Eigen::Vector3d fluVectorToFrd(const Eigen::Vector3d& flu);
 Eigen::Vector3d frdVectorToFlu(const Eigen::Vector3d& frd);
 Eigen::Quaterniond bodyFrdToNedFromEulerDeg(double roll_deg, double pitch_deg, double yaw_deg);
-} // namespace rm_drone
+}  // namespace rm_drone

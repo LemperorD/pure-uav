@@ -1,7 +1,8 @@
 #pragma once
-#include "rm_drone/sensor/depth_source.hpp"
-#include <memory>
 #include <functional>
+#include <memory>
+
+#include "rm_drone/sensor/depth_source.hpp"
 namespace rm_drone {
 struct GazeboDepthConfig {
     std::string depth_topic, camera_info_topic;
@@ -21,16 +22,17 @@ struct DepthSourceStatistics {
     unsigned int raw_step{0};
     std::string raw_encoding, last_error;
 };
-class GazeboDepthSource final: public DepthSource {
-public:
+class GazeboDepthSource final : public DepthSource {
+  public:
     explicit GazeboDepthSource(GazeboDepthConfig config);
     ~GazeboDepthSource() override;
     bool start() override;
     void stop() override;
     std::optional<DepthFrame> latestFrame() const override;
     DepthSourceStatistics statistics() const;
-private:
+
+  private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
-}
+}  // namespace rm_drone

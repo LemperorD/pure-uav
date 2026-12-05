@@ -21,22 +21,28 @@ struct StampedPose {
     std::optional<int64_t> simulation_time_ns;
     uint64_t source_sequence{0};
     // Present for interpolation only: actual simulator sample endpoints, not synthetic host times.
-    std::optional<int64_t> interpolation_before_ns,interpolation_after_ns;
+    std::optional<int64_t> interpolation_before_ns, interpolation_after_ns;
     bool finite() const;
 };
 struct Velocity3D {
     Frame frame{Frame::LocalNed};
     Eigen::Vector3d linear_m_s{Eigen::Vector3d::Zero()};
 };
-struct TrajectoryPoint { Pose3D pose; Velocity3D velocity; double time_from_start_s{0.0}; };
-struct PointXYZ { double x{0.0}, y{0.0}, z{0.0}; };
+struct TrajectoryPoint {
+    Pose3D pose;
+    Velocity3D velocity;
+    double time_from_start_s{0.0};
+};
+struct PointXYZ {
+    double x{0.0}, y{0.0}, z{0.0};
+};
 struct PointCloud {
     Frame frame{Frame::CameraOptical};
-    Clock::time_point timestamp{}; // Original DepthFrame receive_time (steady clock).
-    std::vector<PointXYZ> points; // Coordinates in metres; no invalid-point placeholders.
+    Clock::time_point timestamp{};  // Original DepthFrame receive_time (steady clock).
+    std::vector<PointXYZ> points;   // Coordinates in metres; no invalid-point placeholders.
     uint64_t source_sequence{0};
-    std::optional<int64_t> simulation_time_ns; // Source sensor clock; never mixed with timestamp.
-    bool input_valid{false}; // true + empty points = valid input with no selected valid pixels.
+    std::optional<int64_t> simulation_time_ns;  // Source sensor clock; never mixed with timestamp.
+    bool input_valid{false};                    // true + empty points = valid input with no selected valid pixels.
 };
 enum class FlightMode { Unknown, Ready, Takeoff, Hold, Mission, ReturnToLaunch, Land, Offboard, Other };
 struct DroneState {
@@ -53,6 +59,8 @@ struct DroneState {
     bool fresh(std::chrono::milliseconds max_age = std::chrono::milliseconds{3000}) const;
 };
 const char* toString(FlightMode mode);
-struct VelocityNedCommand { double north_m_s{0.0}, east_m_s{0.0}, down_m_s{0.0}, yaw_deg{0.0}; };
-bool validCommand(const VelocityNedCommand& command, double max_horizontal_m_s=0.5, double max_vertical_m_s=0.3);
-} // namespace rm_drone
+struct VelocityNedCommand {
+    double north_m_s{0.0}, east_m_s{0.0}, down_m_s{0.0}, yaw_deg{0.0};
+};
+bool validCommand(const VelocityNedCommand& command, double max_horizontal_m_s = 0.5, double max_vertical_m_s = 0.3);
+}  // namespace rm_drone
