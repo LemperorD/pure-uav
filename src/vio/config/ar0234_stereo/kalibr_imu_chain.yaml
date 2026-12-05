@@ -1,0 +1,51 @@
+%YAML:1.0
+---
+#=====================================================================================
+# AR0234 内置 ICM-42688-P 的 IMU 噪声/标定链（骨架）
+#
+# 【全部 TODO 用 stereo_imu 的标定结果替换】
+#   · 噪声：calib_imu.py（静态 Allan 方差）→ gyroscope/accelerometer_noise_density、
+#           gyroscope/accelerometer_random_walk
+#   · 尺度/非正交：calib_imu.py --accel-bag（六面法）→ Ta / Tw / Tg
+#   · 安装：IMU 焊在相机板上，T_i_b（IMU 系 → 机体系）由安装标定给出；
+#           也可以先用 camera-uvc 安装的整体位姿，通过 vio.imu_to_body_rpy 传入。
+#
+# 采样率：30fps 档每帧 10 个新采样 = 300 Hz；60fps 档才是 600 Hz。
+# update_rate 必须与实际采样率一致，否则 OpenVINS 的 IMU 覆盖检查会误判。
+#=====================================================================================
+imu0:
+  T_i_b:
+    - [1.0, 0.0, 0.0, 0.0]
+    - [0.0, 1.0, 0.0, 0.0]
+    - [0.0, 0.0, 1.0, 0.0]
+    - [0.0, 0.0, 0.0, 1.0]
+  # TODO: Allan 方差结果
+  gyroscope_noise_density: 0.0
+  accelerometer_noise_density: 0.0
+  gyroscope_random_walk: 0.0
+  accelerometer_random_walk: 0.0
+  rostopic: /imu0
+  time_offset: 0.0
+  update_rate: 300.0
+  model: kalibr
+  # TODO: 六面法/椭球拟合结果（没有就保持单位阵 + 零偏置）
+  Tw:
+    - [1.0, 0.0, 0.0]
+    - [0.0, 1.0, 0.0]
+    - [0.0, 0.0, 1.0]
+  R_IMUtoGYRO:
+    - [1.0, 0.0, 0.0]
+    - [0.0, 1.0, 0.0]
+    - [0.0, 0.0, 1.0]
+  Ta:
+    - [1.0, 0.0, 0.0]
+    - [0.0, 1.0, 0.0]
+    - [0.0, 0.0, 1.0]
+  R_IMUtoACC:
+    - [1.0, 0.0, 0.0]
+    - [0.0, 1.0, 0.0]
+    - [0.0, 0.0, 1.0]
+  Tg:
+    - [0.0, 0.0, 0.0]
+    - [0.0, 0.0, 0.0]
+    - [0.0, 0.0, 0.0]

@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <thread>
 
+#include "device_clock.hpp"
 #include "fcu_clock.hpp"
 #include "live_timing.hpp"
 
@@ -46,6 +47,7 @@ struct VioRuntime::Impl {
     mutable std::mutex publication_mutex;
     VioPoseSnapshot snapshot;
     FcuClock clock;
+    DeviceClock camera_clock;  // 相机内置 IMU/曝光同源时基
     mutable std::mutex stats_mutex;
     Stats cached_stats;
     std::mutex startup_mutex;
@@ -87,6 +89,7 @@ void VioRuntime::Impl::run() noexcept {
         VioEstimator estimator(options);
         if (!estimator.ok()) throw std::runtime_error(estimator.error());
         clock.reset();
+        camera_clock.reset();
         const bool camera_imu = frames.cameraImu();
         ImuTimestampFilter filter;
         std::optional<VioFrame> pending;
@@ -108,6 +111,7 @@ void VioRuntime::Impl::run() noexcept {
             ++st.timebase_resets;
             cutoff_ns = std::max(cutoff_ns, cutoff);
             clock.reset();
+            camera_clock.reset();
             filter.reset();
             pending.reset();
             frames.discardBefore(cutoff_ns);
@@ -229,13 +233,22 @@ void VioRuntime::Impl::run() noexcept {
                 if (pending->gray.empty() || pending->gray.type() != CV_8UC1 || pending->host_ns <= 0 || pending->host_ns > nowNs()) {
                     throw std::runtime_error("Invalid camera frame or host timestamp");
                 }
+                // 相机内置 IMU 模式下用设备时钟：曝光中点与 IMU 采样同源，
+                // 每帧到达时先喂一个 (host_ns, exposure_mid_us) 样本建立映射。
+                if (camera_imu && pending->exposure_mid_us > 0) {
+                    camera_clock.addSample(pending->host_ns, static_cast<uint64_t>(pending->exposure_mid_us));
+                }
+                const bool clock_ready = camera_imu ? camera_clock.valid() : clock.valid();
                 uint64_t image_unix_us = 0;
-                if (!clock.valid() || (mapped_us == 0 && !clock.hostToFcuUs(pending->host_ns, mapped_us)) || !clock.fcuToUnixUs(mapped_us, image_unix_us)) {
+                const bool have_image_time = camera_imu
+                                                 ? (pending->exposure_mid_us > 0 && camera_clock.deviceToUnixUs(static_cast<uint64_t>(pending->exposure_mid_us), image_unix_us))
+                                                 : ((mapped_us != 0 || clock.hostToFcuUs(pending->host_ns, mapped_us)) && clock.fcuToUnixUs(mapped_us, image_unix_us));
+                if (!clock_ready || !have_image_time) {
                     if (waited > 2000000000LL) {
                         pending.reset();
                         ++st.frames_dropped;
                     }
-                } else if (first_fed_us != 0 && static_cast<double>(mapped_us) + estimator.cameraTimeOffsetSec() * 1e6 < static_cast<double>(first_fed_us)) {
+                } else if (!camera_imu && first_fed_us != 0 && static_cast<double>(mapped_us) + estimator.cameraTimeOffsetSec() * 1e6 < static_cast<double>(first_fed_us)) {
                     // Frames captured during stream warmup have no IMU history.
                     pending.reset();
                     ++st.frames_dropped;
@@ -267,26 +280,24 @@ void VioRuntime::Impl::run() noexcept {
                                 ++st.depth_frames_rejected;
                         } else if (options.use_depth_init)
                             ++st.depth_frames_rejected;
-                        if (camera_imu && pending->exposure_mid_us > 0) {
-                            // 相机 IMU 与曝光同源：按"曝光中点 -> 图像 FCU 时间"的偏移映射到同一时基。
-                            const int64_t offset_fcu = static_cast<int64_t>(mapped_us) - pending->exposure_mid_us;
+                        if (camera_imu) {
+                            // 相机 IMU 与曝光同源：直接把设备微秒换算到 Unix，不再经飞控时基。
                             for (const auto& camera_sample : pending->imu) {
-                                const int64_t fcu_signed = offset_fcu + camera_sample.device_us;
-                                if (fcu_signed <= 0) continue;
-                                const uint64_t fcu = static_cast<uint64_t>(fcu_signed);
-                                if (fcu <= last_fed_us) continue;
+                                const uint64_t device_us = camera_sample.device_us;
+                                if (device_us <= last_fed_us) continue;
+                                uint64_t unix_us = 0;
+                                if (!camera_clock.deviceToUnixUs(device_us, unix_us)) continue;
                                 ImuSample sample;
-                                sample.timestamp_us = fcu;
+                                sample.timestamp_us = unix_us;
                                 sample.gx = camera_sample.gx;
                                 sample.gy = camera_sample.gy;
                                 sample.gz = camera_sample.gz;
                                 sample.ax = camera_sample.ax;
                                 sample.ay = camera_sample.ay;
                                 sample.az = camera_sample.az;
-                                if (!clock.fcuToUnixUs(sample.timestamp_us, sample.timestamp_us)) continue;
                                 estimator.feedImu(sample);
-                                last_fed_us = fcu;
-                                if (first_fed_us == 0) first_fed_us = fcu;
+                                last_fed_us = device_us;
+                                if (first_fed_us == 0) first_fed_us = device_us;
                             }
                         }
                         const int64_t image_host_ns = pending->host_ns;
@@ -298,10 +309,10 @@ void VioRuntime::Impl::run() noexcept {
                         else
                             ++st.frames_dropped;
                         if (!estimator.ok()) throw std::runtime_error(estimator.error());
-                        if (clock.valid() && estimator.initialized()) recovering = false;
+                        if (clock_ready && estimator.initialized()) recovering = false;
                         VisionPose pose;
                         const auto health = estimator.healthReport();
-                        const bool can_publish = !recovering && clock.valid() && estimator.publishable();
+                        const bool can_publish = !recovering && clock_ready && estimator.publishable();
                         std::lock_guard<std::mutex> lock(publication_mutex);
                         snapshot.health = static_cast<int>(health.state);
                         snapshot.features = health.features;
@@ -322,14 +333,14 @@ void VioRuntime::Impl::run() noexcept {
                             if (!can_publish) ++st.blocked;
                         }
                         if (!can_publish || snapshot.rebuilds != estimator.rebuildCount()) snapshot.valid = false;
-                        clock_valid.store(clock.valid());
+                        clock_valid.store(clock_ready);
                         publishable.store(can_publish && snapshot.valid);
                     }
                 }
             }
             {
                 std::lock_guard<std::mutex> lock(publication_mutex);
-                const bool valid_clock = clock.valid();
+                const bool valid_clock = camera_imu ? camera_clock.valid() : clock.valid();
                 clock_valid.store(valid_clock);
                 if (!valid_clock || imu.session() != session || !estimator.publishable()) {
                     publishable.store(false);

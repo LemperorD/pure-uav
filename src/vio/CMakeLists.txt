@@ -331,7 +331,7 @@ if(_build_live)
   endif()
   add_library(
     pure_vio_runtime STATIC src/vio_runtime.cpp src/fcu_clock.cpp
-                            src/shm_camera_source.cpp
+                            src/device_clock.cpp src/shm_camera_source.cpp
   )
   target_compile_options(pure_vio_runtime PRIVATE ${PURE_VIO_PERF_FLAGS})
   target_include_directories(
@@ -353,6 +353,14 @@ if(_build_live)
   target_link_libraries(
     vio_live PRIVATE pure_vio_runtime pure_camera_config pure_camera_process
   )
+
+  # 台架/电脑直连入口：只有相机，不接飞控（相机内置 IMU + 相机时钟）。
+  add_executable(vio_bench apps/vio_bench_main.cpp)
+  target_compile_options(vio_bench PRIVATE ${PURE_VIO_PERF_FLAGS})
+  target_include_directories(
+    vio_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include
+  )
+  target_link_libraries(vio_bench PRIVATE pure_vio_runtime pure_camera_config pure_camera_process)
 elseif(PURE_VIO_BUILD_LIVE STREQUAL "OFF")
   message(STATUS "实时程序: 已禁用（PURE_VIO_BUILD_LIVE=OFF）")
 else()
@@ -557,7 +565,7 @@ set(_vio_runtime_test
 if(EXISTS "${_vio_runtime_test}")
   add_executable(
     test_vio_runtime "${_vio_runtime_test}" src/vio_runtime.cpp
-                     src/fcu_clock.cpp
+                     src/fcu_clock.cpp src/device_clock.cpp
   )
   target_include_directories(
     test_vio_runtime PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src

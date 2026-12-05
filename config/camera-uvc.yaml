@@ -1,16 +1,24 @@
 camera:
   backend: uvc
-  # 板子上建议写稳定的 by-id 链接（/dev/v4l/by-id/...-video-index0），videoN 编号会变。
-  device: /dev/video4
+  # 稳定 by-id 链接，videoN 编号会随插拔/重启变化。
+  device: /dev/v4l/by-id/usb-Global_Shutter_Camera_Global_Shutter_Camera_2611150395-video-index0
   width: 4000
   height: 1200
-  fps: 60
+  # 实测：30fps 档能全帧交付，IMU 连续 300Hz；60fps 档受 USB 交付限制（34~45fps），
+  # 且掉帧会让内嵌 IMU 出现缺口，所以生产工况固定 30fps。
+  fps: 30
   pixel_format: mjpg
-  # left/right 输出 1920x1200；stereo 同时输出左右目灰度；
+  # left/right 输出 1920x1200；stereo 同时输出左右目灰度 + 内嵌 IMU（VIO 用）；
   # stitched 输出原始 4000x1200 MJPG。
-  output: left
+  output: stereo
   left_crop: [160, 0, 1920, 1200]
   right_crop: [2080, 0, 1920, 1200]
+  # 消费端（VIO / 检测）看到的视图尺寸 = VIO 标定的 cam0.resolution。
+  # camera.width/height 是 V4L2 原始拼接流尺寸，两者不是一回事。
+  view_width: 1920
+  view_height: 1200
+  # VIO 标定配置目录。现在是骨架，等 stereo_imu 标定结果填进这三个 yaml。
+  vio_config_dir: src/vio/config/ar0234_stereo
   use_depth: false
   # 左侧 160 px 数据条内嵌 600 Hz IMU 与曝光时间（30 fps 时为 300 Hz）。
   embedded_imu: true

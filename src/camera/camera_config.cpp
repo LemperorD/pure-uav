@@ -36,6 +36,14 @@ bool loadCaptureConfig(const YAML::Node& root, CaptureConfig& out, std::string& 
         config.height = camera["height"].as<int>();
         config.fps = camera["fps"].as<int>();
         config.use_depth = camera["use_depth"].as<bool>();
+        const std::string backend = camera["backend"] ? camera["backend"].as<std::string>() : "orbbec";
+        // UVC 后端：width/height 是 V4L2 原始拼接流尺寸（4000x1200），
+        // 消费端（VIO/检测）拿到的是裁剪后的视图尺寸，用 view_width/view_height 表达。
+        // 视图尺寸必须等于 VIO 标定链里 cam0.resolution。
+        if (camera["view_width"] && camera["view_height"]) {
+            config.width = camera["view_width"].as<int>();
+            config.height = camera["view_height"].as<int>();
+        }
         if (config.width < 320 || config.width > 4096 || config.height < 240 || config.height > 2160 || config.fps < 1 || config.fps > 120) {
             return fail("camera resolution/fps out of range");
         }
@@ -54,8 +62,12 @@ bool loadCaptureConfig(const YAML::Node& root, CaptureConfig& out, std::string& 
         if (chain.empty()) return fail("missing relative_config_imucam in " + estimator_path);
         config.vio_config_dir = dir.string();
         config.color_calibration_path = (dir / chain).string();
-        std::string why;
-        if (!loadRangeColorCalibration(config.color_calibration_path, config.width, config.height, config.color, &why)) return fail(why);
+        // 深度测距标定只对带原生深度的后端有意义；UVC 双目靠视差测距，
+        // 且标定链里 cam0 可能是未填的占位值，这里不能强行解析。
+        if (backend != "uvc" && config.use_depth) {
+            std::string why;
+            if (!loadRangeColorCalibration(config.color_calibration_path, config.width, config.height, config.color, &why)) return fail(why);
+        }
 
         out = std::move(config);
         error.clear();

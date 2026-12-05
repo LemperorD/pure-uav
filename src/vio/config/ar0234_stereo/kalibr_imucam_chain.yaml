@@ -1,0 +1,46 @@
+%YAML:1.0
+---
+#=====================================================================================
+# AR0234 双目（1920x1200/目）+ 内置 ICM-42688-P IMU 的标定链（骨架）
+#
+# 【全部 TODO 必须用 calibration_for_vio/stereo_imu 的结果替换】
+#   来源：stereo_imu/pipelines/export_openvins.py 导出的 kalibr_imucam_chain.yaml
+#   约定：p_C = T_cam_imu @ p_I，即 OpenVINS 的 T_imu_cam = inv(T_cam_imu)
+#         T_c1_c0 是 cam0 坐标到 cam1 坐标的变换（p_C1 = T_c1_c0 @ p_C0）
+#
+# 分辨率必须与 camera-uvc.yaml 的 view_width/view_height 一致（1920x1200），
+# 否则 ShmCameraSource 启动时会拒绝。
+#=====================================================================================
+cam0:
+  camera_model: pinhole
+  # TODO: 双目内参标定结果（calib_stereo 只取 cam0 的 K/D；126° 镜头通常是 pinhole-equi）
+  intrinsics: [0.0, 0.0, 0.0, 0.0]      # [fx, fy, cx, cy]
+  distortion_model: radtan             # 或 equidistant（鱼眼/大广角）
+  distortion_coeffs: [0.0, 0.0, 0.0, 0.0]
+  resolution: [1920, 1200]
+  rostopic: /cam0/image_raw
+  # TODO: 双目-IMU 联合标定给出的固定时移（t_imu = t_cam + timeshift）
+  timeshift_cam_imu: 0.0
+  # TODO: T_imu_cam0（4x4，OpenVINS 约定：把 IMU 系坐标变到 cam0 系再取逆）
+  T_imu_cam:
+    - [1.0, 0.0, 0.0, 0.0]
+    - [0.0, 1.0, 0.0, 0.0]
+    - [0.0, 0.0, 1.0, 0.0]
+    - [0.0, 0.0, 0.0, 1.0]
+  cam_overlaps: [1]
+
+cam1:
+  camera_model: pinhole
+  # TODO: cam1 内参/畸变
+  intrinsics: [0.0, 0.0, 0.0, 0.0]
+  distortion_model: radtan
+  distortion_coeffs: [0.0, 0.0, 0.0, 0.0]
+  resolution: [1920, 1200]
+  rostopic: /cam1/image_raw
+  # TODO: 双目相对外参 T_cn_cnm1 = T_c1_c0（cam0 → cam1）
+  T_cn_cnm1:
+    - [1.0, 0.0, 0.0, 0.0]
+    - [0.0, 1.0, 0.0, 0.0]
+    - [0.0, 0.0, 1.0, 0.0]
+    - [0.0, 0.0, 0.0, 1.0]
+  cam_overlaps: [0]
