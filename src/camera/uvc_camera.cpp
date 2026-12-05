@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -20,6 +21,8 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#include "embedded_imu.hpp"
 
 namespace pure_uav {
 namespace {
@@ -60,7 +63,7 @@ int64_t bufferTimestampUs(const v4l2_buffer& buffer) noexcept {
 }
 
 cv::Rect selectedRect(const UvcCamera::Config& cfg) {
-    if (cfg.view == UvcView::left) {
+    if (cfg.view == UvcView::left || cfg.view == UvcView::stereo) {
         return cfg.left_rect;
     }
     if (cfg.view == UvcView::right) {
@@ -149,6 +152,10 @@ bool parseUvcView(const std::string& text, UvcView* out) noexcept {
         *out = UvcView::stitched;
         return true;
     }
+    if (text == "stereo") {
+        *out = UvcView::stereo;
+        return true;
+    }
     return false;
 }
 
@@ -160,6 +167,8 @@ const char* uvcViewName(UvcView view) noexcept {
             return "right";
         case UvcView::stitched:
             return "stitched";
+        case UvcView::stereo:
+            return "stereo";
     }
     return "unknown";
 }
@@ -204,6 +213,12 @@ bool UvcCamera::validateConfig(const Config& cfg, std::string* error) {
     if (!validRect(output, cfg.width, cfg.height)) {
         return fail(error, "UVC selected view rectangle is outside the source frame");
     }
+    if (cfg.view == UvcView::stereo && !validRect(cfg.right_rect, cfg.width, cfg.height)) {
+        return fail(error, "UVC stereo right rectangle is outside the source frame");
+    }
+    if (cfg.embedded_imu && (cfg.strip_width < 160 || cfg.strip_width % 8 != 0 || cfg.strip_width > cfg.width)) {
+        return fail(error, "UVC embedded_imu strip_width must be a multiple of 8 and >= 160");
+    }
     if (error != nullptr) {
         error->clear();
     }
@@ -236,15 +251,36 @@ bool UvcCamera::convertFrame(const Config& cfg, const cv::Mat& source, uint64_t 
             return fail(error, "UVC decoded frame does not match the requested source mode");
         }
 
-        const cv::Mat view = cfg.view == UvcView::stitched ? decoded : decoded(selectedRect(cfg));
+        cv::Mat gray_full;
+        cv::cvtColor(decoded, gray_full, cv::COLOR_BGR2GRAY);
+
         CameraFrames converted;
-        cv::cvtColor(view, converted.gray, cv::COLOR_BGR2GRAY);
-        if (cfg.view == UvcView::stitched && cfg.pixel_format == ColorEncoding::jpeg) {
-            converted.color_encoded = source;
-            converted.encoding = ColorEncoding::jpeg;
-        } else {
-            converted.color_encoded = view.isContinuous() ? view : view.clone();
+        if (cfg.view == UvcView::stereo) {
+            converted.gray = gray_full(cfg.left_rect).clone();
+            converted.gray_right = gray_full(cfg.right_rect).clone();
+            converted.color_encoded = decoded(cfg.left_rect).clone();
             converted.encoding = ColorEncoding::bgr;
+        } else {
+            const cv::Mat view = cfg.view == UvcView::stitched ? decoded : decoded(selectedRect(cfg));
+            cv::cvtColor(view, converted.gray, cv::COLOR_BGR2GRAY);
+            if (cfg.view == UvcView::stitched && cfg.pixel_format == ColorEncoding::jpeg) {
+                converted.color_encoded = source;
+                converted.encoding = ColorEncoding::jpeg;
+            } else {
+                converted.color_encoded = view.isContinuous() ? view : view.clone();
+                converted.encoding = ColorEncoding::bgr;
+            }
+        }
+        if (cfg.embedded_imu) {
+            EmbeddedImuFrame strip;
+            std::string strip_error;
+            if (decodeEmbeddedImuStrip(gray_full, cfg.strip_width, strip, &strip_error)) {
+                converted.imu = std::move(strip.samples);
+                const uint32_t exposure_us = strip.t_eoe_us - strip.t_soe_us;
+                // 这里保留 32 位原始值，采集线程按同一回绕规则展开为 64 位。
+                converted.exposure_mid_us = static_cast<int64_t>(strip.t_soe_us) + static_cast<int64_t>(exposure_us / 2U);
+            }
+            // 条码解不出时只丢 IMU，不阻塞出图；采集线程统计失败次数。
         }
         converted.width = converted.gray.cols;
         converted.height = converted.gray.rows;
@@ -400,6 +436,10 @@ struct UvcCamera::Impl {
         uint64_t next_seq = 1;
         int warmup_remaining = config.warmup_frames;
         int timeout_count = 0;
+        // 内嵌 IMU 的 32 位微秒时钟回绕展开（约 71.6 min 一圈）与跨帧去重。
+        uint64_t imu_wrap = 0;
+        int64_t imu_last_us = -1;
+        uint64_t imu_missing_frames = 0;
         while (!stop_requested.load(std::memory_order_acquire)) {
             pollfd descriptor{};
             descriptor.fd = fd;
@@ -470,6 +510,41 @@ struct UvcCamera::Impl {
                     std::string conversion_error;
                     if (!convertFrame(config, source, next_seq, host_ns, bufferTimestampUs(buffer), frames, &conversion_error)) {
                         throw std::runtime_error(conversion_error);
+                    }
+                    if (config.embedded_imu) {
+                        if (frames.imu.empty()) {
+                            ++imu_missing_frames;
+                            if (imu_missing_frames % 100U == 1U) {
+                                std::fprintf(stderr, "[uvc_camera] 内嵌 IMU 条码解码失败（累计 %llu 帧）\n", static_cast<unsigned long long>(imu_missing_frames));
+                            }
+                        } else {
+                            std::vector<ImuSample> filtered;
+                            filtered.reserve(frames.imu.size());
+                            for (ImuSample sample : frames.imu) {
+                                uint64_t timestamp = imu_wrap + static_cast<uint32_t>(sample.device_us);
+                                if (imu_last_us >= 0 && static_cast<int64_t>(timestamp) + (1LL << 31) < imu_last_us) {
+                                    imu_wrap += 1ULL << 32;
+                                    timestamp += 1ULL << 32;
+                                }
+                                if (imu_last_us >= 0 && static_cast<int64_t>(timestamp) <= imu_last_us) {
+                                    continue;  // 相邻帧重叠的那一个采样点
+                                }
+                                imu_last_us = static_cast<int64_t>(timestamp);
+                                sample.device_us = imu_last_us;
+                                filtered.push_back(sample);
+                            }
+                            frames.imu = std::move(filtered);
+                            if (frames.exposure_mid_us > 0 && imu_last_us >= 0) {
+                                int64_t mid = (frames.exposure_mid_us & 0xFFFFFFFFLL) + ((imu_last_us >> 32) << 32);
+                                while (mid < imu_last_us - (1LL << 31)) {
+                                    mid += 1LL << 32;
+                                }
+                                while (mid > imu_last_us + (1LL << 31)) {
+                                    mid -= 1LL << 32;
+                                }
+                                frames.exposure_mid_us = mid;
+                            }
+                        }
                     }
                     callback(frames);
                     ++next_seq;

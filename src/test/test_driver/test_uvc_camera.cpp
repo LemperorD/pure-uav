@@ -1,5 +1,7 @@
 #include <unistd.h>
 
+#include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -10,6 +12,7 @@
 #include <vector>
 
 #include "camera_shm.hpp"
+#include "embedded_imu.hpp"
 #include "uvc_camera.hpp"
 
 namespace {
@@ -169,6 +172,77 @@ cv::Mat decodeServerColor(const FrameMeta& meta, const std::vector<uint8_t>& pay
     return bgr;
 }
 
+void testStereoView() {
+    UvcCamera::Config cfg = testConfig();
+    cfg.view = UvcView::stereo;
+    CameraFrames frames;
+    std::string error;
+    std::vector<uint8_t> jpeg;
+    check(cv::imencode(".jpg", syntheticSource(), jpeg), "synthetic JPEG encoding failed");
+    const cv::Mat packet(1, static_cast<int>(jpeg.size()), CV_8UC1, const_cast<uint8_t*>(jpeg.data()));
+    check(UvcCamera::convertFrame(cfg, packet, 3, 111, 222, frames, &error), error.c_str());
+    check(frames.gray.type() == CV_8UC1 && frames.gray.cols == cfg.left_rect.width && frames.gray.rows == cfg.left_rect.height, "stereo left gray geometry changed");
+    check(frames.gray_right.type() == CV_8UC1 && frames.gray_right.cols == cfg.right_rect.width && frames.gray_right.rows == cfg.right_rect.height, "stereo right gray geometry changed");
+    check(frames.color_encoded.type() == CV_8UC3 && frames.color_encoded.cols == cfg.left_rect.width, "stereo color view changed");
+    check(frames.encoding == ColorEncoding::bgr && frames.width == cfg.left_rect.width && frames.height == cfg.left_rect.height, "stereo frame metadata changed");
+    const int left_luma = frames.gray.at<uint8_t>(2, 2);
+    const int right_luma = frames.gray_right.at<uint8_t>(2, 2);
+    check(right_luma > left_luma + 20, "stereo right eye selected the wrong pixels");
+}
+
+void setStripBlock(cv::Mat& gray, int column, int row, bool bright) {
+    gray(cv::Rect(column * 8 + 2, row * 8 + 2, 4, 4)).setTo(bright ? 255 : 0);
+}
+
+void putBe16(std::array<uint8_t, 192>& payload, int offset, uint16_t value) {
+    payload[static_cast<size_t>(offset)] = static_cast<uint8_t>(value >> 8);
+    payload[static_cast<size_t>(offset) + 1U] = static_cast<uint8_t>(value & 0xFFU);
+}
+
+void putBe32(std::array<uint8_t, 192>& payload, int offset, uint32_t value) {
+    payload[static_cast<size_t>(offset)] = static_cast<uint8_t>(value >> 24);
+    payload[static_cast<size_t>(offset) + 1U] = static_cast<uint8_t>((value >> 16) & 0xFFU);
+    payload[static_cast<size_t>(offset) + 2U] = static_cast<uint8_t>((value >> 8) & 0xFFU);
+    payload[static_cast<size_t>(offset) + 3U] = static_cast<uint8_t>(value & 0xFFU);
+}
+
+void testEmbeddedImu() {
+    cv::Mat gray(768, 160, CV_8UC1, cv::Scalar(0));
+    std::array<uint8_t, 192> payload{};
+    const uint32_t t_soe = 1000000U;
+    const uint32_t t_eoe = 1001293U;
+    putBe16(payload, 0, 0x101BU);
+    putBe32(payload, 8, t_soe);
+    putBe32(payload, 12, t_eoe);
+    for (int index = 0; index < 11; ++index) {
+        const int base = 16 + index * 16;
+        putBe32(payload, base, t_soe + static_cast<uint32_t>(index) * 1664U);
+        putBe16(payload, base + 8, static_cast<uint16_t>(8192));  // az = 1 g
+        putBe16(payload, base + 14, static_cast<uint16_t>(33));   // gz ≈ 1.007 dps
+    }
+    for (int row = 0; row < 96; ++row) {
+        setStripBlock(gray, 0, row, true);
+        setStripBlock(gray, 1, row, true);
+        setStripBlock(gray, 18, row, true);
+        setStripBlock(gray, 19, row, true);
+        const uint8_t byte0 = payload[static_cast<size_t>(row) * 2U];
+        const uint8_t byte1 = payload[static_cast<size_t>(row) * 2U + 1U];
+        for (int bit = 0; bit < 8; ++bit) {
+            setStripBlock(gray, 2 + bit, row, ((byte0 >> bit) & 1U) != 0U);
+            setStripBlock(gray, 10 + bit, row, ((byte1 >> bit) & 1U) != 0U);
+        }
+    }
+
+    EmbeddedImuFrame frame;
+    std::string error;
+    check(decodeEmbeddedImuStrip(gray, 160, frame, &error), error.c_str());
+    check(frame.valid && frame.samples.size() == 11, "embedded IMU sample count changed");
+    check(frame.t_soe_us == t_soe && frame.t_eoe_us == t_eoe, "embedded IMU exposure timestamps changed");
+    check(frame.samples[0].device_us == static_cast<int64_t>(t_soe), "embedded IMU first timestamp changed");
+    check(std::fabs(frame.samples[0].az - 9.80665F) < 0.02F, "embedded IMU accel scale is wrong");
+    check(std::fabs(frame.samples[0].gz - 0.0174F) < 0.001F, "embedded IMU gyro scale is wrong");
+}
+
 void checkServer(const std::string& output_prefix) {
     ShmChannelReader vio;
     ShmChannelReader color;
@@ -206,8 +280,10 @@ int main(int argc, char** argv) {
         if (argc == 1) {
             testMjpgViews();
             testYuyvPadding();
+            testStereoView();
+            testEmbeddedImu();
             testValidation();
-            std::puts("PASS: UVC MJPG/YUYV conversion, left/right/stitched views, padding and validation");
+            std::puts("PASS: UVC MJPG/YUYV conversion, left/right/stitched/stereo views, embedded IMU strip, padding and validation");
             return 0;
         }
         if (std::string(argv[1]) == "--server" && argc <= 3) {

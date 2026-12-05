@@ -9,7 +9,7 @@ find_package(OpenCV 4 REQUIRED)
 find_package(Threads REQUIRED)
 find_package(yaml-cpp REQUIRED)
 
-add_library(uvc_camera STATIC uvc_camera.cpp)
+add_library(uvc_camera STATIC uvc_camera.cpp embedded_imu.cpp)
 target_include_directories(
   uvc_camera PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src/common
                     ${OpenCV_INCLUDE_DIRS}

@@ -13,9 +13,9 @@
 
 namespace pure_uav {
 
-enum class UvcView { left, right, stitched };
+enum class UvcView { left, right, stitched, stereo };
 
-/// 解析配置中的 left/right/stitched 视图名。
+/// 解析配置中的 left/right/stitched/stereo 视图名。
 bool parseUvcView(const std::string& text, UvcView* out) noexcept;
 /// 返回视图对应的配置名。
 const char* uvcViewName(UvcView view) noexcept;
@@ -34,6 +34,10 @@ class UvcCamera {
         cv::Rect left_rect{160, 0, 1920, 1200};
         cv::Rect right_rect{2080, 0, 1920, 1200};
         int warmup_frames = 0;
+
+        // 左侧数据条内嵌 IMU：开启后每帧解出 11 组 IMU 与曝光时间，填入 CameraFrames::imu。
+        bool embedded_imu = false;
+        int strip_width = 160;  // 数据条宽度，标准 160（20 个 8 px 块）
 
         // 未配置的控件保持设备当前值；显式配置后必须写回校验成功。
         std::optional<bool> auto_exposure;

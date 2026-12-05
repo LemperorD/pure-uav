@@ -157,9 +157,11 @@ bool loadConfig(const YAML::Node& root, ServerConfig& out, std::string& error) {
             std::string view = "left";
             read(cam, "output", view);
             if (!pure_uav::parseUvcView(view, &out.uvc.view)) {
-                error = "config/camera.yaml: camera.output must be left, right or stitched";
+                error = "config/camera.yaml: camera.output must be left, right, stitched or stereo";
                 return false;
             }
+            read(cam, "embedded_imu", out.uvc.embedded_imu);
+            read(cam, "strip_width", out.uvc.strip_width);
             readRect(cam, "left_crop", out.uvc.left_rect);
             readRect(cam, "right_crop", out.uvc.right_rect);
             readOptional(cam, "auto_exposure", out.uvc.auto_exposure);
