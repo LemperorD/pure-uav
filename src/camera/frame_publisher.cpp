@@ -42,7 +42,7 @@ void FramePublisher::activate(const StreamMeta& meta) noexcept {
     color_.markReady();
 }
 
-void FramePublisher::publish(const OrbbecCamera::CameraFrames& frames) noexcept {
+void FramePublisher::publish(const CameraFrames& frames) noexcept {
     if (!active_.load(std::memory_order_acquire)) {
         return;
     }

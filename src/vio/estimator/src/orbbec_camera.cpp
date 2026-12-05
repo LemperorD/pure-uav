@@ -328,8 +328,12 @@ bool OrbbecCamera::startWithFrames(const Config& cfg, FramesCallback callback, s
                     try {
                         impl->T_color_to_depth = dprofile->getExtrinsicTo(profile);
                         auto& range = impl->range_calibration;
-                        for (int i = 0; i < 9; ++i) range.R_depth_to_color.val[i] = impl->T_color_to_depth.rot[i];
-                        for (int i = 0; i < 3; ++i) range.t_depth_to_color_m[i] = impl->T_color_to_depth.trans[i] * 1e-3;
+                        for (int i = 0; i < 9; ++i) {
+                            range.R_depth_to_color.val[i] = impl->T_color_to_depth.rot[i];
+                        }
+                        for (int i = 0; i < 3; ++i) {
+                            range.t_depth_to_color_m[i] = impl->T_color_to_depth.trans[i] * 1e-3;
+                        }
                         impl->range_extrinsics_valid = true;
                         std::printf("[Orbbec] 深度→彩色 平移: [%.2f %.2f %.2f] mm\n", impl->T_color_to_depth.trans[0], impl->T_color_to_depth.trans[1], impl->T_color_to_depth.trans[2]);
                     } catch (const ob::Error&) {
@@ -1024,7 +1028,9 @@ OrbbecCamera::DepthInfo OrbbecCamera::depthInfo() const {
 }
 
 DepthRangeCalibration OrbbecCamera::rangeCalibration() const {
-    if (!impl_ || !impl_->range_extrinsics_valid || !impl_->range_calibration.valid()) return {};
+    if (!impl_ || !impl_->range_extrinsics_valid || !impl_->range_calibration.valid()) {
+        return {};
+    }
     return impl_->range_calibration;
 }
 

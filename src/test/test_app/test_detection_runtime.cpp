@@ -228,14 +228,30 @@ int main() {
         for (int scenario = 0; scenario < 8; ++scenario) {
             pause();
             auto rgbd = makeFrame(static_cast<uint64_t>(scenario + 1));
-            if (scenario == 0) rgbd.depth_mm.release();
-            if (scenario == 1) rgbd.depth_device_us = 0;
-            if (scenario == 2) rgbd.depth_device_us = rgbd.device_us + 60000;
-            if (scenario == 3) rgbd.depth_device_us = -1;
-            if (scenario == 4) rgbd.depth_mm = cv::Mat::zeros(16, 16, CV_16UC1);
-            if (scenario == 5) rgbd.depth_mm = cv::Mat(16, 16, CV_16UC1, cv::Scalar(65535));
-            if (scenario == 6) rgbd.depth_mm = cv::Mat(15, 16, CV_16UC1, cv::Scalar(2000));
-            if (scenario == 7) rgbd.depth_mm = cv::Mat(16, 16, CV_32FC1, cv::Scalar(2));
+            if (scenario == 0) {
+                rgbd.depth_mm.release();
+            }
+            if (scenario == 1) {
+                rgbd.depth_device_us = 0;
+            }
+            if (scenario == 2) {
+                rgbd.depth_device_us = rgbd.device_us + 60000;
+            }
+            if (scenario == 3) {
+                rgbd.depth_device_us = -1;
+            }
+            if (scenario == 4) {
+                rgbd.depth_mm = cv::Mat::zeros(16, 16, CV_16UC1);
+            }
+            if (scenario == 5) {
+                rgbd.depth_mm = cv::Mat(16, 16, CV_16UC1, cv::Scalar(65535));
+            }
+            if (scenario == 6) {
+                rgbd.depth_mm = cv::Mat(15, 16, CV_16UC1, cv::Scalar(2000));
+            }
+            if (scenario == 7) {
+                rgbd.depth_mm = cv::Mat(16, 16, CV_32FC1, cv::Scalar(2));
+            }
             check(runtime.submit(rgbd), "invalid depth prevented color submission");
             waitFor([&] { return runtime.latest(target, nowNs()) && target.result.seq == rgbd.seq; }, "invalid depth result missing");
             check(target.result.present && !target.result.has_range && target.result.range_m == 0, "bad depth retained range or removed detection");

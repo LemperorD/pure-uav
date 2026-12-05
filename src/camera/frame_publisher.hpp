@@ -10,7 +10,7 @@
 #include <string>
 
 #include "camera_shm.hpp"
-#include "orbbec_camera.hpp"
+#include "color_frame.hpp"
 
 namespace pure_uav::camera {
 
@@ -44,7 +44,7 @@ class FramePublisher {
     void activate(const StreamMeta& meta) noexcept;
 
     /// 采集回调内同步调用：只做 memcpy + 原子操作，禁止推理/日志/阻塞。
-    void publish(const OrbbecCamera::CameraFrames& frames) noexcept;
+    void publish(const CameraFrames& frames) noexcept;
 
     void setSession(uint64_t session, uint64_t generation) noexcept;
     void markClosing() noexcept;

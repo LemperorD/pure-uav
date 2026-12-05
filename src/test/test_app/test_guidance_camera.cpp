@@ -12,7 +12,9 @@
 
 namespace {
 void check(bool ok, const char* message) {
-    if (!ok) throw std::runtime_error(message);
+    if (!ok) {
+        throw std::runtime_error(message);
+    }
 }
 struct Fixture {
     std::string path = "/tmp/pure_uav_guidance_camera_" + std::to_string(getpid()) + ".yaml";

@@ -1,0 +1,27 @@
+camera:
+  backend: uvc
+  device: /dev/video4
+  width: 4000
+  height: 1200
+  fps: 60
+  pixel_format: mjpg
+  # left/right 输出 1920x1200；stitched 输出原始 4000x1200 MJPG。
+  output: left
+  left_crop: [160, 0, 1920, 1200]
+  right_crop: [2080, 0, 1920, 1200]
+  use_depth: false
+  auto_exposure: true
+  warmup_frames: 5
+
+channels:
+  vio_name: /pure_uav_camera_vio
+  color_name: /pure_uav_camera_color
+  slots: 3
+  vio_slot_bytes: 8388608
+  # left/right 使用连续 BGR（1920x1200x3）；stitched 保留原始 MJPG。
+  color_slot_bytes: 8388608
+  color_max_hz: 10
+  ready_timeout_ms: 5000
+
+runtime:
+  status_period_s: 1.0

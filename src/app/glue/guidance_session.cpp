@@ -29,7 +29,7 @@ bool checkKeys(const YAML::Node& node, std::initializer_list<const char*> allowe
             error = std::string(section) + " 存在非字符串键";
             return false;
         }
-        const std::string key = item.first.as<std::string>();
+        const auto key = item.first.as<std::string>();
         bool known = false;
         for (const char* name : allowed) {
             if (key == name) {
@@ -269,7 +269,9 @@ CameraLoadResult GuidanceSession::Impl::initCamera(const std::string& path, std:
 
         params.loop.cam.width = camera.width;
         params.loop.cam.height = camera.height;
-        for (int i = 0; i < 5; ++i) params.loop.cam.distortion[i] = camera.distortion[i];
+        for (int i = 0; i < 5; ++i) {
+            params.loop.cam.distortion[i] = camera.distortion[i];
+        }
         params.loop.cam.fx = camera.fx;
         params.loop.cam.fy = camera.fy;
         params.loop.cam.cx = camera.cx;
