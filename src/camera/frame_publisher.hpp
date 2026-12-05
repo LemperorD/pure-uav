@@ -25,6 +25,7 @@ struct PublisherConfig {
 
 struct PublisherStats {
     uint64_t vio_frames = 0;
+    uint64_t imu_frames = 0;  // 带相机内置 IMU 的帧数（诊断用）
     uint64_t color_frames = 0;
     uint64_t color_rate_limited = 0;
     uint64_t dropped = 0;
@@ -59,6 +60,7 @@ class FramePublisher {
     ShmChannelWriter color_;
     std::atomic<bool> active_{false};
     std::atomic<uint64_t> vio_frames_{0};
+    std::atomic<uint64_t> imu_frames_{0};
     std::atomic<uint64_t> color_frames_{0};
     std::atomic<uint64_t> color_rate_limited_{0};
     std::atomic<uint64_t> dropped_{0};

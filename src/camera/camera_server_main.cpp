@@ -332,7 +332,8 @@ int runCameraService(Camera& camera, const typename Camera::Config& camera_cfg, 
         if (now - last_status >= period) {
             last_status = now;
             const auto stats = publisher.stats();
-            std::fprintf(stderr, "[camera_server] vio=%llu color=%llu limited=%llu dropped=%llu shm_dropped=%llu\n", static_cast<unsigned long long>(stats.vio_frames), static_cast<unsigned long long>(stats.color_frames), static_cast<unsigned long long>(stats.color_rate_limited),
+            std::fprintf(stderr, "[camera_server] vio=%llu imu=%llu color=%llu limited=%llu dropped=%llu shm_dropped=%llu\n", static_cast<unsigned long long>(stats.vio_frames),
+                         static_cast<unsigned long long>(stats.imu_frames), static_cast<unsigned long long>(stats.color_frames), static_cast<unsigned long long>(stats.color_rate_limited),
                          static_cast<unsigned long long>(stats.dropped), static_cast<unsigned long long>(publisher.channelDropped()));
         }
     }

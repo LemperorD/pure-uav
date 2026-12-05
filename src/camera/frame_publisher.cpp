@@ -98,6 +98,9 @@ void FramePublisher::publish(const CameraFrames& frames) noexcept {
             dropped_.fetch_add(1, std::memory_order_relaxed);
         } else {
             vio_frames_.fetch_add(1, std::memory_order_relaxed);
+            if (imu_bytes != 0) {
+                imu_frames_.fetch_add(1, std::memory_order_relaxed);
+            }
         }
 
         // 彩色通道按 max_hz 限频：只复制被选中的编码字节，通常 MJPG 无需先解成 BGR。
@@ -151,6 +154,7 @@ bool FramePublisher::active() const noexcept {
 PublisherStats FramePublisher::stats() const noexcept {
     PublisherStats out;
     out.vio_frames = vio_frames_.load(std::memory_order_relaxed);
+    out.imu_frames = imu_frames_.load(std::memory_order_relaxed);
     out.color_frames = color_frames_.load(std::memory_order_relaxed);
     out.color_rate_limited = color_rate_limited_.load(std::memory_order_relaxed);
     out.dropped = dropped_.load(std::memory_order_relaxed);
