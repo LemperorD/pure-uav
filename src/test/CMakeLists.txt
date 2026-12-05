@@ -1,7 +1,16 @@
 set(TEST_OUTPUT_DIR ${CMAKE_SOURCE_DIR}/bin/test)
 
+find_package(Threads REQUIRED)
+
 add_executable(shm_write test_common/sw.cpp)
 add_executable(shm_read test_common/sr.cpp)
+# shm_open/shm_unlink 在 glibc < 2.34（Debian 11 / Ubuntu 20.04）里位于 librt，必须显式链接；
+# glibc 2.34+ 已并入 libc，多链 -lrt 也无害（librt 只剩空壳）。与 src/common/CMakeLists.txt
+# 里 pure_camera_ipc 的处理方式保持一致。
+if(UNIX AND NOT APPLE)
+  target_link_libraries(shm_write PRIVATE rt)
+  target_link_libraries(shm_read PRIVATE rt)
+endif()
 
 add_executable(test_camera test_driver/test_camera.cpp)
 target_include_directories(
@@ -149,7 +158,10 @@ set_tests_properties(
 
 add_executable(test_camera_shm test_app/test_camera_shm.cpp)
 target_include_directories(test_camera_shm PRIVATE ${OpenCV_INCLUDE_DIRS})
-target_link_libraries(test_camera_shm PRIVATE pure_camera_ipc ${OpenCV_LIBS})
+# 用例里起 std::thread；glibc < 2.34 必须显式链 pthread（2.34+ 已并入 libc）。
+target_link_libraries(
+  test_camera_shm PRIVATE pure_camera_ipc ${OpenCV_LIBS} Threads::Threads
+)
 set_target_properties(
   test_camera_shm PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${TEST_OUTPUT_DIR}
 )
