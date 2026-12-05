@@ -87,6 +87,7 @@ void VioRuntime::Impl::run() noexcept {
         VioEstimator estimator(options);
         if (!estimator.ok()) throw std::runtime_error(estimator.error());
         clock.reset();
+        const bool camera_imu = frames.cameraImu();
         ImuTimestampFilter filter;
         std::optional<VioFrame> pending;
         uint64_t mapped_us = 0, last_raw_us = 0, last_fed_us = 0, first_fed_us = 0, last_pose_us = 0;
@@ -184,6 +185,10 @@ void VioRuntime::Impl::run() noexcept {
                 }
                 last_raw_us = item.imu.timestamp_us;
                 updateRate(item.imu.timestamp_us);
+                if (camera_imu) {
+                    // 相机内置 IMU 才是估计器输入；飞控 IMU 只用来建时钟映射与 ZUPT 解锁状态。
+                    continue;
+                }
                 ImuSample sample = item.imu;
                 // Never reconstruct the grid from the requested rate. Wait until
                 // the source timestamps provide an actual rate measurement.
@@ -234,7 +239,7 @@ void VioRuntime::Impl::run() noexcept {
                     // Frames captured during stream warmup have no IMU history.
                     pending.reset();
                     ++st.frames_dropped;
-                } else if (!imuCoversImage(last_fed_us, mapped_us, estimator.cameraTimeOffsetSec())) {
+                } else if (!camera_imu && !imuCoversImage(last_fed_us, mapped_us, estimator.cameraTimeOffsetSec())) {
                     if (waited > 100000000LL) {
                         pending.reset();
                         ++st.frames_dropped;
@@ -262,8 +267,31 @@ void VioRuntime::Impl::run() noexcept {
                                 ++st.depth_frames_rejected;
                         } else if (options.use_depth_init)
                             ++st.depth_frames_rejected;
+                        if (camera_imu && pending->exposure_mid_us > 0) {
+                            // 相机 IMU 与曝光同源：按"曝光中点 -> 图像 FCU 时间"的偏移映射到同一时基。
+                            const int64_t offset_fcu = static_cast<int64_t>(mapped_us) - pending->exposure_mid_us;
+                            for (const auto& camera_sample : pending->imu) {
+                                const int64_t fcu_signed = offset_fcu + camera_sample.device_us;
+                                if (fcu_signed <= 0) continue;
+                                const uint64_t fcu = static_cast<uint64_t>(fcu_signed);
+                                if (fcu <= last_fed_us) continue;
+                                ImuSample sample;
+                                sample.timestamp_us = fcu;
+                                sample.gx = camera_sample.gx;
+                                sample.gy = camera_sample.gy;
+                                sample.gz = camera_sample.gz;
+                                sample.ax = camera_sample.ax;
+                                sample.ay = camera_sample.ay;
+                                sample.az = camera_sample.az;
+                                if (!clock.fcuToUnixUs(sample.timestamp_us, sample.timestamp_us)) continue;
+                                estimator.feedImu(sample);
+                                last_fed_us = fcu;
+                                if (first_fed_us == 0) first_fed_us = fcu;
+                            }
+                        }
                         const int64_t image_host_ns = pending->host_ns;
-                        const bool fed = estimator.feedImage(pending->gray, image_unix_us);
+                        const bool fed = pending->gray_right.empty() ? estimator.feedImage(pending->gray, image_unix_us)
+                                                                     : estimator.feedStereo(pending->gray, pending->gray_right, image_unix_us);
                         pending.reset();
                         if (fed)
                             ++st.frames_fed;

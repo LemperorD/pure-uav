@@ -104,6 +104,9 @@ class VioEstimator {
     // 返回 true 表示处理成功（不代表已经初始化）。
     bool feedImage(const cv::Mat& gray, uint64_t timestamp_us);
 
+    /// 喂一帧双目（左右目同一时间戳、同尺寸）。右目为空时退化为单目。
+    bool feedStereo(const cv::Mat& left, const cv::Mat& right, uint64_t timestamp_us);
+
     /// 【2026-10-21】喂一帧深度（毫米，深度相机坐标）。必须紧邻 feedImage 之前调用。
     /// 只在 Options::use_depth_init 打开时生效。
     void setDepthImage(const cv::Mat& depth_mm, uint64_t timestamp_us, double fx, double fy, double cx, double cy, const double R_c2d[9] = nullptr, const double t_c2d_m[3] = nullptr);
@@ -211,6 +214,8 @@ class VioEstimator {
     double recentDepthErrMedianPx(double now_s);
 
   private:
+    bool feedFrames(const std::vector<cv::Mat>& images, uint64_t timestamp_us);
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

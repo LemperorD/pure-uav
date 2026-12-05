@@ -193,7 +193,8 @@ void testLocateConfig() {
     std::string error;
     CHECK(pure_uav::detection::loadDetectorConfig(path, config, error));
     CHECK(config.imgsz == 640);
-    CHECK(config.max_hz == 10);
+    // camera 分支把随仓库发布的检测限频调到了 30 Hz（见 config/detector-rt.yaml）。
+    CHECK(config.max_hz == 30);
 }
 
 }  // namespace

@@ -382,6 +382,23 @@ bool init_still_likely(const std::deque<double>& acc_hist, const std::deque<doub
 }  // namespace
 
 bool VioEstimator::feedImage(const cv::Mat& gray, uint64_t timestamp_us) {
+    return feedFrames(std::vector<cv::Mat>{gray}, timestamp_us);
+}
+
+bool VioEstimator::feedStereo(const cv::Mat& left, const cv::Mat& right, uint64_t timestamp_us) {
+    if (right.empty()) {
+        return feedImage(left, timestamp_us);
+    }
+    if (left.rows != right.rows || left.cols != right.cols) {
+        return false;
+    }
+    return feedFrames(std::vector<cv::Mat>{left, right}, timestamp_us);
+}
+
+bool VioEstimator::feedFrames(const std::vector<cv::Mat>& images, uint64_t timestamp_us) {
+    if (images.empty()) {
+        return false;
+    }
     if (!impl_->ok) {
         return false;
     }
@@ -399,23 +416,34 @@ bool VioEstimator::feedImage(const cv::Mat& gray, uint64_t timestamp_us) {
         impl_->vio->set_init_still(init_still_likely(impl_->acc_norm_hist, impl_->gyr_norm_hist, impl_->opt.init_still_acc_thresh, impl_->opt.init_still_gyro_dps));
     }
 
-    cv::Mat img = gray;
-    if (img.channels() != 1) {
-        cv::cvtColor(img, img, cv::COLOR_BGR2GRAY);
-    }
-    if (img.depth() != CV_8U) {
-        img.convertTo(img, CV_8U);
+    std::vector<cv::Mat> prepared;
+    prepared.reserve(images.size());
+    for (const auto& image : images) {
+        cv::Mat img = image;
+        if (img.channels() != 1) {
+            cv::cvtColor(img, img, cv::COLOR_BGR2GRAY);
+        }
+        if (img.depth() != CV_8U) {
+            img.convertTo(img, CV_8U);
+        }
+        prepared.push_back(img);
     }
 
     ov_core::CameraData cam;
     cam.timestamp = ts;
-    cam.sensor_ids = {0};
-    cam.images = {img};
-    // OpenVINS 要求 masks 与 images 等长；复用同尺寸的全 0 掩膜避免每帧分配 2MB 内存。
-    if (impl_->empty_mask.rows != img.rows || impl_->empty_mask.cols != img.cols || impl_->empty_mask.type() != CV_8UC1) {
-        impl_->empty_mask = cv::Mat::zeros(img.rows, img.cols, CV_8UC1);
+    cam.sensor_ids.clear();
+    cam.images.clear();
+    cam.masks.clear();
+    for (size_t index = 0; index < prepared.size(); ++index) {
+        const cv::Mat& img = prepared[index];
+        cam.sensor_ids.push_back(static_cast<int>(index));
+        cam.images.push_back(img);
+        // OpenVINS 要求 masks 与 images 等长；复用同尺寸的全 0 掩膜避免每帧分配。
+        if (impl_->empty_mask.rows != img.rows || impl_->empty_mask.cols != img.cols || impl_->empty_mask.type() != CV_8UC1) {
+            impl_->empty_mask = cv::Mat::zeros(img.rows, img.cols, CV_8UC1);
+        }
+        cam.masks.push_back(impl_->empty_mask);
     }
-    cam.masks = {impl_->empty_mask};
 
     const int before = impl_->images;
     impl_->vio->feed_measurement_camera(cam);

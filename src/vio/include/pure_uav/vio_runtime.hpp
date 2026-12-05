@@ -43,6 +43,10 @@ class VioFrameSource {
     }
     virtual void discardBefore(int64_t /*host_ns*/) {
     }
+    // 相机自带 IMU（随帧携带）时返回 true：估计器输入改用它，飞控 IMU 只用于时基与解锁状态。
+    virtual bool cameraImu() const {
+        return false;
+    }
 };
 
 class VioImuSource {

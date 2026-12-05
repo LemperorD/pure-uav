@@ -194,6 +194,10 @@ bool ShmCameraSource::pop(VioFrame& out, int timeout_ms) {
     return false;
 }
 
+bool ShmCameraSource::cameraImu() const {
+    return streamMeta().has_imu != 0U;
+}
+
 void ShmCameraSource::discardBefore(int64_t stamp) {
     std::lock_guard<std::mutex> lock(mutex_);
     discard_before_ns_ = std::max(discard_before_ns_, stamp);
