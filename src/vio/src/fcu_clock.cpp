@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <limits>
 #include <vector>
 
@@ -22,9 +23,12 @@ bool subtractChecked(int64_t a, int64_t b, int64_t& result) {
 }  // namespace
 
 void FcuClock::clearLocked() {
-    offsets_.clear();
+    samples_.clear();
     last_host_ns_ = 0;
     estimate_ns_ = 0;
+    slope_ = 1e-3;
+    intercept_us_ = 0;
+    has_slope_ = false;
     has_estimate_ = false;
     since_recompute_ = 0;
     last_imu_us_ = 0;
@@ -48,7 +52,7 @@ FcuClock::AddResult FcuClock::addSample(int64_t host_ns, uint64_t imu_timestamp_
             clearLocked();
             timebase_resets_.fetch_add(1);
             last_imu_us_ = imu_timestamp_us;
-            offsets_.push_back(host_ns - (static_cast<int64_t>(imu_timestamp_us) * 1000));
+            samples_.push_back(Sample{host_ns, imu_timestamp_us});
             last_host_ns_ = host_ns;
             return AddResult::kTimebaseReset;
         }
@@ -59,9 +63,9 @@ FcuClock::AddResult FcuClock::addSample(int64_t host_ns, uint64_t imu_timestamp_
         }
     }
 
-    offsets_.push_back(host_ns - (static_cast<int64_t>(imu_timestamp_us) * 1000));
-    if (offsets_.size() > kMaxSamples) {
-        offsets_.pop_front();
+    samples_.push_back(Sample{host_ns, imu_timestamp_us});
+    if (samples_.size() > kMaxSamples) {
+        samples_.pop_front();
     }
     last_imu_us_ = imu_timestamp_us;
     last_host_ns_ = std::max(last_host_ns_, host_ns);
@@ -73,19 +77,61 @@ FcuClock::AddResult FcuClock::addSample(int64_t host_ns, uint64_t imu_timestamp_
 }
 
 void FcuClock::recomputeLocked() const {
-    if (offsets_.size() < kMinSamples) {
+    if (samples_.size() < kMinSamples) {
         return;
     }
-    std::vector<int64_t> v(offsets_.begin(), offsets_.end());
-    const size_t k = v.size() / 20;  // 5% 分位：抗串口延迟毛刺
-    std::nth_element(v.begin(), v.begin() + k, v.end());
-    estimate_ns_ = v[k];
+    // 退化偏移（5% 分位，抗串口延迟毛刺）：窗口太短或速率拟合失败时使用。
+    std::vector<int64_t> offs;
+    offs.reserve(samples_.size());
+    for (const auto& s : samples_) {
+        offs.push_back(s.host_ns - static_cast<int64_t>(s.imu_us) * 1000);
+    }
+    const size_t k = offs.size() / 20;
+    std::nth_element(offs.begin(), offs.begin() + k, offs.end());
+    estimate_ns_ = offs[k];
     has_estimate_ = true;
+
+    // 速率拟合 fcu_us = slope * host_ns + intercept：
+    // SITL 锁步下 RTF<1 时飞控时钟走得比主机慢，固定偏移会按 (1-RTF) 秒/秒 漂移，
+    // 图像时刻被映射到 IMU 历史之外，imuCoversImage 永不成立，表现为几乎每帧都被丢弃。
+    has_slope_ = false;
+    const int64_t span_ns = samples_.back().host_ns - samples_.front().host_ns;
+    if (span_ns < kMinSpanNs) {
+        return;
+    }
+    const double n = static_cast<double>(samples_.size());
+    const double x0 = static_cast<double>(samples_.front().host_ns);
+    double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+    for (const auto& s : samples_) {
+        const double x = static_cast<double>(s.host_ns) - x0;
+        const double y = static_cast<double>(s.imu_us);
+        sx += x;
+        sy += y;
+        sxx += x * x;
+        sxy += x * y;
+    }
+    const double denom = n * sxx - sx * sx;
+    if (!(denom > 0.0)) {
+        return;
+    }
+    const double a = (n * sxy - sx * sy) / denom;
+    // 合理范围 0.1x..10x 标称（标称 1e-3 µs/ns）；越界说明窗口混进了异常样本。
+    if (!std::isfinite(a) || a < 1e-4 || a > 1e-2) {
+        return;
+    }
+    const double c = (sy - a * sx) / n;  // 相对 x0 的截距
+    const double b = c - a * x0;         // 还原到绝对 host_ns
+    if (!std::isfinite(b)) {
+        return;
+    }
+    slope_ = a;
+    intercept_us_ = b;
+    has_slope_ = true;
 }
 
 bool FcuClock::valid() const {
     std::scoped_lock lk(mtx_);
-    if (!has_estimate_ || offsets_.size() < kMinSamples) {
+    if (!has_estimate_ || samples_.size() < kMinSamples) {
         return false;
     }
     return (steadyNowNs() - last_host_ns_) < kMaxAgeNs;
@@ -97,42 +143,67 @@ bool FcuClock::hostToFcuUs(int64_t host_ns, uint64_t& imu_us) const {
 }
 
 bool FcuClock::hostToFcuUsLocked(int64_t host_ns, uint64_t& imu_us) const {
-    if (!has_estimate_ || offsets_.size() < kMinSamples) {
+    if (!has_estimate_ || samples_.size() < kMinSamples) {
         return false;
     }
     if ((steadyNowNs() - last_host_ns_) >= kMaxAgeNs) {
         return false;
     }
-    int64_t ns = 0;
-    if (host_ns < 0 || !subtractChecked(host_ns, estimate_ns_, ns) || ns < 0) {
+    if (host_ns < 0) {
         return false;
     }
-    imu_us = static_cast<uint64_t>(ns / 1000);
+    double fcu_us_d = 0.0;
+    if (has_slope_) {
+        fcu_us_d = slope_ * static_cast<double>(host_ns) + intercept_us_;
+    } else {
+        int64_t ns = 0;
+        if (!subtractChecked(host_ns, estimate_ns_, ns) || ns < 0) {
+            return false;
+        }
+        fcu_us_d = static_cast<double>(ns) / 1000.0;
+    }
+    if (!std::isfinite(fcu_us_d) || fcu_us_d < 0.0) {
+        return false;
+    }
+    imu_us = static_cast<uint64_t>(std::llround(fcu_us_d));
     return true;
 }
 
 bool FcuClock::fcuToUnixUs(uint64_t imu_us, uint64_t& unix_us) const {
     std::scoped_lock lk(mtx_);
-    if (imu_us == 0 || imu_us > static_cast<uint64_t>(std::numeric_limits<int64_t>::max() / 1000) || !has_estimate_ || offsets_.size() < kMinSamples || steadyNowNs() - last_host_ns_ >= kMaxAgeNs) {
+    if (imu_us == 0 || imu_us > static_cast<uint64_t>(std::numeric_limits<int64_t>::max() / 1000) || !has_estimate_ || samples_.size() < kMinSamples || steadyNowNs() - last_host_ns_ >= kMaxAgeNs) {
         return false;
     }
     if (!unix_offset_us_.has_value()) {
         // 同时采样两种主机时钟，用单调时钟采样区间的中点减少读钟误差。
-        // 只锁存一次，不能让串口到达抖动或后续系统校时改变 IMU 采样间隔。
+        // 只锁存一次：这里锁的是 steady→Unix 的固定差，速率由 (slope, intercept) 负责。
         const int64_t before_ns = steadyNowNs();
         const int64_t now_unix_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
         const int64_t after_ns = steadyNowNs();
-        uint64_t reference_us = 0;
-        if (now_unix_us <= 0 || !hostToFcuUsLocked(before_ns + (after_ns - before_ns) / 2, reference_us)) {
+        if (now_unix_us <= 0) {
             return false;
         }
-        unix_offset_us_ = now_unix_us - static_cast<int64_t>(reference_us);
+        const int64_t mid_ns = before_ns + (after_ns - before_ns) / 2;
+        unix_offset_us_ = now_unix_us - mid_ns / 1000;
     }
-    int64_t mapped_us = 0;
-    if (!subtractChecked(static_cast<int64_t>(imu_us), -*unix_offset_us_, mapped_us) || mapped_us <= 0) {
+    // 先用同一组 (slope, intercept) 还原 host 单调纳秒，再加锁存的 Unix 差。
+    double host_ns_d = 0.0;
+    if (has_slope_) {
+        if (!(slope_ > 0.0)) {
+            return false;
+        }
+        host_ns_d = (static_cast<double>(imu_us) - intercept_us_) / slope_;
+    } else {
+        host_ns_d = static_cast<double>(imu_us) * 1000.0 + static_cast<double>(estimate_ns_);
+    }
+    if (!std::isfinite(host_ns_d) || host_ns_d <= 0.0) {
         return false;
     }
-    unix_us = static_cast<uint64_t>(mapped_us);
+    const double unix_d = host_ns_d / 1000.0 + static_cast<double>(*unix_offset_us_);
+    if (!std::isfinite(unix_d) || unix_d <= 0.0) {
+        return false;
+    }
+    unix_us = static_cast<uint64_t>(std::llround(unix_d));
     return true;
 }
 
@@ -143,7 +214,7 @@ int64_t FcuClock::offsetNs() const {
 
 size_t FcuClock::sampleCount() const {
     std::scoped_lock lk(mtx_);
-    return offsets_.size();
+    return samples_.size();
 }
 
 uint64_t FcuClock::lastImuTimestampUs() const {

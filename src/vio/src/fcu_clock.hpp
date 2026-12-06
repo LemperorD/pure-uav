@@ -86,10 +86,21 @@ class FcuClock {
     // 200 Hz 流里真正的乱序通常只有几毫秒；飞控重启是回退到接近 0。
     static constexpr int64_t kRollbackUs = 100000;  // 100 ms
 
+    // 窗口跨度达到该值才拟合速率；短窗口的斜率噪声会超过收益。
+    static constexpr int64_t kMinSpanNs = 300000000LL;  // 300 ms
+
     mutable std::mutex mtx_;
-    std::deque<int64_t> offsets_;  // host_ns - imu_us*1000
+    // 每帧记录 (host_ns, fcu_us) 原始对，供线性拟合同时估计偏移与速率。
+    struct Sample {
+        int64_t host_ns;
+        uint64_t imu_us;
+    };
+    std::deque<Sample> samples_;
     int64_t last_host_ns_ = 0;
-    mutable int64_t estimate_ns_ = 0;
+    mutable int64_t estimate_ns_ = 0;  // 仅窗口过短时的退化偏移（兼容旧行为）
+    mutable double slope_ = 1e-3;      // d(fcu_us)/d(host_ns)，标称 1e-3
+    mutable double intercept_us_ = 0;  // fcu_us = slope_*host_ns + intercept_us_
+    mutable bool has_slope_ = false;
     mutable bool has_estimate_ = false;
     size_t since_recompute_ = 0;
     uint64_t last_imu_us_ = 0;
