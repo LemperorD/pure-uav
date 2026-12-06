@@ -88,7 +88,7 @@ grid_y: 4
 min_px_dist: 15
 knn_ratio: 0.7
 track_frequency: 20.0
-downsample_cameras: true      # 1920x1200/目 -> 每目 960x600（OpenVINS 自动将内参与分辨率减半）
+downsample_cameras: false     # camera_server 已通过 MJPG 1/2 IDCT 直接输出 960x600，无需再做 pyrDown
 num_opencv_threads: 2         # 留核给 camera_server 解 MJPG，避免 4 核 A53 互相抢占
 histogram_method: NONE
 use_aruco: false

@@ -15,9 +15,10 @@ camera:
   left_crop: [160, 0, 1920, 1200]
   right_crop: [2080, 0, 1920, 1200]
   # 消费端（VIO / 检测）看到的视图尺寸 = VIO 标定的 cam0.resolution。
-  # camera.width/height 是 V4L2 原始拼接流尺寸，两者不是一回事。
-  view_width: 1920
-  view_height: 1200
+  # decode_scale: 2 使用 MJPG 1/2 IDCT 直接解半分辨率（960x600），软解耗时降约 2/3、内存带宽降 3/4。
+  decode_scale: 2
+  view_width: 960
+  view_height: 600
   # VIO 标定配置目录（已迁入 AR0234 双目 + 内置 IMU 标定参数，溯源见目录内 PROVENANCE.json）。
   vio_config_dir: src/vio/config/ar0234_stereo
   use_depth: false
@@ -31,10 +32,11 @@ channels:
   vio_name: /pure_uav_camera_vio
   color_name: /pure_uav_camera_color
   slots: 6
-  vio_slot_bytes: 8388608
-  # left/right 使用连续 BGR（1920x1200x3）；stitched 保留原始 MJPG。
-  color_slot_bytes: 8388608
-  color_max_hz: 10
+  vio_slot_bytes: 2097152
+  # left/right 使用连续 BGR（960x600x3）；stitched 保留原始 MJPG。
+  color_slot_bytes: 2097152
+  # 0 = 关闭彩色通道解码（纯 VIO 省 CPU）；开启目标检测时改为 5~10。
+  color_max_hz: 0
   ready_timeout_ms: 5000
 
 runtime:

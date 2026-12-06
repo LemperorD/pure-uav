@@ -189,11 +189,13 @@ bool parseUvcPixelFormat(const std::string& text, ColorEncoding* out) noexcept {
 }
 
 int UvcCamera::Config::outputWidth() const noexcept {
-    return selectedRect(*this).width;
+    const int scale = (decode_scale == 2) ? 2 : 1;
+    return selectedRect(*this).width / scale;
 }
 
 int UvcCamera::Config::outputHeight() const noexcept {
-    return selectedRect(*this).height;
+    const int scale = (decode_scale == 2) ? 2 : 1;
+    return selectedRect(*this).height / scale;
 }
 
 bool UvcCamera::validateConfig(const Config& cfg, std::string* error) {
@@ -212,12 +214,21 @@ bool UvcCamera::validateConfig(const Config& cfg, std::string* error) {
     if (cfg.color_hz < 0 || cfg.color_hz > 60) {
         return fail(error, "UVC color_hz must be 0..60");
     }
+    if (cfg.decode_scale != 1 && cfg.decode_scale != 2) {
+        return fail(error, "UVC decode_scale must be 1 or 2");
+    }
     const cv::Rect output = selectedRect(cfg);
     if (!validRect(output, cfg.width, cfg.height)) {
         return fail(error, "UVC selected view rectangle is outside the source frame");
     }
     if (cfg.view == UvcView::stereo && !validRect(cfg.right_rect, cfg.width, cfg.height)) {
         return fail(error, "UVC stereo right rectangle is outside the source frame");
+    }
+    if (cfg.decode_scale == 2) {
+        if (cfg.width % 2 != 0 || cfg.height % 2 != 0 || output.x % 2 != 0 || output.y % 2 != 0 || output.width % 2 != 0 || output.height % 2 != 0 ||
+            (cfg.view == UvcView::stereo && (cfg.right_rect.x % 2 != 0 || cfg.right_rect.y % 2 != 0 || cfg.right_rect.width % 2 != 0 || cfg.right_rect.height % 2 != 0))) {
+            return fail(error, "UVC decode_scale=2 requires even source and crop coordinates");
+        }
     }
     if (cfg.embedded_imu && (cfg.strip_width < 160 || cfg.strip_width % 8 != 0 || cfg.strip_width > cfg.width)) {
         return fail(error, "UVC embedded_imu strip_width must be a multiple of 8 and >= 160");
@@ -239,17 +250,29 @@ bool UvcCamera::convertFrame(const Config& cfg, const cv::Mat& source, uint64_t 
     }
 
     try {
-        // VIO 只需要灰度：直接按灰度解码（约为 BGR 解码的 1/3 耗时）。
-        // 彩色只在检测需要的那一帧再解一次 BGR；其余帧 color_encoded 留空。
+        // VIO 只需要灰度：直接按灰度解码；需要彩色时只解一次 BGR 再转灰度，绝不做两次 JPEG 软解。
+        // decode_scale=2 时使用 libjpeg-turbo 1/2 IDCT 直接出半分辨率，软解耗时约降 2/3。
+        const int scale = cfg.decode_scale;
+        const int expected_w = cfg.width / scale;
+        const int expected_h = cfg.height / scale;
+        const auto scaleRect = [scale](const cv::Rect& r) {
+            return cv::Rect(r.x / scale, r.y / scale, r.width / scale, r.height / scale);
+        };
         cv::Mat gray_full;
         cv::Mat decoded;  // 只有 want_color（或 stitched+MJPG 直传）时才使用
         if (cfg.pixel_format == ColorEncoding::jpeg) {
             if (source.type() != CV_8UC1 || source.rows != 1 || source.cols < 1 || !source.isContinuous()) {
                 return fail(error, "UVC MJPG source must be a continuous CV_8UC1 byte row");
             }
-            gray_full = cv::imdecode(source, cv::IMREAD_GRAYSCALE);
             if (want_color && cfg.view != UvcView::stitched) {
-                decoded = cv::imdecode(source, cv::IMREAD_COLOR);
+                const int flag = (scale == 2) ? cv::IMREAD_REDUCED_COLOR_2 : cv::IMREAD_COLOR;
+                decoded = cv::imdecode(source, flag);
+                if (!decoded.empty()) {
+                    cv::cvtColor(decoded, gray_full, cv::COLOR_BGR2GRAY);
+                }
+            } else {
+                const int flag = (scale == 2) ? cv::IMREAD_REDUCED_GRAYSCALE_2 : cv::IMREAD_GRAYSCALE;
+                gray_full = cv::imdecode(source, flag);
             }
         } else {
             if (source.type() != CV_8UC2 || source.cols != cfg.width || source.rows != cfg.height || source.step < static_cast<size_t>(cfg.width) * 2U) {
@@ -259,20 +282,28 @@ bool UvcCamera::convertFrame(const Config& cfg, const cv::Mat& source, uint64_t 
             if (want_color) {
                 cv::cvtColor(source, decoded, cv::COLOR_YUV2BGR_YUYV);
             }
+            if (scale == 2) {
+                cv::resize(gray_full, gray_full, cv::Size(expected_w, expected_h), 0.0, 0.0, cv::INTER_AREA);
+                if (!decoded.empty()) {
+                    cv::resize(decoded, decoded, cv::Size(expected_w, expected_h), 0.0, 0.0, cv::INTER_AREA);
+                }
+            }
         }
-        if (gray_full.type() != CV_8UC1 || gray_full.cols != cfg.width || gray_full.rows != cfg.height) {
+        if (gray_full.type() != CV_8UC1 || gray_full.cols != expected_w || gray_full.rows != expected_h) {
             return fail(error, "UVC decoded gray frame does not match the requested source mode");
         }
-        if (!decoded.empty() && (decoded.type() != CV_8UC3 || decoded.cols != cfg.width || decoded.rows != cfg.height)) {
+        if (!decoded.empty() && (decoded.type() != CV_8UC3 || decoded.cols != expected_w || decoded.rows != expected_h)) {
             return fail(error, "UVC decoded BGR frame does not match the requested source mode");
         }
 
         CameraFrames converted;
         if (cfg.view == UvcView::stereo) {
-            converted.gray = gray_full(cfg.left_rect).clone();
-            converted.gray_right = gray_full(cfg.right_rect).clone();
+            const cv::Rect left_r = scaleRect(cfg.left_rect);
+            const cv::Rect right_r = scaleRect(cfg.right_rect);
+            converted.gray = gray_full(left_r).clone();
+            converted.gray_right = gray_full(right_r).clone();
             if (want_color) {
-                converted.color_encoded = decoded(cfg.left_rect).clone();
+                converted.color_encoded = decoded(left_r).clone();
                 converted.encoding = ColorEncoding::bgr;
             }
         } else if (cfg.view == UvcView::stitched) {
@@ -286,7 +317,7 @@ bool UvcCamera::convertFrame(const Config& cfg, const cv::Mat& source, uint64_t 
                 converted.encoding = ColorEncoding::bgr;
             }
         } else {
-            const cv::Rect rect = selectedRect(cfg);
+            const cv::Rect rect = scaleRect(selectedRect(cfg));
             converted.gray = gray_full(rect).clone();
             if (want_color) {
                 converted.color_encoded = decoded(rect).clone();
@@ -296,7 +327,7 @@ bool UvcCamera::convertFrame(const Config& cfg, const cv::Mat& source, uint64_t 
         if (cfg.embedded_imu) {
             EmbeddedImuFrame strip;
             std::string strip_error;
-            if (decodeEmbeddedImuStrip(gray_full, cfg.strip_width, strip, &strip_error)) {
+            if (decodeEmbeddedImuStrip(gray_full, cfg.strip_width / scale, strip, &strip_error)) {
                 converted.imu = std::move(strip.samples);
                 const uint32_t exposure_us = strip.t_eoe_us - strip.t_soe_us;
                 // 这里保留 32 位原始值，采集线程按同一回绕规则展开为 64 位。

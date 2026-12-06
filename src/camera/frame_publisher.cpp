@@ -11,9 +11,9 @@ FramePublisher::~FramePublisher() {
 
 bool FramePublisher::create(const PublisherConfig& cfg, std::string* error) {
     stop();
-    if (cfg.color_max_hz < 1 || cfg.color_max_hz > 60 || cfg.slots < 2) {
+    if (cfg.color_max_hz < 0 || cfg.color_max_hz > 60 || cfg.slots < 2) {
         if (error != nullptr) {
-            *error = "camera publisher: color_max_hz must be 1..60 and slots >= 2";
+            *error = "camera publisher: color_max_hz must be 0..60 and slots >= 2";
         }
         return false;
     }
@@ -103,7 +103,10 @@ void FramePublisher::publish(const CameraFrames& frames) noexcept {
             }
         }
 
-        // 彩色通道按 max_hz 限频：只复制被选中的编码字节，通常 MJPG 无需先解成 BGR。
+        // 彩色通道按 max_hz 限频（0 表示关闭彩色发布）；只复制被选中的编码字节。
+        if (cfg_.color_max_hz <= 0) {
+            return;
+        }
         const int64_t period_ns = 1000000000LL / cfg_.color_max_hz;
         if (last_color_ns_ != 0 && frames.host_ns - last_color_ns_ < period_ns) {
             color_rate_limited_.fetch_add(1, std::memory_order_relaxed);

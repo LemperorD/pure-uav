@@ -43,6 +43,8 @@ class UvcCamera {
         // 左侧数据条内嵌 IMU：开启后每帧解出 11 组 IMU 与曝光时间，填入 CameraFrames::imu。
         bool embedded_imu = false;
         int strip_width = 160;  // 数据条宽度，标准 160（20 个 8 px 块）
+        // 解码缩放因子：1 = 原分辨率（4000x1200 -> 1920x1200）；2 = MJPG 1/2 IDCT 直接解半分辨率（2000x600 -> 960x600，耗时约降 2/3）。
+        int decode_scale = 1;
 
         // 未配置的控件保持设备当前值；显式配置后必须写回校验成功。
         std::optional<bool> auto_exposure;

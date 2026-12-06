@@ -243,6 +243,68 @@ void testEmbeddedImu() {
     check(std::fabs(frame.samples[0].gz - 0.0174F) < 0.001F, "embedded IMU gyro scale is wrong");
 }
 
+void testHalfScaleStereoAndImu() {
+    cv::Mat full(1200, 4000, CV_8UC1, cv::Scalar(40));
+    full(cv::Rect(2080, 0, 1920, 1200)).setTo(180);
+    std::array<uint8_t, 192> payload{};
+    const uint32_t t_soe = 2000000U;
+    const uint32_t t_eoe = 2002000U;
+    putBe16(payload, 0, 0x101BU);
+    putBe32(payload, 8, t_soe);
+    putBe32(payload, 12, t_eoe);
+    for (int index = 0; index < 11; ++index) {
+        const int base = 16 + index * 16;
+        putBe32(payload, base, t_soe + static_cast<uint32_t>(index) * 3333U);
+        putBe16(payload, base + 8, static_cast<uint16_t>(8192));
+        putBe16(payload, base + 14, static_cast<uint16_t>(33));
+    }
+    for (int row = 0; row < 96; ++row) {
+        full(cv::Rect(0, row * 8, 160, 8)).setTo(0);
+        const auto fillFullBlock = [&](int col, bool bright) {
+            full(cv::Rect(col * 8, row * 8, 8, 8)).setTo(bright ? 255 : 0);
+        };
+        fillFullBlock(0, true);
+        fillFullBlock(1, true);
+        fillFullBlock(18, true);
+        fillFullBlock(19, true);
+        const uint8_t byte0 = payload[static_cast<size_t>(row) * 2U];
+        const uint8_t byte1 = payload[static_cast<size_t>(row) * 2U + 1U];
+        for (int bit = 0; bit < 8; ++bit) {
+            fillFullBlock(2 + bit, ((byte0 >> bit) & 1U) != 0U);
+            fillFullBlock(10 + bit, ((byte1 >> bit) & 1U) != 0U);
+        }
+    }
+
+    std::vector<uint8_t> jpeg;
+    check(cv::imencode(".jpg", full, jpeg), "half-scale synthetic JPEG encoding failed");
+    const cv::Mat packet(1, static_cast<int>(jpeg.size()), CV_8UC1, const_cast<uint8_t*>(jpeg.data()));
+
+    UvcCamera::Config cfg;
+    cfg.device = "/dev/video0";
+    cfg.width = 4000;
+    cfg.height = 1200;
+    cfg.fps = 30;
+    cfg.pixel_format = ColorEncoding::jpeg;
+    cfg.view = UvcView::stereo;
+    cfg.left_rect = cv::Rect(160, 0, 1920, 1200);
+    cfg.right_rect = cv::Rect(2080, 0, 1920, 1200);
+    cfg.embedded_imu = true;
+    cfg.strip_width = 160;
+    cfg.decode_scale = 2;
+
+    CameraFrames frames;
+    std::string error;
+    check(UvcCamera::convertFrame(cfg, packet, 7, 123456, 789, frames, &error, false), error.c_str());
+    check(frames.width == 960 && frames.height == 600, "half-scale stereo dimensions mismatch");
+    check(frames.gray.cols == 960 && frames.gray.rows == 600, "half-scale left gray mismatch");
+    check(frames.gray_right.cols == 960 && frames.gray_right.rows == 600, "half-scale right gray mismatch");
+    check(frames.color_encoded.empty(), "want_color=false should not decode color");
+    check(frames.imu.size() == 11, "half-scale embedded IMU failed to decode");
+    check(frames.exposure_mid_us == 2001000LL, "half-scale exposure_mid_us mismatch");
+    check(frames.imu[0].device_us == static_cast<int64_t>(t_soe), "half-scale IMU timestamp mismatch");
+    check(std::fabs(frames.imu[0].az - 9.80665F) < 0.02F, "half-scale IMU accel mismatch");
+}
+
 void checkServer(const std::string& output_prefix) {
     ShmChannelReader vio;
     ShmChannelReader color;
@@ -282,6 +344,7 @@ int main(int argc, char** argv) {
             testYuyvPadding();
             testStereoView();
             testEmbeddedImu();
+            testHalfScaleStereoAndImu();
             testValidation();
             std::puts("PASS: UVC MJPG/YUYV conversion, left/right/stitched/stereo views, embedded IMU strip, padding and validation");
             return 0;

@@ -164,6 +164,13 @@ bool loadConfig(const YAML::Node& root, ServerConfig& out, std::string& error) {
             read(cam, "strip_width", out.uvc.strip_width);
             readRect(cam, "left_crop", out.uvc.left_rect);
             readRect(cam, "right_crop", out.uvc.right_rect);
+            read(cam, "decode_scale", out.uvc.decode_scale);
+            int view_w = 0, view_h = 0;
+            read(cam, "view_width", view_w);
+            read(cam, "view_height", view_h);
+            if (out.uvc.decode_scale == 1 && view_w > 0 && view_h > 0 && view_w * 2 == out.uvc.outputWidth() && view_h * 2 == out.uvc.outputHeight()) {
+                out.uvc.decode_scale = 2;
+            }
             readOptional(cam, "auto_exposure", out.uvc.auto_exposure);
             readOptional(cam, "exposure", out.uvc.exposure);
             readOptional(cam, "gain", out.uvc.gain);
@@ -226,7 +233,7 @@ bool loadConfig(const YAML::Node& root, ServerConfig& out, std::string& error) {
             error = "config/camera.yaml: channel names must be distinct and start with '/'";
             return false;
         }
-        if (out.publisher.slots < 2 || out.publisher.color_max_hz < 1 || out.publisher.color_max_hz > 60 || out.publisher.vio_payload_bytes < 1024U * 1024U || out.publisher.color_payload_bytes < 64U * 1024U) {
+        if (out.publisher.slots < 2 || out.publisher.color_max_hz < 0 || out.publisher.color_max_hz > 60 || out.publisher.vio_payload_bytes < 1024U * 1024U || out.publisher.color_payload_bytes < 64U * 1024U) {
             error = "config/camera.yaml: invalid slots / color_max_hz / slot bytes";
             return false;
         }

@@ -7,9 +7,8 @@
 namespace pure_uav {
 namespace {
 
-constexpr int kStripRows = 96;          // 8x8 色块行数 -> 载荷 192 字节
+constexpr int kStripRows = 96;          // 色块行数 -> 载荷 192 字节
 constexpr int kBlocksPerRow = 20;       // 同步头 2 + 2 字节 + 同步尾 2
-constexpr int kBlockSize = 8;
 constexpr int kPayloadBytes = kStripRows * 2;
 constexpr int kSamplesPerFrame = 11;
 constexpr uint16_t kMagic = 0x101BU;
@@ -25,18 +24,20 @@ bool fail(std::string* error, const std::string& message) {
     return false;
 }
 
-// 取 8x8 色块中心 4x4 的平均亮度判断亮/暗，避免边缘压缩噪声。
-bool blockIsBright(const cv::Mat& gray, int column, int row) {
-    const int x0 = column * kBlockSize + 2;
-    const int y0 = row * kBlockSize + 2;
+// 取色块中心区域（8x8 块取中心 4x4，1/2 缩放 4x4 块取中心 2x2）平均亮度，避免边缘压缩噪声。
+bool blockIsBright(const cv::Mat& gray, int column, int row, int block_size) {
+    const int margin = block_size / 4;
+    const int core = block_size - 2 * margin;
+    const int x0 = column * block_size + margin;
+    const int y0 = row * block_size + margin;
     int sum = 0;
-    for (int dy = 0; dy < 4; ++dy) {
+    for (int dy = 0; dy < core; ++dy) {
         const auto* line = gray.ptr<uint8_t>(y0 + dy);
-        for (int dx = 0; dx < 4; ++dx) {
+        for (int dx = 0; dx < core; ++dx) {
             sum += line[x0 + dx];
         }
     }
-    return sum > 127 * 16;
+    return sum > 127 * core * core;
 }
 
 uint16_t readBe16(const uint8_t* data) {
@@ -58,23 +59,24 @@ bool decodeEmbeddedImuStrip(const cv::Mat& gray_full, int strip_width, EmbeddedI
     if (gray_full.empty() || gray_full.type() != CV_8UC1) {
         return fail(error, "embedded IMU strip: gray frame must be CV_8UC1");
     }
-    if (strip_width < kBlocksPerRow * kBlockSize || strip_width % kBlockSize != 0) {
-        return fail(error, "embedded IMU strip: strip width must be a positive multiple of 8 covering 20 blocks");
+    if (strip_width != 160 && strip_width != 80) {
+        return fail(error, "embedded IMU strip: strip width must be 160 (full) or 80 (half-scale)");
     }
-    if (gray_full.cols < strip_width || gray_full.rows < kStripRows * kBlockSize) {
+    const int block_size = strip_width / kBlocksPerRow;  // 8 (full) 或 4 (half-scale)
+    if (gray_full.cols < strip_width || gray_full.rows < kStripRows * block_size) {
         return fail(error, "embedded IMU strip: frame is smaller than the data strip region");
     }
 
     std::array<uint8_t, kPayloadBytes> payload{};
     for (int row = 0; row < kStripRows; ++row) {
-        if (!blockIsBright(gray_full, 0, row) || !blockIsBright(gray_full, 1, row) || !blockIsBright(gray_full, kBlocksPerRow - 2, row) ||
-            !blockIsBright(gray_full, kBlocksPerRow - 1, row)) {
+        if (!blockIsBright(gray_full, 0, row, block_size) || !blockIsBright(gray_full, 1, row, block_size) ||
+            !blockIsBright(gray_full, kBlocksPerRow - 2, row, block_size) || !blockIsBright(gray_full, kBlocksPerRow - 1, row, block_size)) {
             return fail(error, "embedded IMU strip: sync blocks are not lit");
         }
         for (int byte = 0; byte < 2; ++byte) {
             uint8_t value = 0;
             for (int bit = 0; bit < 8; ++bit) {
-                if (blockIsBright(gray_full, 2 + byte * 8 + bit, row)) {
+                if (blockIsBright(gray_full, 2 + byte * 8 + bit, row, block_size)) {
                     value = static_cast<uint8_t>(value | (1U << bit));
                 }
             }
