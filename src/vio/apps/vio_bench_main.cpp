@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <exception>
 #include <filesystem>
@@ -376,6 +377,27 @@ struct Options {
     double itb_rpy[3] = {0.0, 0.0, 0.0};
 };
 
+std::string defaultRecordDir() {
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+    localtime_r(&now, &local);
+    char stamp[32];
+    std::strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", &local);
+    std::string base = std::string("out/rec_") + stamp;
+    if (!fs::exists(base)) {
+        return base;
+    }
+    for (int n = 1; n < 1000; ++n) {
+        char suffix[16];
+        std::snprintf(suffix, sizeof(suffix), "_%02d", n);
+        std::string cand = base + suffix;
+        if (!fs::exists(cand)) {
+            return cand;
+        }
+    }
+    return base;
+}
+
 void usage(const char* argv0) {
     std::printf(
         "用法: %s [选项]\n"
@@ -385,7 +407,7 @@ void usage(const char* argv0) {
         "  --duration S          运行秒数（0 = 一直跑）\n"
         "  --tum PATH            轨迹输出（TUM）\n"
         "  --csv PATH            位姿 CSV 输出\n"
-        "  --record DIR          录制双目灰度 + IMU\n"
+        "  --record [DIR]        录制双目灰度 + IMU（省略 DIR 时自动命名为 out/rec_<时间戳>）\n"
         "  --replay DIR          回放录制数据（不打开相机、不启动 camera_server）\n"
         "  --external-camera     使用已运行的 camera_server（默认自动拉起）\n"
         "  -v, --view            打开实时轨迹窗口（俯视 XY + 高度曲线；c 清空，q/Esc 退出）\n"
@@ -417,7 +439,11 @@ bool parseArgs(int argc, char** argv, Options& out) {
         } else if (arg == "--csv") {
             out.csv_out = value("--csv");
         } else if (arg == "--record") {
-            out.record_dir = value("--record");
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                out.record_dir = argv[++i];
+            } else {
+                out.record_dir = defaultRecordDir();
+            }
         } else if (arg == "--replay") {
             out.replay_dir = value("--replay");
         } else if (arg == "--external-camera") {
