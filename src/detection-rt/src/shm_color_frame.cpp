@@ -15,7 +15,9 @@ bool unpackColorFrame(const camera::StreamMeta& stream, const camera::FrameMeta&
         return false;
     }
     out.bytes = cv::Mat(1, static_cast<int>(meta.color_bytes), CV_8UC1, payload.data() + meta.depth_bytes);
-    if (has_depth) out.depth_mm = cv::Mat(static_cast<int>(stream.depth_height), static_cast<int>(stream.depth_width), CV_16UC1, payload.data());
+    if (has_depth) {
+        out.depth_mm = cv::Mat(static_cast<int>(stream.depth_height), static_cast<int>(stream.depth_width), CV_16UC1, payload.data());
+    }
     out.encoding = static_cast<ColorEncoding>(meta.color_encoding);
     out.width = static_cast<int>(meta.width);
     out.height = static_cast<int>(meta.height);

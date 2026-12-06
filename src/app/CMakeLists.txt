@@ -16,7 +16,7 @@ target_link_libraries(
 
 add_executable(main main.cpp startup/app_options.cpp glue/guidance_session.cpp)
 target_link_libraries(
-  main PRIVATE communicate guidance_application mission_ports
+  main PRIVATE communicate guidance_application mission_ports pure_depth_range
 )
 if(TARGET pure_vio_runtime)
   find_package(OpenCV 4 REQUIRED)
@@ -37,19 +37,19 @@ if(TARGET pure_vio_runtime)
   target_include_directories(
     app_support
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
-           ${CMAKE_SOURCE_DIR}/src/vio/estimator/src
+           ${CMAKE_SOURCE_DIR}/src/vio/src
            ${CMAKE_SOURCE_DIR}/src/factory_core
   )
   target_link_libraries(
-    app_support PUBLIC communicate pure_vio_runtime mission_ports
+    app_support PUBLIC communicate pure_camera_config pure_vio_runtime mission_ports
                        target_adapter
   )
   add_subdirectory(../factory_core ${CMAKE_CURRENT_BINARY_DIR}/factory_core)
   target_sources(
     main PRIVATE runtime/uav_application.cpp runtime/landing_failsafe.cpp
-                 runtime/camera_server_process.cpp startup/app_startup.cpp
+                 startup/app_startup.cpp
   )
-  target_link_libraries(main PRIVATE factory_core)
+  target_link_libraries(main PRIVATE factory_core pure_camera_process)
   target_compile_definitions(main PRIVATE PURE_APP_HAS_VIO=1)
   if(TARGET camera_server)
     add_dependencies(main camera_server)

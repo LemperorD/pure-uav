@@ -27,6 +27,8 @@
 | 目标检测任务书 | [detection.md](detection.md) |
 | VIO 任务书 | [vio.md](vio.md) |
 | 香橙派接入 | [orange-pi-zero-3w连接方式.md](orange-pi-zero-3w连接方式.md) |
+| 换新板子 / 重装系统（从零到能跑） | [新系统构建.md](新系统构建.md) |
+| 香橙派将动捕位置转发给 PX4 | [app/mocap-to-px4.md](app/mocap-to-px4.md) |
 | Orbbec 相机 | [src/driver/README.md](../../src/driver/README.md) |
 
 ---
@@ -49,7 +51,7 @@
 | `src/driver/` | [src/driver/README.md](../../src/driver/README.md) | Orbbec 相机；通信见 `communication.md` |
 | `src/detection-rt/` | [src/detection-rt/README.md](../../src/detection-rt/README.md) | NPU/CPU 目标检测（相机 → YOLO → GuidanceTargetSample） |
 | `sim_xtdrone2/` | [sim_xtdrone2/README.md](../../sim_xtdrone2/README.md) | 系统仿真接入（留原地） |
-| `src/vio/` | [src/vio/README.md](../../src/vio/README.md) | 标定工具 |
+| `src/vio/` | [src/vio/README.md](../../src/vio/README.md) | VIO 运行时、标定配置与离线回放 |
 | `src/common/` | 代码注释 | `vec3` / `mavlink_units` / `pure_math_tools` |
 
 ---

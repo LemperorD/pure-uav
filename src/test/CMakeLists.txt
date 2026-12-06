@@ -1,7 +1,16 @@
 set(TEST_OUTPUT_DIR ${CMAKE_SOURCE_DIR}/bin/test)
 
+find_package(Threads REQUIRED)
+
 add_executable(shm_write test_common/sw.cpp)
 add_executable(shm_read test_common/sr.cpp)
+# shm_open/shm_unlink 在 glibc < 2.34（Debian 11 / Ubuntu 20.04）里位于 librt，必须显式链接；
+# glibc 2.34+ 已并入 libc，多链 -lrt 也无害（librt 只剩空壳）。与 src/common/CMakeLists.txt
+# 里 pure_camera_ipc 的处理方式保持一致。
+if(UNIX AND NOT APPLE)
+  target_link_libraries(shm_write PRIVATE rt)
+  target_link_libraries(shm_read PRIVATE rt)
+endif()
 
 add_executable(test_camera test_driver/test_camera.cpp)
 target_include_directories(
@@ -12,8 +21,6 @@ target_link_libraries(
   # ${CMAKE_SOURCE_DIR}/src/driver/orbbec/lib/libOrbbecSDK.so
   OrbbecSDK
 )
-
-message(${CMAKE_CURRENT_SOURCE_DIR})
 
 add_executable(test_math test_common/test_math.cpp)
 # 2026-10-20：删掉了指向 ${CMAKE_CURRENT_SOURCE_DIR}/common_libs/include 的**死路径**
@@ -149,12 +156,27 @@ set_tests_properties(
 
 add_executable(test_camera_shm test_app/test_camera_shm.cpp)
 target_include_directories(test_camera_shm PRIVATE ${OpenCV_INCLUDE_DIRS})
-target_link_libraries(test_camera_shm PRIVATE pure_camera_ipc ${OpenCV_LIBS})
+# 用例里起 std::thread；glibc < 2.34 必须显式链 pthread（2.34+ 已并入 libc）。
+target_link_libraries(
+  test_camera_shm PRIVATE pure_camera_ipc ${OpenCV_LIBS} Threads::Threads
+)
 set_target_properties(
   test_camera_shm PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${TEST_OUTPUT_DIR}
 )
 add_test(NAME camera_shm COMMAND test_camera_shm)
 set_tests_properties(camera_shm PROPERTIES TIMEOUT 15)
+
+if(TARGET uvc_camera)
+  add_executable(test_uvc_camera test_driver/test_uvc_camera.cpp)
+  target_link_libraries(
+    test_uvc_camera PRIVATE uvc_camera pure_camera_ipc ${OpenCV_LIBS}
+  )
+  set_target_properties(
+    test_uvc_camera PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${TEST_OUTPUT_DIR}
+  )
+  add_test(NAME uvc_camera COMMAND test_uvc_camera)
+  set_tests_properties(uvc_camera PROPERTIES TIMEOUT 15)
+endif()
 
 # 检测配置：字段解析、严格白名单、范围校验与模型路径解析（无硬件）。
 find_package(yaml-cpp REQUIRED)
@@ -221,7 +243,7 @@ add_executable(
   ../detection-rt/src/shm_color_frame.cpp ../detection-rt/src/target_bridge.cpp
 )
 target_include_directories(
-  test_rgbd_pipeline PRIVATE ../camera ../vio/estimator/src
+  test_rgbd_pipeline PRIVATE ../camera ../vio/src
                              ../detection-rt/include
 )
 target_link_libraries(

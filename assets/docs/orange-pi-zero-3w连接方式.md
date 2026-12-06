@@ -13,7 +13,7 @@ sudo密码：orangepi
 3. 在电脑上用ssh进行连接
 
     ```bash
-    ssh orangepi@192.168.3.163
+    ssh orangepi@192.168.1.250
     ```
 
     密码：orangepi
@@ -26,3 +26,19 @@ sudo密码：orangepi
 2. 红灯闪烁后等待大约1分钟
 3. 执行`adb devices`查看是否连接成功
 4. 执行`adb shell`进行板端开发
+
+## 连接手机热点
+```
+sudo nmcli device wifi rescan
+sudo nmcli device wifi connect "name" password "pwd"
+```
+
+## 设置电脑代理
+
+```bash
+hostname -I
+export http_proxy="http://192.168.1.49:7897"
+export https_proxy="http://192.168.1.49:7897"
+export all_proxy="socks5://192.168.1.49:7897"
+curl -I https://www.google.com
+```

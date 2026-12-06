@@ -10,7 +10,7 @@
 #include <string>
 
 #include "camera_shm.hpp"
-#include "orbbec_camera.hpp"
+#include "color_frame.hpp"
 
 namespace pure_uav::camera {
 
@@ -25,6 +25,7 @@ struct PublisherConfig {
 
 struct PublisherStats {
     uint64_t vio_frames = 0;
+    uint64_t imu_frames = 0;  // 带相机内置 IMU 的帧数（诊断用）
     uint64_t color_frames = 0;
     uint64_t color_rate_limited = 0;
     uint64_t dropped = 0;
@@ -44,7 +45,7 @@ class FramePublisher {
     void activate(const StreamMeta& meta) noexcept;
 
     /// 采集回调内同步调用：只做 memcpy + 原子操作，禁止推理/日志/阻塞。
-    void publish(const OrbbecCamera::CameraFrames& frames) noexcept;
+    void publish(const CameraFrames& frames) noexcept;
 
     void setSession(uint64_t session, uint64_t generation) noexcept;
     void markClosing() noexcept;
@@ -59,6 +60,7 @@ class FramePublisher {
     ShmChannelWriter color_;
     std::atomic<bool> active_{false};
     std::atomic<uint64_t> vio_frames_{0};
+    std::atomic<uint64_t> imu_frames_{0};
     std::atomic<uint64_t> color_frames_{0};
     std::atomic<uint64_t> color_rate_limited_{0};
     std::atomic<uint64_t> dropped_{0};

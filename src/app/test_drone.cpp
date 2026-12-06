@@ -158,7 +158,7 @@ bool checkKeys(const YAML::Node& node, std::initializer_list<const char*> allowe
             error = std::string(section) + " 存在非字符串键";
             return false;
         }
-        const std::string key = item.first.as<std::string>();
+        const auto key = item.first.as<std::string>();
         bool known = false;
         for (const char* name : allowed) {
             if (key == name) {
@@ -201,7 +201,7 @@ bool readDouble(const YAML::Node& node, const char* key, double& out, std::strin
 }
 
 bool readFloat(const YAML::Node& node, const char* key, float& out, std::string& error) {
-    double value = static_cast<double>(out);
+    auto value = static_cast<double>(out);
     if (!readDouble(node, key, value, error)) {
         return false;
     }
@@ -575,16 +575,17 @@ bool waitLink(TestContext& ctx) {
         }
 
         if (Clock::now() >= next_log) {
-            ctx.log.info(Phase::kWaitLink, "等待中: connected=" + std::to_string(connected) + " locked=" + std::to_string(locked) + " autopilot=" + std::string(ctx.comm.getAutopilotNameCn()) + " heartbeatAgeMs=" + std::to_string(heartbeat_age) + " attitudeAgeMs=" + std::to_string(attitude_age) +
-                                               " localAgeMs=" + std::to_string(local_age) + " systemAgeMs=" + std::to_string(system_age) + " batterySeen=" + std::to_string(battery_seen));
+            ctx.log.info(Phase::kWaitLink, "等待中: connected=" + std::to_string(static_cast<int>(connected)) + " locked=" + std::to_string(static_cast<int>(locked)) + " autopilot=" + std::string(ctx.comm.getAutopilotNameCn()) + " heartbeatAgeMs=" + std::to_string(heartbeat_age) +
+                                               " attitudeAgeMs=" + std::to_string(attitude_age) + " localAgeMs=" + std::to_string(local_age) + " systemAgeMs=" + std::to_string(system_age) + " batterySeen=" + std::to_string(static_cast<int>(battery_seen)));
             next_log += std::chrono::milliseconds(kStatusPeriodMs);
         }
 
         std::this_thread::sleep_for(std::chrono::milliseconds(kMainLoopPeriodMs));
     }
 
-    ctx.log.error(Phase::kWaitLink, "链路超时: connected=" + std::to_string(ctx.comm.isConnected()) + " locked=" + std::to_string(ctx.comm.targetLocked()) + " autopilot=" + std::string(ctx.comm.getAutopilotNameCn()) + " heartbeatAgeMs=" + std::to_string(ctx.comm.lastHeartbeatAgeMs()) +
-                                        " attitudeAgeMs=" + std::to_string(ctx.comm.attitudeAgeMs()) + " localAgeMs=" + std::to_string(ctx.comm.localPositionAgeMs()) + " systemAgeMs=" + std::to_string(ctx.comm.systemTimeAgeMs()) + " batteryCount=" + std::to_string(ctx.comm.getCountBattery()));
+    ctx.log.error(Phase::kWaitLink, "链路超时: connected=" + std::to_string(static_cast<int>(ctx.comm.isConnected())) + " locked=" + std::to_string(static_cast<int>(ctx.comm.targetLocked())) + " autopilot=" + std::string(ctx.comm.getAutopilotNameCn()) +
+                                        " heartbeatAgeMs=" + std::to_string(ctx.comm.lastHeartbeatAgeMs()) + " attitudeAgeMs=" + std::to_string(ctx.comm.attitudeAgeMs()) + " localAgeMs=" + std::to_string(ctx.comm.localPositionAgeMs()) + " systemAgeMs=" + std::to_string(ctx.comm.systemTimeAgeMs()) +
+                                        " batteryCount=" + std::to_string(ctx.comm.getCountBattery()));
     return false;
 }
 
@@ -783,7 +784,7 @@ bool arm(TestContext& ctx) {
         return false;
     }
     if (!waitUntil(std::chrono::seconds(ctx.cfg.arm_timeout_s), [&ctx] { return ctx.comm.isArmed(); })) {
-        ctx.log.error(Phase::kArm, "ACK 已接受但未进入解锁状态: armed=" + std::to_string(ctx.comm.isArmed()) + " mode=" + modeText(ctx.comm));
+        ctx.log.error(Phase::kArm, "ACK 已接受但未进入解锁状态: armed=" + std::to_string(static_cast<int>(ctx.comm.isArmed())) + " mode=" + modeText(ctx.comm));
         return false;
     }
 
@@ -1021,7 +1022,7 @@ bool waitLanded(TestContext& ctx, int timeout_s) {
         std::this_thread::sleep_for(std::chrono::milliseconds(kMainLoopPeriodMs));
     }
 
-    ctx.log.error(Phase::kLand, "降落超时: timeout=" + std::to_string(timeout_s) + "s armed=" + std::to_string(ctx.comm.isArmed()));
+    ctx.log.error(Phase::kLand, "降落超时: timeout=" + std::to_string(timeout_s) + "s armed=" + std::to_string(static_cast<int>(ctx.comm.isArmed())));
     return false;
 }
 
@@ -1041,7 +1042,7 @@ bool disarm(TestContext& ctx) {
         return false;
     }
     if (!waitUntil(std::chrono::seconds(ctx.cfg.arm_timeout_s), [&ctx] { return !ctx.comm.isArmed(); })) {
-        ctx.log.error(Phase::kDisarm, "解除武装超时: armed=" + std::to_string(ctx.comm.isArmed()));
+        ctx.log.error(Phase::kDisarm, "解除武装超时: armed=" + std::to_string(static_cast<int>(ctx.comm.isArmed())));
         return false;
     }
 

@@ -1,19 +1,18 @@
-# main 的 VIO 运行参数；标定与 OpenVINS 参数保留在 config_dir 指定的目录中。
-# 相机采集、曝光、增益、聚合模式请在 camera_server 的 config/camera.yaml 中设置。
+# main 的 VIO 运行参数；相机规格、标定与就绪超时来自 camera.yaml，IMU 请求来自 driver.yaml。
 vio:
-  config_dir: src/vio/estimator/config/gemini_1920x1080
-  width: 1920
-  height: 1080
-  fps: 30
-  imu_hz: 200
-  use_depth: true
-  use_depth_init: true
+  # 新相机没有原生深度：深度初始化/深度更新一律关闭（UVC 双目靠视差，不靠深度）。
+  # 旧 Orbbec 相机要恢复深度初始化时，把这里和 camera.use_depth 一起打开。
+  use_depth_init: false
   init_vel_zero: true
   static_init: false
-  online_timeoffset: true
+  # 硬件同步：相机曝光时间戳与 IMU 采样同源，时移是常数，交给标定链的
+  # timeshift_cam_imu 固定，不再在线估计（避免和标定值打架）。
+  online_timeoffset: false
+  # IMU 焊在相机板上，IMU 系 -> 机体系的安装旋转（度，ZYX 顺序）。
+  # TODO: 用安装标定的结果替换；全 0 表示 IMU 与机体对齐（现在还没量）。
+  imu_to_body_rpy: [0.0, 0.0, 0.0]
   input:
     shm_vio: /pure_uav_camera_vio
-    timeout_ms: 5000
   pose:
     max_age_ms: 150
     quality_ok: 90

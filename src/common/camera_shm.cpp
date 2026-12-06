@@ -126,16 +126,17 @@ bool ShmChannelWriter::create(const std::string& name, ChannelType type, const S
     return true;
 }
 
-bool ShmChannelWriter::publish(const FrameMeta& meta, const uint8_t* gray, const uint8_t* depth, const uint8_t* color) noexcept {
+bool ShmChannelWriter::publish(const FrameMeta& meta, const uint8_t* gray, const uint8_t* right, const uint8_t* imu, const uint8_t* depth, const uint8_t* color) noexcept {
     if (header_ == nullptr || slots_ == nullptr) {
         return false;
     }
-    const uint64_t total = static_cast<uint64_t>(meta.gray_bytes) + meta.depth_bytes + meta.color_bytes;
+    const uint64_t total = static_cast<uint64_t>(meta.gray_bytes) + meta.right_bytes + meta.imu_bytes + meta.depth_bytes + meta.color_bytes;
     if (total > header_->slot_payload_bytes || total == 0) {
         header_->dropped.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
-    if ((meta.gray_bytes != 0 && gray == nullptr) || (meta.depth_bytes != 0 && depth == nullptr) || (meta.color_bytes != 0 && color == nullptr)) {
+    if ((meta.gray_bytes != 0 && gray == nullptr) || (meta.right_bytes != 0 && right == nullptr) || (meta.imu_bytes != 0 && imu == nullptr) ||
+        (meta.depth_bytes != 0 && depth == nullptr) || (meta.color_bytes != 0 && color == nullptr)) {
         header_->dropped.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
@@ -158,6 +159,14 @@ bool ShmChannelWriter::publish(const FrameMeta& meta, const uint8_t* gray, const
     if (meta.gray_bytes != 0) {
         std::memcpy(payload + offset, gray, meta.gray_bytes);
         offset += meta.gray_bytes;
+    }
+    if (meta.right_bytes != 0) {
+        std::memcpy(payload + offset, right, meta.right_bytes);
+        offset += meta.right_bytes;
+    }
+    if (meta.imu_bytes != 0) {
+        std::memcpy(payload + offset, imu, meta.imu_bytes);
+        offset += meta.imu_bytes;
     }
     if (meta.depth_bytes != 0) {
         std::memcpy(payload + offset, depth, meta.depth_bytes);
@@ -189,6 +198,7 @@ void ShmChannelWriter::setSession(uint64_t session, uint64_t generation) noexcep
 
 void ShmChannelWriter::markReady() noexcept {
     if (header_ != nullptr) {
+        header_->heartbeat_ns.store(static_cast<uint64_t>(monotonicNs()), std::memory_order_relaxed);
         header_->ready.store(1, std::memory_order_release);
     }
 }
