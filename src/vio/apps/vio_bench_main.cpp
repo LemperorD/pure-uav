@@ -831,6 +831,8 @@ int main(int argc, char** argv) {
     uint64_t poses = 0;
     int last_features = 0;
     int last_health = 0;
+    bool has_last_pose = false;
+    pure_uav::VisionPose last_pose{};
     while (!g_stop.load()) {
         pure_uav::VioPoseSnapshot snap;
         if (runtime.latestPose(snap) && snap.valid && snap.pose.timestamp_us != last_pose_us) {
@@ -838,6 +840,8 @@ int main(int argc, char** argv) {
             ++poses;
             last_features = snap.features;
             last_health = snap.health;
+            last_pose = snap.pose;
+            has_last_pose = true;
             const auto& p = snap.pose;
             if (show_view) {
                 view.push(p);
@@ -863,10 +867,21 @@ int main(int argc, char** argv) {
         if (last_report_ns == 0 || now_ns - last_report_ns >= 1000000000ULL) {
             last_report_ns = now_ns;
             const auto st = runtime.stats();
-            std::printf("[bench] 位姿=%llu 帧喂入=%llu 丢帧=%llu imu=%llu imu丢=%llu %.1fHz %s\n", static_cast<unsigned long long>(poses),
-                        static_cast<unsigned long long>(st.frames_fed), static_cast<unsigned long long>(st.frames_dropped),
-                        static_cast<unsigned long long>(st.imu_popped), static_cast<unsigned long long>(st.imu_dropped), st.imu_hz,
-                        runtime.publishable() ? "OK" : "等待初始化/时间基");
+            const char* state = runtime.publishable() ? "OK" : "等待初始化/时间基";
+            if (has_last_pose) {
+                const double qw = last_pose.q[0], qx = last_pose.q[1], qy = last_pose.q[2], qz = last_pose.q[3];
+                const double yaw_deg = std::atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz)) * (180.0 / 3.14159265358979323846);
+                const double speed = std::sqrt(static_cast<double>(last_pose.vx) * last_pose.vx + static_cast<double>(last_pose.vy) * last_pose.vy +
+                                               static_cast<double>(last_pose.vz) * last_pose.vz);
+                std::printf("[bench] 位姿=%llu 帧=%llu 丢=%llu imu=%.1fHz feat=%d pos=(%+.2f,%+.2f,%+.2f)m vel=(%+.2f,%+.2f,%+.2f) |v|=%.2fm/s yaw=%+.1f° %s\n",
+                            static_cast<unsigned long long>(poses), static_cast<unsigned long long>(st.frames_fed),
+                            static_cast<unsigned long long>(st.frames_dropped), st.imu_hz, last_features, last_pose.x, last_pose.y, last_pose.z,
+                            last_pose.vx, last_pose.vy, last_pose.vz, speed, yaw_deg, state);
+            } else {
+                std::printf("[bench] 位姿=%llu 帧=%llu 丢=%llu imu=%.1fHz feat=%d %s\n", static_cast<unsigned long long>(poses),
+                            static_cast<unsigned long long>(st.frames_fed), static_cast<unsigned long long>(st.frames_dropped), st.imu_hz, last_features,
+                            state);
+            }
             std::fflush(stdout);
         }
 
