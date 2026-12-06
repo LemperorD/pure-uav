@@ -1,10 +1,10 @@
 # VIO
 
-基于仓库内的 OpenVINS，用单目图像、飞控 IMU 和可选深度估计位姿；运行不依赖 ROS。
-机载 `main` 集成 VIO，`vio_live` 用于实时调试和录制，`vio_offline` 用于回放。
+基于仓库内的 OpenVINS，用 AR0234 双目图像与相机内置 ICM-42688-P IMU 估计位姿；运行不依赖 ROS。
+机载 `main` 集成 VIO，`vio_live` / `vio_bench` 用于实时调试和录制，`vio_offline` 用于回放。
 
 - `apps/`：实时、离线入口；`src/` 和 `include/`：估计器与运行时。
-- `config/`：运行参数和相机／IMU 标定链，包含 `gemini_640x480/` 和 `gemini_1920x1080/`。
+- `config/`：运行参数和相机／IMU 标定链，包含 `ar0234_stereo/`。
 - `scripts/`、`tools/`、`tests/`：启动、分析和测试；`third_party/open_vins/` 为构建依赖。
 
 相机内参、相机–IMU 外参、IMU 噪声和加速度标定工具已迁至 `calibration_for_vio`。
@@ -33,12 +33,12 @@ bash scripts/run_vio_live.sh --demo --out out/run1 -- --record src/vio/datasets/
 bash scripts/run_vio_live.sh --debug        # 默认飞行模式 + 同步录制 out/rec_<时间戳> + 全量参数快照
 bash scripts/run_vio_live.sh --demo --debug # 手持演示 + 录制 + 参数快照
 ./bin/vio_offline --dataset src/vio/datasets/run1 \
-  --config-dir src/vio/config/gemini_1920x1080 --init-threads 1 \
+  --config-dir src/vio/config/ar0234_stereo --init-threads 1 \
   --tum-out out/run1/replay.tum
 ```
 
 实时脚本默认向飞控发送位姿且不开预览窗口（等同 `--fly`；手持演示请加 `--demo`），输出和录制路径相对仓库根目录。按时间戳命名的 `out/live_*` 和 `out/rec_*` 共享 5 GB 磁盘预算，超限按日期清理，详见[日志磁盘预算](../../assets/docs/vio.md#日志磁盘预算)。
-在线默认使用 `config/camera.yaml` 的 640×480 配置。切换到 1920×1080 时，给脚本传入 `-- --camera-config config/camera_1920x1080.yaml`。
+在线默认使用 `config/camera.yaml`（AR0234 `1920×1200@30` 双目 + 内置 IMU，指向 `src/vio/config/ar0234_stereo`）。
 在所选相机配置中调整帧率、深度开关或在线标定。在 `config/driver.yaml` 中修改 IMU 请求间隔。
 实时入口可分别用 `--camera-config` 和 `--driver-config` 指定其他配置文件；离线回放仍按数据集选择 `--config-dir`。
 对比飞行录制时，可用 `--zupt-off-window START END` 按解锁时间关闭零速更新。时间相对数据集第一帧图像，区间为 `[START, END)`，可重复指定。

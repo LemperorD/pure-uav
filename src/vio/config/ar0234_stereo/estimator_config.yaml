@@ -1,17 +1,12 @@
 %YAML:1.0
 ---
 #=====================================================================================
-# AR0234 双目全局快门 + 内置 ICM-42688-P IMU 的 OpenVINS 配置（骨架）
+# AR0234 双目全局快门 + 内置 ICM-42688-P IMU 的 OpenVINS 配置
 #
 # 工况：UVC 单流 4000x1200@30fps MJPG
 #       = 左侧 160px 数据条（11 组 IMU + 曝光时间）+ 左目 1920x1200 + 右目 1920x1200
-#       VIO 只吃左右目灰度（1920x1200）+ 内嵌 IMU（300Hz，硬件同步）
-#
-# 【未填项】本目录下 kalibr_imucam_chain.yaml / kalibr_imu_chain.yaml 里所有
-#   "TODO" 标记的字段都必须用 calibration_for_vio/stereo_imu 的标定结果替换。
-#   未填时 VIO 会在启动阶段被拒绝（ShmCameraSource 会检查内参有效性），这是故意的。
-#
-# 填写顺序见同目录 README.md。
+#       VIO 只吃左右目灰度（1920x1200）+ 内嵌 IMU（301.06 Hz，硬件同步）
+# 标定溯源见同目录 PROVENANCE.json。
 #=====================================================================================
 verbosity: INFO
 use_fej: true
@@ -21,14 +16,14 @@ integration: rk4
 use_stereo: true
 max_cameras: 2
 
-# 标定好的量默认不再在线估计，减少自由度；如果标定质量不够，可逐个打开对比。
-calib_cam_extrinsics: false   # T_imu_cam0（含 cam1 相对位姿由 chain 固定）
+# 标定好的量默认不再在线估计，减少自由度；如果实测有漂移，可逐个打开对比。
+calib_cam_extrinsics: false   # T_imu_cam0 / T_imu_cam1 由标定链固定
 calib_cam_intrinsics: false
-calib_cam_timeoffset: false   # 硬件同步，时移是常数（由 chain 的 timeshift_cam_imu 给出）
+calib_cam_timeoffset: false   # 硬件同步，固定时移由 chain 的 timeshift_cam_imu（+5.58ms）给出
 calib_imu_intrinsics: false
 calib_imu_g_sensitivity: false
 
-max_clones: 15                # 30fps 下约 0.5s。原单目配置 11 是给 21~30fps 的，60fps 会太短
+max_clones: 15                # 30fps 下约 0.5s
 max_slam: 50
 max_slam_in_update: 25
 max_msckf_in_update: 40
@@ -39,14 +34,12 @@ feat_rep_slam: ANCHORED_MSCKF_INVERSE_DEPTH
 feat_rep_aruco: ANCHORED_MSCKF_INVERSE_DEPTH
 
 #=====================================================================================
-# ZUPT：保留，但所有阈值都要按新 IMU（ICM-42688-P）和新焦距重新标定。
-# 下面的数是从 640x480/MicoAir 那套照搬的，只是占位，等实机数据后重算。
+# ZUPT：待按 ICM-42688-P 实机静置与降采样后（960x600，fx≈297.6px）像素尺度复核
 #=====================================================================================
 try_zupt: true
 zupt_chi2_multipler: 5
-zupt_max_velocity: 0.50
+zupt_max_velocity: 0.5
 zupt_noise_multiplier: 10
-# 像素域阈值：按 1920 宽（f≈489px，126° HFOV）重算，640 宽的 0.7px 不能直接搬
 zupt_max_disparity: 1.5
 zupt_only_at_beginning: false
 zupt_max_omega_deg: 2.0
@@ -56,9 +49,7 @@ zupt_min_still_frames: 10
 zupt_v_only: true
 
 #=====================================================================================
-# 初始化
-#   30fps 输入、双目视差充分 → 动态初始化即可；不需要深度初始化。
-#   init_max_disparity 是像素量，按 1920 宽重算（原 640 宽是 10px）。
+# 初始化：30fps 双目视差充分，使用动态初始化
 #=====================================================================================
 init_window_time: 1.0
 init_imu_thresh: 0.6
@@ -87,7 +78,7 @@ filepath_std: /tmp/ov_estimate_std.txt
 filepath_gt: /tmp/ov_groundtruth.txt
 
 #=====================================================================================
-# 特征跟踪：num_pts 会被 OpenVINS 按相机数均分，600 → 每目 300
+# 特征跟踪：num_pts 会被 OpenVINS 按相机数均分，600 -> 每目 300
 #=====================================================================================
 use_klt: true
 num_pts: 600
@@ -97,14 +88,14 @@ grid_y: 5
 min_px_dist: 10
 knn_ratio: 0.7
 track_frequency: 60.0
-downsample_cameras: true      # 2000x600/目 → 每目 1000x600，KLT 成本约降到 1/4
+downsample_cameras: true      # 1920x1200/目 -> 每目 960x600（OpenVINS 自动将内参与分辨率减半）
 num_opencv_threads: 4
 histogram_method: CLAHE
 use_aruco: false
 num_aruco: 1024
 downsize_aruco: true
 
-# 观测噪声：按 1920 宽的新像素尺度重调（TODO：用标定后的重投影误差定）
+# 观测噪声：待上机实测结合重投影残差微调
 up_msckf_sigma_px: 1.2
 up_msckf_chi2_multipler: 3
 up_slam_sigma_px: 1.2
@@ -115,3 +106,6 @@ use_mask: false
 
 relative_config_imu: kalibr_imu_chain.yaml
 relative_config_imucam: kalibr_imucam_chain.yaml
+topic_imu: /imu0
+topic_camera0: /cam0/image_raw
+topic_camera1: /cam1/image_raw

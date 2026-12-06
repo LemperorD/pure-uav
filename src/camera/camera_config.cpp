@@ -62,9 +62,8 @@ bool loadCaptureConfig(const YAML::Node& root, CaptureConfig& out, std::string& 
         if (chain.empty()) return fail("missing relative_config_imucam in " + estimator_path);
         config.vio_config_dir = dir.string();
         config.color_calibration_path = (dir / chain).string();
-        // 深度测距标定只对带原生深度的后端有意义；UVC 双目靠视差测距，
-        // 且标定链里 cam0 可能是未填的占位值，这里不能强行解析。
-        if (backend != "uvc" && config.use_depth) {
+        // 解析 cam0 内参/畸变与分辨率，供制导与启动期一致性校验使用。
+        if (config.use_depth || backend == "uvc") {
             std::string why;
             if (!loadRangeColorCalibration(config.color_calibration_path, config.width, config.height, config.color, &why)) return fail(why);
         }
