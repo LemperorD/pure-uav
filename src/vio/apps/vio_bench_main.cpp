@@ -27,6 +27,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 #include <opencv2/highgui.hpp>
@@ -867,20 +868,31 @@ int main(int argc, char** argv) {
         if (last_report_ns == 0 || now_ns - last_report_ns >= 1000000000ULL) {
             last_report_ns = now_ns;
             const auto st = runtime.stats();
-            const char* state = runtime.publishable() ? "OK" : "等待初始化/时间基";
+            const bool tty = ::isatty(STDOUT_FILENO) != 0;
+            const char* c_reset = tty ? "\033[0m" : "";
+            const char* c_tag = tty ? "\033[1;36m" : "";
+            const char* c_dim = tty ? "\033[2m" : "";
+            const char* c_pos = tty ? "\033[1;33m" : "";
+            const char* c_vel = tty ? "\033[36m" : "";
+            const char* c_feat = tty ? (last_features < 20 ? "\033[1;31m" : (last_features < 40 ? "\033[33m" : "\033[32m")) : "";
+            const bool ok = runtime.publishable();
+            const char* c_state = tty ? (ok ? "\033[1;32m" : "\033[1;33m") : "";
+            const char* state = ok ? "OK" : "等待初始化/时间基";
             if (has_last_pose) {
                 const double qw = last_pose.q[0], qx = last_pose.q[1], qy = last_pose.q[2], qz = last_pose.q[3];
                 const double yaw_deg = std::atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz)) * (180.0 / 3.14159265358979323846);
                 const double speed = std::sqrt(static_cast<double>(last_pose.vx) * last_pose.vx + static_cast<double>(last_pose.vy) * last_pose.vy +
                                                static_cast<double>(last_pose.vz) * last_pose.vz);
-                std::printf("[bench] 位姿=%llu 帧=%llu 丢=%llu imu=%.1fHz feat=%d pos=(%+.2f,%+.2f,%+.2f)m vel=(%+.2f,%+.2f,%+.2f) |v|=%.2fm/s yaw=%+.1f° %s\n",
-                            static_cast<unsigned long long>(poses), static_cast<unsigned long long>(st.frames_fed),
-                            static_cast<unsigned long long>(st.frames_dropped), st.imu_hz, last_features, last_pose.x, last_pose.y, last_pose.z,
-                            last_pose.vx, last_pose.vy, last_pose.vz, speed, yaw_deg, state);
+                std::printf("%s[bench]%s %s位姿=%llu 帧=%llu 丢=%llu imu=%.1fHz%s %sfeat=%d%s %spos=(%+.2f,%+.2f,%+.2f)m%s %svel=(%+.2f,%+.2f,%+.2f) |v|=%.2fm/s yaw=%+.1f°%s %s%s%s\n",
+                            c_tag, c_reset, c_dim, static_cast<unsigned long long>(poses), static_cast<unsigned long long>(st.frames_fed),
+                            static_cast<unsigned long long>(st.frames_dropped), st.imu_hz, c_reset, c_feat, last_features, c_reset, c_pos,
+                            last_pose.x, last_pose.y, last_pose.z, c_reset, c_vel, last_pose.vx, last_pose.vy, last_pose.vz, speed, yaw_deg, c_reset,
+                            c_state, state, c_reset);
             } else {
-                std::printf("[bench] 位姿=%llu 帧=%llu 丢=%llu imu=%.1fHz feat=%d %s\n", static_cast<unsigned long long>(poses),
-                            static_cast<unsigned long long>(st.frames_fed), static_cast<unsigned long long>(st.frames_dropped), st.imu_hz, last_features,
-                            state);
+                std::printf("%s[bench]%s %s位姿=%llu 帧=%llu 丢=%llu imu=%.1fHz%s %sfeat=%d%s %s%s%s\n", c_tag, c_reset, c_dim,
+                            static_cast<unsigned long long>(poses), static_cast<unsigned long long>(st.frames_fed),
+                            static_cast<unsigned long long>(st.frames_dropped), st.imu_hz, c_reset, c_feat, last_features, c_reset, c_state, state,
+                            c_reset);
             }
             std::fflush(stdout);
         }
