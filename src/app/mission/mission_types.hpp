@@ -157,6 +157,13 @@ struct MissionConfig {
     double press_reapply_timeout_s = 5.00;
     // 顶压结束后先沿法向反向后撤的距离，到位后再回起飞点。
     double press_exit_backoff_m = 0.80;
+    // 后撤卡死判定：进入 Recoil 超过该时长、且离板心仍小于半径，就判定被结构卡住。
+    double recoil_stuck_timeout_s = 2.0;
+    double recoil_stuck_radius_m = 0.30;
+    // 命中后退让点的抬升量：必须先离开板面再水平后撤，否则会沿板面刮住。
+    double press_exit_climb_m = 0.55;
+    // 脱离开板面的时间预算：够飞完 backoff+climb 即可，超时后交给返航点。
+    double press_exit_timeout_s = 4.0;
     // 允许的最大接触恢复次数和接触 episode 数；0 表示不限制。
     int press_max_recover_count = 2;
     int press_max_episodes = 3;

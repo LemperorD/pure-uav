@@ -37,7 +37,7 @@ mission:
   # 相机水平前视时对板的俯角约 62°，超出垂直视场，YOLO 永远看不到目标。
   search_north_m: 1.099951
   search_east_m: 11.703000
-  search_altitude_m: -0.528857
+  search_altitude_m: -0.420000
 
   strike_north_m: 1.099960
   strike_east_m: 12.553253
@@ -53,11 +53,11 @@ mission:
   strike_normal_down_m: 0.887011
   strike_standoff_m: 0.80
 
-  camera_height_above_body_m: 0.1188
-  camera_forward_offset_m: 0.06195
+  camera_height_above_body_m: 0.0792
+  camera_forward_offset_m: 0.0413
   camera_lateral_offset_m: 0.0
   # ROI 边长：板在 0.8 m 处约占 80 px，200 px 窗口留够投影误差与机身姿态抖动的余量。
-  roi_size_px: 200.0
+  roi_size_px: 0.0
   roi_max_range_m: 6.0
   # 注意：strike 段的 u 误差是 u - (search_yaw_center_u_px + strike_align_u_offset_px)，
   # 两者是相加关系。中心已由下面 search_yaw_center_u_px 收到 455，这里必须归零，
@@ -84,7 +84,7 @@ mission:
   search_yaw_candidate_hold_s: 0.50
   search_yaw_candidate_rate_rps: 0.12
 
-  impact_hold_s: 0.8
+  impact_hold_s: 0.300000
   retreat_distance_m: 2.5
   retreat_speed_mps: 1.0
 
@@ -98,7 +98,7 @@ mission:
   # 这里填真实水平间距。0.35 m 实测 5 轮 10/0/0/7/0：后撤越远，无视觉段的
   # 高度漂移越大，3 轮一次都没碰到板。回到 0.21 m（等价于旧 0.45 m 三维法向
   # 退出来的 0.208 m 水平间距，历史最优），语义改成水平但距离不变。
-  rehit_backoff_m: 0.21
+  rehit_backoff_m: 0.14
   rehit_backoff_speed_mps: 0.90
   rehit_settle_s: 0.10
   rehit_backoff_timeout_s: 2.50
@@ -109,29 +109,30 @@ mission:
   rehit_confirm_guard_s: 0.10
 
   # 多轮模式下不走持续顶压，命中即进入 Recoil。
-  press_duration_s: 0.0
-  press_depth_m: 0.14
+  press_duration_s: 0.000000
+  press_depth_m: 0.020000
   press_forward_speed_mps: 0.12
   press_altitude_offset_m: -0.03
   press_contact_loss_timeout_s: 0.35
   press_wall_timeout_s: 0.0
   press_recover_backoff_m: 0.40
-  press_recover_timeout_s: 1.00
+  press_recover_timeout_s: 3.000000
   press_reapply_timeout_s: 5.00
-  press_exit_backoff_m: 0.80
+  press_exit_backoff_m: 1.200000
+  press_exit_climb_m: 0.550000
   press_max_recover_count: 0
   press_max_episodes: 0
 
   preflight_timeout_s: 10.0
   setup_timeout_s: 10.0
-  takeoff_timeout_s: 25.0
+  takeoff_timeout_s: 40.0
   cruise_timeout_s: 20.0
   search_timeout_s: 30.0
   # 单轮打击窗口：视觉对正 + 压入。
   strike_timeout_s: 12.0
   return_timeout_s: 40.0
   landing_timeout_s: 45.0
-  mission_timeout_s: 120.0
+  mission_timeout_s: 170.0
 
   request_retry_s: 1.0
   prestream_s: 1.5

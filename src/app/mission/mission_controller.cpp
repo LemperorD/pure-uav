@@ -268,7 +268,16 @@ void MissionController::finishMultiHit(const MissionInput& input) {
     if (away_norm > 1e-6) {
         retreat_dir_ = away / away_norm;
     }
-    retreat_mode_ = true;
+    // 关键：撞后机体常骑在板的上沿/凹槽里，此时直接下发返航点（水平 12 m、
+    // 垂直 5.5 m）会让位置环压机头往前冲，一低头就顶回板上，实测原地不动 90 s。
+    // 必须先垂直抬升脱离接触，再水平后撤，所以这里复用顶压退出段：
+    // 目标点 = 板心沿法向退 press_exit_backoff_m、再抬 press_exit_climb_m。
+    press_exit_ned_ = strike_ned_ - Vec3{strike_dir_ned_.x * config_.press_exit_backoff_m,
+                                         strike_dir_ned_.y * config_.press_exit_backoff_m,
+                                         0.0};
+    press_exit_ned_.z = strike_ned_.z - config_.press_exit_climb_m;
+    press_exit_mode_ = true;
+    retreat_mode_ = false;
     reason_ = MissionReason::kNone;
     enter(MissionState::kReturnHome, input.now_s);
 }
@@ -279,7 +288,10 @@ void MissionController::pressReturn(MissionReason reason, const MissionInput& in
     // 顶压结束后用位置目标先退到板外；纯速度后撤在持续接触下会被接触力抵消，
     // 实测会卡在板上直到 return/landing 超时。
     press_exit_ned_ = strike_ned_ - Vec3{strike_dir_ned_.x * config_.press_exit_backoff_m, strike_dir_ned_.y * config_.press_exit_backoff_m, 0.0};
-    press_exit_ned_.z = strike_ned_.z - config_.press_altitude_offset_m;
+    // 退让点必须比撞击点高：命中后机体是"骑"在斜板/基座上，纯水平后撤等于沿板面刮，
+    // 接触力抵消推力，实测原地不动直到 return/landing 超时。
+    // 原式 strike_ned_.z - press_altitude_offset_m 在 offset=-0.03 时反而低 3 cm，必然刮板。
+    press_exit_ned_.z = strike_ned_.z - config_.press_exit_climb_m;
     press_exit_mode_ = true;
     retreat_mode_ = false;
     enter(MissionState::kReturnHome, input.now_s);
@@ -490,10 +502,13 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                     strike_dir_ned_ = Vec3{fallback_dir.x / fallback_norm, fallback_dir.y / fallback_norm, 0.0};
                 }
                 if (norm(strike_dir_ned_) > 1e-6) {
-                    // 沿板法向多推 0.02 m：刚好压住板面，又不至于撞穿板后顶到塔身。
-                    strike_push_ned_.x += strike_dir_ned_.x * 0.02;
-                    strike_push_ned_.y += strike_dir_ned_.y * 0.02;
-                    strike_push_ned_.z += strike_dir_ned_.z * 0.02;
+                    // 机头前表面在重心前方约 0.177 m。原先把重心目标放在板面之后 0.02 m，
+                    // 等于机头插进板里 0.197 m，整个前半机身越过板面落到基地斜面上，
+                    // 之后就物理嵌进结构里出不来（实测命中后 95 s 位移为 0）。
+                    // 改成重心停在板面外侧 0.14 m：机头只压进约 0.04 m，机身留在板外。
+                    strike_push_ned_.x -= strike_dir_ned_.x * 0.14;
+                    strike_push_ned_.y -= strike_dir_ned_.y * 0.14;
+                    strike_push_ned_.z -= strike_dir_ned_.z * 0.14;
                     // 进场点放在法向线上；机身先退到板外 standoff 处，再直着压进去。
                     strike_standoff_ned_.x -= strike_dir_ned_.x * config_.strike_standoff_m;
                     strike_standoff_ned_.y -= strike_dir_ned_.y * config_.strike_standoff_m;
@@ -558,7 +573,15 @@ MissionOutput MissionController::tick(const MissionInput& input) {
             // ROI 一直投到画面外（u≈700），整场 detected=0，30 s 后 search_timeout。
             // 到点本身由三维距离 dp<=0.35 保证（巡航高度与搜索高度差约 5 m，
             // 不可能在下降途中满足），这里只拦"仍在明显下沉/爬升"，放宽到与水平同量级。
-            const bool at_search_point = norm(input.ins.p - search_ned_) <= arrival_tolerance && norm(input.ins.v) <= config_.settled_speed_mps && std::abs(input.ins.v.z) <= 0.10;
+            //
+            // 2026-12-07：竖直判据改成"高度误差 或 vz"二选一。低空搜索点（板高附近，
+            // AGL<1.5 m）悬停时 EKF 的 vz 长期读到 0.18~0.20 —— 那是下视测距融合带来的
+            // 速度噪声，而高度误差其实只有 1~2 cm。用纯 vz 卡会把"已经停稳"判成没到点，
+            // 机子既不转机头也不扫描，search_timeout 空耗。水平方向仍要求真正停稳，
+            // 下降途中 |dp.z|≈5 m，两个竖直条件都不满足，不会误触发。
+            const Vec3 dp_search = input.ins.p - search_ned_;
+            const double v_xy = std::hypot(input.ins.v.x, input.ins.v.y);
+            const bool at_search_point = norm(dp_search) <= arrival_tolerance && v_xy <= config_.settled_speed_mps && (std::abs(dp_search.z) <= 0.06 || std::abs(input.ins.v.z) <= 0.10);
             if (config_.target_mode == TargetMode::kKnownPose) {
                 // 已知位姿目标：不等待 YOLO/ROI，到点并稳定后直接进入 strike。
                 yaw_scan_active_ = false;
@@ -848,6 +871,16 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                 }
                 break;
             }
+            // 卡死保护：命中后若后撤 2 s 仍离不开板面（到板心距离 < 0.30 m），
+            // 说明机体已经骑进基地板座凹槽，推力被接触力抵消——继续 Recoil→复撞
+            // 只会原地空转（实测同一坐标静止 92 s），直接结束撞击段返航。
+            if (elapsed_s >= config_.recoil_stuck_timeout_s &&
+                norm(input.ins.p - strike_ned_) < config_.recoil_stuck_radius_m) {
+                std::printf("[MISSION] recoil stuck dist=%.2f t=%.2f -> return\n",
+                            norm(input.ins.p - strike_ned_), input.now_s - started_s_);
+                finishMultiHit(input);
+                break;
+            }
             // 撞后沿板法向反向外撤到固定点。目标是相对板心的绝对点，不用“当前位置”
             // 累积，否则撞后 EKF 漂移会把每一轮的起点越带越偏。
             // 后撤只走法向的水平分量：法向 z 分量 0.887，按三维后撤 0.45 m 会同时
@@ -969,8 +1002,10 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                     press_reapply_s_ = std::max(0.0, press_reapply_s_ - tick_dt_s);
                 }
             }
-            if (press_contact_s_ >= config_.press_duration_s) {
+            if (press_contact_s_ > 0.0 && press_contact_s_ >= config_.press_duration_s) {
                 // 只有累计接触时间达标才算顶压完成；墙钟时间不参与达标判断。
+                // press_duration_s=0 时退化为"首次接触即结束"，命中后立刻转入后撤，
+                // 不再持续顶压把机身推进基地结构。
                 pressReturn(MissionReason::kNone, input);
                 break;
             }
@@ -1014,7 +1049,7 @@ MissionOutput MissionController::tick(const MissionInput& input) {
         case MissionState::kReturnHome:
             if (press_exit_mode_) {
                 // 顶压退出：位置环退到板外 0.8 m，到位/超时后再飞回起飞点。
-                if (settled(input, press_exit_ned_) || elapsed_s >= config_.press_recover_timeout_s) {
+                if (settled(input, press_exit_ned_) || elapsed_s >= config_.press_exit_timeout_s) {
                     press_exit_mode_ = false;
                 }
             } else if (retreat_mode_) {
@@ -1267,6 +1302,10 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         // dist 一次都没进到 0.09，顶着空转 12 s 直到 strike_timeout。
                         // 1.2 增益在 7 cm 偏差下只给 0.085 m/s，拉不回来。
                         const double vz_limit = (z_err_vs_center > 0.0) ? 0.40 : 0.30;
+                        // z 只用纯高度闭环：法向 z 前馈（0.67~0.90 m/s）会和 -2*z_err 的
+                        // 高度环打架，实测在垂直方向激起 -0.13~0.64 的振荡（190830），
+                        // 撞完一次被弹到板下 40 cm 再慢慢爬回，30 s 窗口里被吃掉 21 s。
+                        // 撞板冲量改由横向分量提供：把 strike_speed_mps 从 0.75 提到 1.10。
                         stage_vel.z = std::clamp(-2.0 * z_err_vs_center, -vz_limit, vz_limit);
                         if (dist_to_push <= 0.35) {
                             // 最后 0.35 m 只给速度：位置环在接近目标时会主动刹车，
@@ -1307,7 +1346,10 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         // 横向抖动会把 norm(v) 抬到 0.05~0.15，旧的 norm(v)<0.06 永远
                         // 不成立，表现为顶在板上一直不动也不退（120425 卡了 100 s，
                         // hits 停在 1，直到 RUN_TIMEOUT 掐断）。
-                        const bool stalled = dist_to_push > 0.05 && v_along < 0.06;
+                        // 卡住判据的阈值从 0.06 抬到 0.10：贴着板横向抖动会把 v_along 顶上
+                        // 0.06~0.09，旧阈值不触发，机体就一直顶在板上轻蹭（183437 的 #3/#4/#5
+                        // 冲量 0.056~0.064 N·s，卡了 8.8 s）。超时同时从 0.8 s 收到 0.40 s。
+                        const bool stalled = dist_to_push > 0.05 && v_along < 0.10;
                         if (v_along < -0.20) {
                             // 撞板反弹：机体被弹离板面。
                             if (config_.multi_hit_window_s > 0.0) {
@@ -1322,7 +1364,7 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         } else if (stalled) {
                             if (strike_stall_since_s_ < 0.0) {
                                 strike_stall_since_s_ = input.now_s;
-                            } else if (input.now_s - strike_stall_since_s_ >= 0.8) {
+                            } else if (input.now_s - strike_stall_since_s_ >= 0.40) {
                                 // 顶在基地外壳/底座上推不动：退回 standoff 重新对正再压。
                                 strike_stall_since_s_ = -1.0;
                                 if (config_.multi_hit_window_s > 0.0) {
