@@ -412,7 +412,7 @@ add_test(NAME klt_lowlight_fallback COMMAND test_klt_lowlight_fallback)
 
 # 离线"飞控时间基变化"恢复测试：需要已录数据集，没给 --dataset 时返回 77（ctest=skip）。 手动跑：
 # ./bin/test_timebase_recovery --dataset datasets/loop5 --config-dir
-# config/gemini_1920x1080
+# config/ar0234_stereo
 add_executable(
   test_timebase_recovery tests/test_timebase_recovery_offline.cpp
                          src/offline_dataset.cpp
@@ -496,7 +496,7 @@ endif()
 
 set(_zupt_fixture "${CMAKE_CURRENT_BINARY_DIR}/test_config/zupt")
 file(MAKE_DIRECTORY "${_zupt_fixture}")
-file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/config/gemini_1920x1080/"
+file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/config/ar0234_stereo/"
      DESTINATION "${_zupt_fixture}"
 )
 file(READ "${_zupt_fixture}/estimator_config.yaml" _zupt_yaml)
@@ -527,7 +527,7 @@ if(PURE_VIO_TEST_DATASET AND TARGET test_timebase_recovery)
     NAME timebase_recovery
     COMMAND
       test_timebase_recovery --dataset ${PURE_VIO_TEST_DATASET} --config-dir
-      ${CMAKE_CURRENT_SOURCE_DIR}/config/gemini_1920x1080 --warmup-frames 100
+      ${CMAKE_CURRENT_SOURCE_DIR}/config/ar0234_stereo --warmup-frames 100
       --max-after 200 --quiet
   )
   set_tests_properties(timebase_recovery PROPERTIES TIMEOUT 900)

@@ -6,12 +6,12 @@
 //   - 复用已经验证过的 VioRuntime / ShmCameraSource / VioEstimator，不复制时间逻辑。
 //
 // 三种用法：
-//   1) 实时（默认自动拉起 camera_server）：
-//        ./bin/vio_bench --camera-config config/camera-uvc.yaml
+//   1) 实时（默认自动拉起 camera_server，使用 config/camera.yaml）：
+//        ./bin/vio_bench
 //   2) 实时 + 录制双目/IMU（标定完调参复盘用）：
-//        ./bin/vio_bench --camera-config config/camera-uvc.yaml --record out/rec1
+//        ./bin/vio_bench --record out/rec1
 //   3) 回放录制数据（不需要相机、不需要 camera_server）：
-//        ./bin/vio_bench --replay out/rec1 --camera-config config/camera-uvc.yaml
+//        ./bin/vio_bench --replay out/rec1
 #include <atomic>
 #include <chrono>
 #include <cmath>

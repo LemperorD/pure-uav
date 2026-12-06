@@ -1,7 +1,6 @@
 # main 的 VIO 运行参数；相机规格、标定与就绪超时来自 camera.yaml，IMU 请求来自 driver.yaml。
 vio:
-  # 新相机没有原生深度：深度初始化/深度更新一律关闭（UVC 双目靠视差，不靠深度）。
-  # 旧 Orbbec 相机要恢复深度初始化时，把这里和 camera.use_depth 一起打开。
+  # AR0234 双目靠视差不靠原生深度：深度初始化/深度更新关闭。
   use_depth_init: false
   init_vel_zero: true
   static_init: false

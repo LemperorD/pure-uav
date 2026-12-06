@@ -2,7 +2,7 @@
 //
 // 用法示例：
 //   ./vio_offline --dataset ~/calib/datasets/run1 \
-//                 --config-dir src/vio/config/gemini_1920x1080 \
+//                 --config-dir src/vio/config/ar0234_stereo \
 //                 --csv-out src/vio/out/run1/pose.csv \
 //                 --tum-out src/vio/out/run1/traj.tum
 //
@@ -86,7 +86,7 @@ Eigen::Matrix3d rpyDegToMatrix(double roll_deg, double pitch_deg, double yaw_deg
 
 int main(int argc, char** argv) {
     std::string dataset_dir;
-    std::string config_dir = "src/vio/config/gemini_1920x1080";
+    std::string config_dir = "src/vio/config/ar0234_stereo";
     std::string estimator = "estimator_config.yaml";
     std::string csv_out;
     std::string tum_out;
