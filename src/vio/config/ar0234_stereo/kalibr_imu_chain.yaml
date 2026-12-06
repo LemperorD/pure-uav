@@ -4,11 +4,11 @@
 # AR0234 内置 ICM-42688-P IMU 标定链
 #
 # 来源：calibration_for_vio/stereo_imu/results/imu/kalibr_imu_chain.yaml（见 PROVENANCE.json）
-# 噪声策略：当前保留 Allan 实测原值（inflation=1.0）。
-#   · 飞行旋翼振动由 OpenVINS 内置的 Propagator::estimate_vibration_noise 自适应膨胀；
-#   · 若上机手持/实飞出现零偏温漂跟踪偏慢或卡方拒收，建议先将
-#     gyroscope_random_walk 放大 5~10x（约 3.6e-6 ~ 7.1e-6），
-#     必要时将白噪声密度放大 5~10x。
+# 噪声策略：保留 Allan 实测白噪声密度原值（旋翼振动由 OpenVINS 内置
+#   Propagator::estimate_vibration_noise 自适应膨胀）；
+#   零偏随机游走按板载热机温漂适度放宽（陀螺 10x、加计 2x）：
+#   · Allan 原值：sigma_w=3.593264361021638e-05, sigma_a=4.485671219317646e-04,
+#                 sigma_wb=7.133448135081773e-07, sigma_ab=4.6350519545192846e-05
 # 注：已将导出文件中的 YAML 锚点（&id001 / *id001）展开为显式矩阵，兼容 cv::FileStorage。
 #=====================================================================================
 imu0:
@@ -19,8 +19,8 @@ imu0:
     - [0.0, 0.0, 0.0, 1.0]
   gyroscope_noise_density: 3.593264361021638e-05
   accelerometer_noise_density: 0.0004485671219317646
-  gyroscope_random_walk: 7.133448135081773e-07
-  accelerometer_random_walk: 4.6350519545192846e-05
+  gyroscope_random_walk: 7.133448135081773e-06
+  accelerometer_random_walk: 9.270103909038569e-05
   rostopic: /imu0
   time_offset: 0.0
   update_rate: 301.06

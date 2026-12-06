@@ -372,6 +372,7 @@ struct Options {
     std::string replay_dir;
     bool external_camera = false;
     bool view = false;
+    bool static_init = false;
     bool init_vel_zero = true;
     bool online_timeoffset = false;
     double itb_rpy[3] = {0.0, 0.0, 0.0};
@@ -411,6 +412,7 @@ void usage(const char* argv0) {
         "  --replay DIR          回放录制数据（不打开相机、不启动 camera_server）\n"
         "  --external-camera     使用已运行的 camera_server（默认自动拉起）\n"
         "  -v, --view            打开实时轨迹窗口（俯视 XY + 高度曲线；c 清空，q/Esc 退出）\n"
+        "  --static-init         使用静态初始化（先静置 1~2 秒，再移动；倾角与零偏更准）\n"
         "  --imu-to-body-rpy R P Y  IMU→机体安装角（度）\n"
         "  --help\n",
         argv0);
@@ -450,6 +452,8 @@ bool parseArgs(int argc, char** argv, Options& out) {
             out.external_camera = true;
         } else if (arg == "--view" || arg == "-v") {
             out.view = true;
+        } else if (arg == "--static-init") {
+            out.static_init = true;
         } else if (arg == "--imu-to-body-rpy") {
             for (double& v : out.itb_rpy) {
                 v = std::atof(value("--imu-to-body-rpy"));
@@ -763,6 +767,7 @@ int main(int argc, char** argv) {
     vio_opt.verbose = true;
     vio_opt.quiet_runtime = false;
     vio_opt.use_depth_init = false;  // 新相机没有原生深度
+    vio_opt.static_init = opt.static_init;
     vio_opt.init_vel_zero = opt.init_vel_zero;
     vio_opt.estimate_camera_timeoffset = opt.online_timeoffset;
     vio_opt.R_imu_to_body = rpyDegToMatrix(opt.itb_rpy[0], opt.itb_rpy[1], opt.itb_rpy[2]);

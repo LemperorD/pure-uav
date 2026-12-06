@@ -23,10 +23,10 @@ calib_cam_timeoffset: false   # 硬件同步，固定时移由 chain 的 timeshi
 calib_imu_intrinsics: false
 calib_imu_g_sensitivity: false
 
-max_clones: 11                # 20Hz 跟踪下约 0.55s，兼顾 Zero 3W (A53) 实时性
-max_slam: 25
-max_slam_in_update: 15
-max_msckf_in_update: 20
+max_clones: 15                # 30Hz 跟踪下约 0.5s，给 62mm 短基线远景提供更充分的运动视差
+max_slam: 45
+max_slam_in_update: 25
+max_msckf_in_update: 35
 dt_slam_delay: 1
 gravity_mag: 9.81
 feat_rep_msckf: GLOBAL_3D
@@ -78,29 +78,29 @@ filepath_std: /tmp/ov_estimate_std.txt
 filepath_gt: /tmp/ov_groundtruth.txt
 
 #=====================================================================================
-# 特征跟踪：num_pts 会被 OpenVINS 按相机数均分，240 -> 每目 120（面向 Zero 3W A53 减负）
+# 特征跟踪：num_pts 会被 OpenVINS 按相机数均分，400 -> 每目 200（8 核甜点档）
 #=====================================================================================
 use_klt: true
-num_pts: 240
+num_pts: 400
 fast_threshold: 20
-grid_x: 5
-grid_y: 4
-min_px_dist: 15
+grid_x: 6
+grid_y: 5
+min_px_dist: 12
 knn_ratio: 0.7
-track_frequency: 20.0
+track_frequency: 30.0
 downsample_cameras: false     # camera_server 已通过 MJPG 1/2 IDCT 直接输出 960x600，无需再做 pyrDown
-num_opencv_threads: 2         # 留核给 camera_server 解 MJPG，避免 4 核 A53 互相抢占
-histogram_method: NONE
+num_opencv_threads: 4
+histogram_method: CLAHE
 use_aruco: false
 num_aruco: 1024
 downsize_aruco: true
 
-# 观测噪声：待上机实测结合重投影残差微调
-up_msckf_sigma_px: 1.2
+# 观测噪声：按 960x600 像素尺度收紧至 0.8px（原 1.2px 按 1920 宽估算，在半分辨率下偏松）
+up_msckf_sigma_px: 0.8
 up_msckf_chi2_multipler: 3
-up_slam_sigma_px: 1.2
+up_slam_sigma_px: 0.8
 up_slam_chi2_multipler: 3
-up_aruco_sigma_px: 1.2
+up_aruco_sigma_px: 0.8
 up_aruco_chi2_multipler: 3
 use_mask: false
 
