@@ -29,7 +29,9 @@
 #include <thread>
 #include <vector>
 
+#include <opencv2/highgui.hpp>
 #include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
 #include <yaml-cpp/yaml.h>
 
 #include "camera_config.hpp"
@@ -367,6 +369,7 @@ struct Options {
     std::string record_dir;
     std::string replay_dir;
     bool external_camera = false;
+    bool view = false;
     bool init_vel_zero = true;
     bool online_timeoffset = false;
     double itb_rpy[3] = {0.0, 0.0, 0.0};
@@ -384,6 +387,7 @@ void usage(const char* argv0) {
         "  --record DIR          录制双目灰度 + IMU\n"
         "  --replay DIR          回放录制数据（不打开相机、不启动 camera_server）\n"
         "  --external-camera     使用已运行的 camera_server（默认自动拉起）\n"
+        "  -v, --view            打开实时轨迹窗口（俯视 XY + 高度曲线；c 清空，q/Esc 退出）\n"
         "  --imu-to-body-rpy R P Y  IMU→机体安装角（度）\n"
         "  --help\n",
         argv0);
@@ -417,6 +421,8 @@ bool parseArgs(int argc, char** argv, Options& out) {
             out.replay_dir = value("--replay");
         } else if (arg == "--external-camera") {
             out.external_camera = true;
+        } else if (arg == "--view" || arg == "-v") {
+            out.view = true;
         } else if (arg == "--imu-to-body-rpy") {
             for (double& v : out.itb_rpy) {
                 v = std::atof(value("--imu-to-body-rpy"));
@@ -443,6 +449,261 @@ Eigen::Matrix3d rpyDegToMatrix(double roll, double pitch, double yaw) {
          -sp,     cp * sr,                cp * cr;
     return R;
 }
+
+// 轻量实时轨迹窗口（纯 OpenCV highgui，不依赖 ROS2；仅在 --view/-v 时启用）。
+// 布局 960x620：左侧 640x620 俯视 XY（+X 朝上，+Y 朝右），右侧上 320x280 高度曲线（-Z 朝上），下 320x340 实时数值。
+class TrajView {
+  public:
+    static constexpr int kW = 960;
+    static constexpr int kH = 620;
+    static constexpr int kMapW = 640;
+    static constexpr int kSideW = kW - kMapW;
+    static constexpr int kAltH = 280;
+    static constexpr size_t kMaxPts = 20000;
+
+    bool open() {
+        if (std::getenv("DISPLAY") == nullptr && std::getenv("WAYLAND_DISPLAY") == nullptr) {
+            std::fprintf(stderr, "[bench] --view 已忽略：未检测到桌面环境（DISPLAY/WAYLAND_DISPLAY 为空）\n");
+            return false;
+        }
+        try {
+            cv::namedWindow(kWin, cv::WINDOW_NORMAL);
+            cv::resizeWindow(kWin, kW, kH);
+            opened_ = true;
+            return true;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[bench] 打开实时轨迹窗口失败: %s\n", e.what());
+            return false;
+        }
+    }
+
+    void close() {
+        if (opened_) {
+            cv::destroyWindow(kWin);
+            opened_ = false;
+        }
+    }
+
+    void push(const pure_uav::VisionPose& p) {
+        if (!trail_.empty()) {
+            const auto& prev = trail_.back();
+            const double dx = p.x - prev.x;
+            const double dy = p.y - prev.y;
+            const double dz = p.z - prev.z;
+            path_len_ += std::sqrt(dx * dx + dy * dy + dz * dz);
+        }
+        trail_.push_back({p.x, p.y, p.z});
+        if (trail_.size() > kMaxPts) {
+            trail_.pop_front();
+        }
+        last_pose_ = p;
+        has_pose_ = true;
+    }
+
+    // 返回 false 表示用户按了 q / Esc 或关闭窗口。
+    bool render(const pure_uav::VioRuntime::Stats& st, uint64_t poses, int features, int health, bool publishable) {
+        if (!opened_) return true;
+        cv::Mat canvas(kH, kW, CV_8UC3, cv::Scalar(22, 24, 28));
+
+        // 分割线
+        cv::line(canvas, {kMapW, 0}, {kMapW, kH}, cv::Scalar(58, 62, 70), 1);
+        cv::line(canvas, {kMapW, kAltH}, {kW, kAltH}, cv::Scalar(58, 62, 70), 1);
+
+        drawTopDown(canvas);
+        drawAltitude(canvas);
+        drawHud(canvas, st, poses, features, health, publishable);
+
+        cv::imshow(kWin, canvas);
+        const int key = cv::waitKey(1);
+        if (key == 'q' || key == 'Q' || key == 27) {
+            return false;
+        }
+        if (key == 'c' || key == 'C') {
+            trail_.clear();
+            path_len_ = 0.0;
+        }
+        if (cv::getWindowProperty(kWin, cv::WND_PROP_VISIBLE) < 1.0) {
+            return false;
+        }
+        return true;
+    }
+
+  private:
+    struct Pt {
+        double x, y, z;
+    };
+
+    static constexpr const char* kWin = "vio_bench - Live Trajectory";
+    bool opened_ = false;
+    bool has_pose_ = false;
+    pure_uav::VisionPose last_pose_{};
+    std::deque<Pt> trail_;
+    double path_len_ = 0.0;
+
+    void drawTopDown(cv::Mat& canvas) const {
+        const int pad = 44;
+        const int plot_w = kMapW - 2 * pad;
+        const int plot_h = kH - 2 * pad;
+
+        double min_x = -0.5, max_x = 0.5, min_y = -0.5, max_y = 0.5;
+        for (const auto& pt : trail_) {
+            min_x = std::min(min_x, pt.x);
+            max_x = std::max(max_x, pt.x);
+            min_y = std::min(min_y, pt.y);
+            max_y = std::max(max_y, pt.y);
+        }
+        const double cx = 0.5 * (min_x + max_x);
+        const double cy = 0.5 * (min_y + max_y);
+        const double span = std::max({1.0, (max_x - min_x) * 1.2, (max_y - min_y) * 1.2});
+        const double px_per_m = std::min(plot_w, plot_h) / span;
+
+        // LOCAL_FRD：+X 朝上（前），+Y 朝右（右）
+        const auto toPx = [&](double x, double y) -> cv::Point {
+            const int u = static_cast<int>(std::lround(kMapW * 0.5 + (y - cy) * px_per_m));
+            const int v = static_cast<int>(std::lround(kH * 0.5 - (x - cx) * px_per_m));
+            return {u, v};
+        };
+
+        // 自动网格间距（0.1 / 0.2 / 0.5 / 1 / 2 / 5 / 10 m）
+        double step = 0.1;
+        for (double cand : {0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0}) {
+            if (cand * px_per_m >= 55.0) {
+                step = cand;
+                break;
+            }
+        }
+        const int gx0 = static_cast<int>(std::floor((cy - span) / step));
+        const int gx1 = static_cast<int>(std::ceil((cy + span) / step));
+        const int gy0 = static_cast<int>(std::floor((cx - span) / step));
+        const int gy1 = static_cast<int>(std::ceil((cx + span) / step));
+        for (int g = gx0; g <= gx1; ++g) {
+            const cv::Point p = toPx(cx, g * step);
+            if (p.x >= 0 && p.x < kMapW) {
+                cv::line(canvas, {p.x, 0}, {p.x, kH}, g == 0 ? cv::Scalar(70, 75, 85) : cv::Scalar(38, 40, 46), 1);
+            }
+        }
+        for (int g = gy0; g <= gy1; ++g) {
+            const cv::Point p = toPx(g * step, cy);
+            if (p.y >= 0 && p.y < kH) {
+                cv::line(canvas, {0, p.y}, {kMapW - 1, p.y}, g == 0 ? cv::Scalar(70, 75, 85) : cv::Scalar(38, 40, 46), 1);
+            }
+        }
+
+        // 原点十字
+        const cv::Point origin = toPx(0.0, 0.0);
+        if (origin.x >= 0 && origin.x < kMapW && origin.y >= 0 && origin.y < kH) {
+            cv::circle(canvas, origin, 5, cv::Scalar(80, 220, 120), -1, cv::LINE_AA);
+        }
+
+        // 轨迹线（青色到亮黄渐变）
+        const size_t n = trail_.size();
+        for (size_t i = 1; i < n; ++i) {
+            const double t = static_cast<double>(i) / static_cast<double>(std::max<size_t>(1, n - 1));
+            const cv::Scalar col(static_cast<int>(220 * (1.0 - 0.7 * t)), static_cast<int>(180 + 75 * t), static_cast<int>(60 + 195 * t));
+            cv::line(canvas, toPx(trail_[i - 1].x, trail_[i - 1].y), toPx(trail_[i].x, trail_[i].y), col, 2, cv::LINE_AA);
+        }
+
+        // 当前位姿与航向箭头
+        if (has_pose_) {
+            const cv::Point cur = toPx(last_pose_.x, last_pose_.y);
+            const double qw = last_pose_.q[0], qx = last_pose_.q[1], qy = last_pose_.q[2], qz = last_pose_.q[3];
+            const double yaw = std::atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz));
+            const cv::Point tip(cur.x + static_cast<int>(std::lround(18.0 * std::sin(yaw))),
+                                cur.y - static_cast<int>(std::lround(18.0 * std::cos(yaw))));
+            cv::arrowedLine(canvas, cur, tip, cv::Scalar(80, 90, 255), 2, cv::LINE_AA, 0, 0.35);
+            cv::circle(canvas, cur, 4, cv::Scalar(255, 255, 255), -1, cv::LINE_AA);
+        }
+
+        // 标题与比例尺
+        char title[96];
+        std::snprintf(title, sizeof(title), "XY Top-Down (FRD: +X up, +Y right) | grid=%.1fm", step);
+        cv::putText(canvas, title, {14, 24}, cv::FONT_HERSHEY_SIMPLEX, 0.50, cv::Scalar(200, 205, 215), 1, cv::LINE_AA);
+    }
+
+    void drawAltitude(cv::Mat& canvas) const {
+        const int x0 = kMapW + 16;
+        const int y0 = 36;
+        const int w = kSideW - 32;
+        const int h = kAltH - 54;
+        cv::putText(canvas, "Altitude H = -Z (m)", {x0, 24}, cv::FONT_HERSHEY_SIMPLEX, 0.50, cv::Scalar(200, 205, 215), 1, cv::LINE_AA);
+        cv::rectangle(canvas, {x0, y0, w, h}, cv::Scalar(55, 60, 68), 1);
+
+        if (trail_.size() < 2) return;
+        const size_t max_show = 400;
+        const size_t start = trail_.size() > max_show ? trail_.size() - max_show : 0;
+        double h_min = -0.3, h_max = 0.3;
+        for (size_t i = start; i < trail_.size(); ++i) {
+            const double alt = -trail_[i].z;
+            h_min = std::min(h_min, alt);
+            h_max = std::max(h_max, alt);
+        }
+        const double pad = std::max(0.1, (h_max - h_min) * 0.15);
+        h_min -= pad;
+        h_max += pad;
+
+        const auto mapAlt = [&](size_t idx, double alt) -> cv::Point {
+            const double tx = static_cast<double>(idx - start) / static_cast<double>(std::max<size_t>(1, trail_.size() - 1 - start));
+            const double ty = (alt - h_min) / std::max(1e-6, h_max - h_min);
+            return {x0 + static_cast<int>(std::lround(tx * (w - 2))) + 1,
+                    y0 + h - 1 - static_cast<int>(std::lround(ty * (h - 2)))};
+        };
+
+        // 0m 参考线
+        if (0.0 >= h_min && 0.0 <= h_max) {
+            const int y_zero = mapAlt(start, 0.0).y;
+            cv::line(canvas, {x0 + 1, y_zero}, {x0 + w - 2, y_zero}, cv::Scalar(65, 70, 78), 1);
+        }
+        for (size_t i = start + 1; i < trail_.size(); ++i) {
+            cv::line(canvas, mapAlt(i - 1, -trail_[i - 1].z), mapAlt(i, -trail_[i].z), cv::Scalar(90, 215, 255), 2, cv::LINE_AA);
+        }
+        char rng[64];
+        std::snprintf(rng, sizeof(rng), "[%.2f, %.2f] m", h_min, h_max);
+        cv::putText(canvas, rng, {x0 + 6, y0 + 16}, cv::FONT_HERSHEY_SIMPLEX, 0.42, cv::Scalar(160, 165, 175), 1, cv::LINE_AA);
+    }
+
+    void drawHud(cv::Mat& canvas, const pure_uav::VioRuntime::Stats& st, uint64_t poses, int features, int health, bool publishable) const {
+        const int x = kMapW + 16;
+        int y = kAltH + 28;
+        const int dy = 24;
+        const auto put = [&](const char* text, cv::Scalar col = cv::Scalar(215, 220, 228)) {
+            cv::putText(canvas, text, {x, y}, cv::FONT_HERSHEY_SIMPLEX, 0.48, col, 1, cv::LINE_AA);
+            y += dy;
+        };
+
+        const char* status = publishable ? "TRACKING (OK)" : "WAITING INIT / CLOCK";
+        put(status, publishable ? cv::Scalar(90, 235, 140) : cv::Scalar(90, 190, 255));
+
+        char buf[96];
+        if (has_pose_) {
+            const auto& p = last_pose_;
+            const double speed = std::sqrt(static_cast<double>(p.vx) * p.vx + static_cast<double>(p.vy) * p.vy + static_cast<double>(p.vz) * p.vz);
+            const double dist0 = std::sqrt(static_cast<double>(p.x) * p.x + static_cast<double>(p.y) * p.y + static_cast<double>(p.z) * p.z);
+            const double qw = p.q[0], qx = p.q[1], qy = p.q[2], qz = p.q[3];
+            const double yaw_deg = std::atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz)) * 180.0 / 3.14159265358979323846;
+            std::snprintf(buf, sizeof(buf), "X: %+.3f m   Y: %+.3f m", p.x, p.y);
+            put(buf);
+            std::snprintf(buf, sizeof(buf), "Z: %+.3f m   H: %+.3f m", p.z, -p.z);
+            put(buf);
+            std::snprintf(buf, sizeof(buf), "|V|: %.2f m/s   Yaw: %+.1f deg", speed, yaw_deg);
+            put(buf);
+            std::snprintf(buf, sizeof(buf), "Path: %.2f m   |P|: %.2f m", path_len_, dist0);
+            put(buf);
+        } else {
+            put("Move camera smoothly to init...");
+        }
+
+        std::snprintf(buf, sizeof(buf), "Features: %d   Health: %d", features, health);
+        put(buf);
+        std::snprintf(buf, sizeof(buf), "Poses: %llu   Frames: %llu", static_cast<unsigned long long>(poses),
+                      static_cast<unsigned long long>(st.frames_fed));
+        put(buf);
+        std::snprintf(buf, sizeof(buf), "Dropped: %llu", static_cast<unsigned long long>(st.frames_dropped));
+        put(buf);
+
+        y = kH - 16;
+        cv::putText(canvas, "[c] clear trail   [q/Esc] quit", {x, y}, cv::FONT_HERSHEY_SIMPLEX, 0.44, cv::Scalar(140, 148, 160), 1, cv::LINE_AA);
+    }
+};
 
 }  // namespace
 
@@ -555,24 +816,41 @@ int main(int argc, char** argv) {
         else std::fprintf(stderr, "[WARN] 打不开 CSV 输出 %s\n", opt.csv_out.c_str());
     }
 
+    TrajView view;
+    const bool show_view = opt.view && view.open();
+
     const auto start_time = std::chrono::steady_clock::now();
     uint64_t last_pose_us = 0;
     uint64_t last_report_ns = 0;
     uint64_t poses = 0;
+    int last_features = 0;
+    int last_health = 0;
     while (!g_stop.load()) {
         pure_uav::VioPoseSnapshot snap;
         if (runtime.latestPose(snap) && snap.valid && snap.pose.timestamp_us != last_pose_us) {
             last_pose_us = snap.pose.timestamp_us;
             ++poses;
+            last_features = snap.features;
+            last_health = snap.health;
             const auto& p = snap.pose;
+            if (show_view) {
+                view.push(p);
+            }
             if (tum != nullptr) {
                 std::fprintf(tum, "%.6f %.6f %.6f %.6f %.9f %.9f %.9f %.9f\n", static_cast<double>(p.timestamp_us) * 1e-6, p.x, p.y, p.z,
                              static_cast<double>(p.q[1]), static_cast<double>(p.q[2]), static_cast<double>(p.q[3]), static_cast<double>(p.q[0]));
+                std::fflush(tum);
             }
             if (csv != nullptr) {
                 std::fprintf(csv, "%llu,%.6f,%.6f,%.6f,%.9f,%.9f,%.9f,%.9f,%.6f,%.6f,%.6f,%d,%d\n", static_cast<unsigned long long>(p.timestamp_us), p.x, p.y, p.z,
                              static_cast<double>(p.q[0]), static_cast<double>(p.q[1]), static_cast<double>(p.q[2]), static_cast<double>(p.q[3]), p.vx, p.vy, p.vz, snap.features, snap.health);
+                std::fflush(csv);
             }
+        }
+
+        if (show_view && !view.render(runtime.stats(), poses, last_features, last_health, runtime.publishable())) {
+            g_stop.store(true);
+            break;
         }
 
         const uint64_t now_ns = static_cast<uint64_t>(steadyNowNs());
@@ -595,8 +873,10 @@ int main(int argc, char** argv) {
                 break;
             }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        std::this_thread::sleep_for(std::chrono::milliseconds(show_view ? 15 : 20));
     }
+
+    view.close();
 
     runtime.stop();
     if (recorder) {
