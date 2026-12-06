@@ -23,10 +23,10 @@ calib_cam_timeoffset: false   # 硬件同步，固定时移由 chain 的 timeshi
 calib_imu_intrinsics: false
 calib_imu_g_sensitivity: false
 
-max_clones: 15                # 30fps 下约 0.5s
-max_slam: 50
-max_slam_in_update: 25
-max_msckf_in_update: 40
+max_clones: 11                # 20Hz 跟踪下约 0.55s，兼顾 Zero 3W (A53) 实时性
+max_slam: 25
+max_slam_in_update: 15
+max_msckf_in_update: 20
 dt_slam_delay: 1
 gravity_mag: 9.81
 feat_rep_msckf: GLOBAL_3D
@@ -54,11 +54,11 @@ zupt_v_only: true
 init_window_time: 1.0
 init_imu_thresh: 0.6
 init_max_disparity: 30.0
-init_max_features: 100
+init_max_features: 50
 init_dyn_use: true
 init_dyn_mle_opt_calib: false
 init_dyn_mle_max_iter: 50
-init_dyn_mle_max_time: 0.05
+init_dyn_mle_max_time: 0.10
 init_dyn_mle_max_threads: 2
 init_dyn_num_pose: 6
 init_dyn_min_deg: 10.0
@@ -78,19 +78,19 @@ filepath_std: /tmp/ov_estimate_std.txt
 filepath_gt: /tmp/ov_groundtruth.txt
 
 #=====================================================================================
-# 特征跟踪：num_pts 会被 OpenVINS 按相机数均分，600 -> 每目 300
+# 特征跟踪：num_pts 会被 OpenVINS 按相机数均分，240 -> 每目 120（面向 Zero 3W A53 减负）
 #=====================================================================================
 use_klt: true
-num_pts: 600
+num_pts: 240
 fast_threshold: 20
-grid_x: 6
-grid_y: 5
-min_px_dist: 10
+grid_x: 5
+grid_y: 4
+min_px_dist: 15
 knn_ratio: 0.7
-track_frequency: 60.0
+track_frequency: 20.0
 downsample_cameras: true      # 1920x1200/目 -> 每目 960x600（OpenVINS 自动将内参与分辨率减半）
-num_opencv_threads: 4
-histogram_method: CLAHE
+num_opencv_threads: 2         # 留核给 camera_server 解 MJPG，避免 4 核 A53 互相抢占
+histogram_method: NONE
 use_aruco: false
 num_aruco: 1024
 downsize_aruco: true

@@ -161,7 +161,10 @@ bool ShmCameraSource::pop(VioFrame& out, int timeout_ms) {
         camera::FrameMeta meta;
         uint64_t session = 0;
         uint64_t generation = 0;
-        if (reader_.readLatest(meta, payload_, session, generation)) {
+        const bool has_embedded_imu = reader_.streamMeta().has_imu != 0U;
+        const bool got_frame = has_embedded_imu ? reader_.readNext(meta, payload_, session, generation)
+                                                : reader_.readLatest(meta, payload_, session, generation);
+        if (got_frame) {
             if (session != session_ || generation != generation_ || !aliveLocked()) {
                 failLocked("camera_server session/generation changed while reading a frame");
                 return false;

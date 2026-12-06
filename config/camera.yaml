@@ -30,7 +30,7 @@ camera:
 channels:
   vio_name: /pure_uav_camera_vio
   color_name: /pure_uav_camera_color
-  slots: 3
+  slots: 6
   vio_slot_bytes: 8388608
   # left/right 使用连续 BGR（1920x1200x3）；stitched 保留原始 MJPG。
   color_slot_bytes: 8388608

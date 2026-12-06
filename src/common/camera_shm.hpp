@@ -78,6 +78,9 @@ class ShmChannelReader {
     /// payload 内为 gray | right | imu | depth | color，按 meta 的 length 切分。
     bool readLatest(FrameMeta& meta, std::vector<uint8_t>& payload, uint64_t& session, uint64_t& generation) noexcept;
 
+    /// 按序号顺序取下一帧（最旧的未读帧），用于携带内嵌 IMU 的通道，避免跳帧丢 IMU。
+    bool readNext(FrameMeta& meta, std::vector<uint8_t>& payload, uint64_t& session, uint64_t& generation) noexcept;
+
     [[nodiscard]] const StreamMeta& streamMeta() const noexcept;
     [[nodiscard]] bool writerAlive(uint64_t timeout_ns = kHeartbeatTimeoutNs) const noexcept;
     [[nodiscard]] bool closing() const noexcept;

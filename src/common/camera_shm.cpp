@@ -378,6 +378,67 @@ bool ShmChannelReader::readLatest(FrameMeta& meta, std::vector<uint8_t>& payload
     return false;
 }
 
+bool ShmChannelReader::readNext(FrameMeta& meta, std::vector<uint8_t>& payload, uint64_t& session, uint64_t& generation) noexcept {
+    if (header_ == nullptr) {
+        return false;
+    }
+    session = header_->session.load(std::memory_order_acquire);
+    generation = header_->generation.load(std::memory_order_acquire);
+    if (session != last_session_) {
+        last_session_ = session;
+        last_seq_ = 0;
+    }
+
+    // 第一遍挑序号 > last_seq_ 中最小的稳定槽（FIFO 顺序，避免跳过内嵌 IMU）。
+    int next_slot = -1;
+    uint64_t next_seq = 0;
+    for (int index = 0; index < slot_count_; ++index) {
+        const auto* candidate = slot(index);
+        const uint64_t before = candidate->seq_lock.load(std::memory_order_acquire);
+        if ((before & 1U) != 0U) {
+            continue;
+        }
+        const uint64_t seq = candidate->meta.seq;
+        if (candidate->seq_lock.load(std::memory_order_acquire) != before) {
+            continue;
+        }
+        if (seq > last_seq_ && (next_slot < 0 || seq < next_seq)) {
+            next_seq = seq;
+            next_slot = index;
+        }
+    }
+    if (next_slot < 0) {
+        return false;
+    }
+
+    const auto* chosen = slot(next_slot);
+    for (int attempt = 0; attempt < kMaxReadAttempts; ++attempt) {
+        const uint64_t before = chosen->seq_lock.load(std::memory_order_acquire);
+        if ((before & 1U) != 0U) {
+            continue;
+        }
+        const FrameMeta candidate = chosen->meta;
+        const uint64_t total = static_cast<uint64_t>(candidate.gray_bytes) + candidate.right_bytes + candidate.imu_bytes + candidate.depth_bytes + candidate.color_bytes;
+        if (candidate.seq != next_seq || total == 0 || total > header_->slot_payload_bytes) {
+            return false;  // 该槽已被写者覆盖，下一轮重新扫描
+        }
+        const auto* source = reinterpret_cast<const uint8_t*>(chosen) + kSlotHeaderBytes;
+        try {
+            payload.resize(static_cast<size_t>(total));
+        } catch (...) {
+            return false;
+        }
+        std::memcpy(payload.data(), source, static_cast<size_t>(total));
+        if (chosen->seq_lock.load(std::memory_order_acquire) != before) {
+            continue;
+        }
+        meta = candidate;
+        last_seq_ = candidate.seq;
+        return true;
+    }
+    return false;
+}
+
 const StreamMeta& ShmChannelReader::streamMeta() const noexcept {
     static const StreamMeta empty{};
     return header_ != nullptr ? header_->stream : empty;
