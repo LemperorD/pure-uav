@@ -244,7 +244,7 @@ void VioRuntime::Impl::run() noexcept {
                                                  ? (pending->exposure_mid_us > 0 && camera_clock.deviceToUnixUs(static_cast<uint64_t>(pending->exposure_mid_us), image_unix_us))
                                                  : ((mapped_us != 0 || clock.hostToFcuUs(pending->host_ns, mapped_us)) && clock.fcuToUnixUs(mapped_us, image_unix_us));
                 if (!clock_ready || !have_image_time) {
-                    if (waited > 2000000000LL) {
+                    if (camera_imu || waited > 2000000000LL) {
                         pending.reset();
                         ++st.frames_dropped;
                     }

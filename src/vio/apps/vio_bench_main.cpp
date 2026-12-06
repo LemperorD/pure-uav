@@ -522,7 +522,10 @@ class TrajView {
             trail_.clear();
             path_len_ = 0.0;
         }
-        if (cv::getWindowProperty(kWin, cv::WND_PROP_VISIBLE) < 1.0) {
+        const double visible = cv::getWindowProperty(kWin, cv::WND_PROP_VISIBLE);
+        if (visible >= 1.0) {
+            seen_visible_ = true;
+        } else if (seen_visible_ && visible >= 0.0) {
             return false;
         }
         return true;
@@ -535,6 +538,7 @@ class TrajView {
 
     static constexpr const char* kWin = "vio_bench - Live Trajectory";
     bool opened_ = false;
+    bool seen_visible_ = false;
     bool has_pose_ = false;
     pure_uav::VisionPose last_pose_{};
     std::deque<Pt> trail_;
@@ -743,7 +747,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "录制初始化失败: %s\n", error.c_str());
             return 1;
         }
-        std::printf("[bench] 录制中 → %s（cam0/ cam1/ images.csv imu.csv）\n", opt.record_dir.c_str());
+        if (opt.tum_out.empty()) opt.tum_out = (fs::path(opt.record_dir) / "traj.tum").string();
+        if (opt.csv_out.empty()) opt.csv_out = (fs::path(opt.record_dir) / "pose.csv").string();
+        std::printf("[bench] 录制中 → %s（cam0/ cam1/ images.csv imu.csv traj.tum pose.csv）\n", opt.record_dir.c_str());
     }
 
     pure_uav::camera::CameraServerProcess camera_server;

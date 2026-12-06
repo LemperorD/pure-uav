@@ -357,7 +357,7 @@ bool ShmChannelReader::readLatest(FrameMeta& meta, std::vector<uint8_t>& payload
             continue;
         }
         const FrameMeta candidate = best->meta;
-        const uint64_t total = static_cast<uint64_t>(candidate.gray_bytes) + candidate.depth_bytes + candidate.color_bytes;
+        const uint64_t total = static_cast<uint64_t>(candidate.gray_bytes) + candidate.right_bytes + candidate.imu_bytes + candidate.depth_bytes + candidate.color_bytes;
         if (candidate.seq != best_seq || total == 0 || total > header_->slot_payload_bytes) {
             return false;  // 该槽已被写者覆盖，下一轮再取
         }
