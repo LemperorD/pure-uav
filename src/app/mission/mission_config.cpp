@@ -75,6 +75,8 @@ bool loadRuntimeConfig(const std::string& path, RuntimeConfig& out, std::string&
                                                            {"recoil_stuck_radius_m", &m.recoil_stuck_radius_m},
                                                            {"press_exit_climb_m", &m.press_exit_climb_m},
                                                            {"press_exit_timeout_s", &m.press_exit_timeout_s},
+                                                           {"press_exit_climb_hold_s", &m.press_exit_climb_hold_s},
+                                                           {"press_exit_climb_speed_mps", &m.press_exit_climb_speed_mps},
                                                            {"max_setpoint_gap_s", &config.max_setpoint_gap_s}};
         for (const auto& entry : root["mission"]) {
             const auto key = entry.first.as<std::string>();

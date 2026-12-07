@@ -272,9 +272,13 @@ void MissionController::finishMultiHit(const MissionInput& input) {
     // 垂直 5.5 m）会让位置环压机头往前冲，一低头就顶回板上，实测原地不动 90 s。
     // 必须先垂直抬升脱离接触，再水平后撤，所以这里复用顶压退出段：
     // 目标点 = 板心沿法向退 press_exit_backoff_m、再抬 press_exit_climb_m。
-    press_exit_ned_ = strike_ned_ - Vec3{strike_dir_ned_.x * config_.press_exit_backoff_m,
-                                         strike_dir_ned_.y * config_.press_exit_backoff_m,
-                                         0.0};
+    const double exit_dir_h = std::hypot(strike_dir_ned_.x, strike_dir_ned_.y);
+    const double ex = exit_dir_h > 1e-6 ? strike_dir_ned_.x / exit_dir_h : 1.0;
+    const double ey = exit_dir_h > 1e-6 ? strike_dir_ned_.y / exit_dir_h : 0.0;
+    // 后撤必须按水平方向走满 press_exit_backoff_m：沿三维法向退 1.2 m 时法向竖直分量
+    // 0.887，水平只剩 0.554 m；撞后机体本来就被弹到板外 0.88 m，目标点反而落在机体
+    // 东侧，等于命令它往板里飞（实测飘到基地顶上 e=12.57 z=1.366）。
+    press_exit_ned_ = strike_ned_ - Vec3{ex * config_.press_exit_backoff_m, ey * config_.press_exit_backoff_m, 0.0};
     press_exit_ned_.z = strike_ned_.z - config_.press_exit_climb_m;
     press_exit_mode_ = true;
     retreat_mode_ = false;
@@ -287,10 +291,13 @@ void MissionController::pressReturn(MissionReason reason, const MissionInput& in
     return_ned_ = takeoff_ned_;
     // 顶压结束后用位置目标先退到板外；纯速度后撤在持续接触下会被接触力抵消，
     // 实测会卡在板上直到 return/landing 超时。
-    press_exit_ned_ = strike_ned_ - Vec3{strike_dir_ned_.x * config_.press_exit_backoff_m, strike_dir_ned_.y * config_.press_exit_backoff_m, 0.0};
-    // 退让点必须比撞击点高：命中后机体是"骑"在斜板/基座上，纯水平后撤等于沿板面刮，
-    // 接触力抵消推力，实测原地不动直到 return/landing 超时。
-    // 原式 strike_ned_.z - press_altitude_offset_m 在 offset=-0.03 时反而低 3 cm，必然刮板。
+    const double exit_dir_h = std::hypot(strike_dir_ned_.x, strike_dir_ned_.y);
+    const double ex = exit_dir_h > 1e-6 ? strike_dir_ned_.x / exit_dir_h : 1.0;
+    const double ey = exit_dir_h > 1e-6 ? strike_dir_ned_.y / exit_dir_h : 0.0;
+    // 后撤必须按水平方向走满 press_exit_backoff_m：沿三维法向退 1.2 m 时法向竖直分量
+    // 0.887，水平只剩 0.554 m；撞后机体本来就被弹到板外 0.88 m，目标点反而落在机体
+    // 东侧，等于命令它往板里飞（实测飘到基地顶上 e=12.57 z=1.366）。
+    press_exit_ned_ = strike_ned_ - Vec3{ex * config_.press_exit_backoff_m, ey * config_.press_exit_backoff_m, 0.0};
     press_exit_ned_.z = strike_ned_.z - config_.press_exit_climb_m;
     press_exit_mode_ = true;
     retreat_mode_ = false;
@@ -505,11 +512,14 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                     // 机头前表面在重心前方约 0.177 m。原先把重心目标放在板面之后 0.02 m，
                     // 等于机头插进板里 0.197 m，整个前半机身越过板面落到基地斜面上，
                     // 之后就物理嵌进结构里出不来（实测命中后 95 s 位移为 0）。
-                    // 改成重心停在板面外侧 0.14 m：机头只压进约 0.04 m，机身留在板外。
+                    // 重心停在板面外侧 0.14 m：机头只压进约 0.04 m，机身留在板外。
                     strike_push_ned_.x -= strike_dir_ned_.x * 0.14;
                     strike_push_ned_.y -= strike_dir_ned_.y * 0.14;
                     strike_push_ned_.z -= strike_dir_ned_.z * 0.14;
-                    // 进场点放在法向线上；机身先退到板外 standoff 处，再直着压进去。
+                    // 进场点放回法向线上：at_standoff 判据用的是"板面内误差"，只在进场点
+                    // 落在法向线时才有意义（改成水平进场后 ip_err 恒为 0.90，永远锁不住）。
+                    // 但 standoff 距离从 0.80 缩到 0.45：沿 27.5° 斜法向的竖直分量随之从
+                    // 0.71 m 降到 0.40 m，俯冲段不再整个人穿过板上沿（1.141 m）去勾上沿。
                     strike_standoff_ned_.x -= strike_dir_ned_.x * config_.strike_standoff_m;
                     strike_standoff_ned_.y -= strike_dir_ned_.y * config_.strike_standoff_m;
                     strike_standoff_ned_.z -= strike_dir_ned_.z * config_.strike_standoff_m;
@@ -1114,7 +1124,14 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
             break;
         case MissionState::kReturnHome:
             if (press_exit_mode_) {
-                result.setpoint = positionCommand(press_exit_ned_);
+                // 脱离段第一拍给纯垂直速度指令：位置指令会被 12 m 的水平返航误差稀释，
+                // 姿态一直压着机头，正骑在板材上时怎么都起不来（实测同一坐标 52 s）。
+                // 速度指令只有一个 z 分量，旋翼只能把机体往上推，没有可被稀释的横向通道。
+                if (input.now_s - entered_s_ < config_.press_exit_climb_hold_s) {
+                    result.setpoint = velocityCommand(Vec3{0.0, 0.0, -config_.press_exit_climb_speed_mps});
+                } else {
+                    result.setpoint = positionCommand(press_exit_ned_);
+                }
             } else if (retreat_mode_) {
                 if (input.now_s - entered_s_ < config_.impact_hold_s) {
                     // 撞板后先零速保持，给 Gazebo 物理反弹留出可见时间；

@@ -51,7 +51,7 @@ mission:
   strike_normal_north_m: 0.000011
   strike_normal_east_m: 0.461749
   strike_normal_down_m: 0.887011
-  strike_standoff_m: 0.80
+  strike_standoff_m: 0.450000
 
   camera_height_above_body_m: 0.0792
   camera_forward_offset_m: 0.0413
@@ -91,8 +91,8 @@ mission:
   # 连续撞击：从首次合格命中开始计时，窗口内不限次数地反复撞，到时返航。
   # multi_hit_count 只作为硬上限（0 = 不限，完全由时间窗收尾）。
   # multi_hit_window_s 就是“撞多久”，想改持续时间只改这一个数。
-  multi_hit_count: 0
-  multi_hit_window_s: 30.0
+  multi_hit_count: 1
+  multi_hit_window_s: 0.000000
 
   # 单轮节奏：命中后沿“法向的水平投影”后撤 → 直接压入（跳过 standoff 对正）。
   # 这里填真实水平间距。0.35 m 实测 5 轮 10/0/0/7/0：后撤越远，无视觉段的
@@ -118,7 +118,7 @@ mission:
   press_recover_backoff_m: 0.40
   press_recover_timeout_s: 3.000000
   press_reapply_timeout_s: 5.00
-  press_exit_backoff_m: 1.200000
+  press_exit_backoff_m: 1.500000
   press_exit_climb_m: 0.550000
   press_max_recover_count: 0
   press_max_episodes: 0

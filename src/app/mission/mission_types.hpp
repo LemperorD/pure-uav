@@ -164,6 +164,9 @@ struct MissionConfig {
     double press_exit_climb_m = 0.55;
     // 脱离开板面的时间预算：够飞完 backoff+climb 即可，超时后交给返航点。
     double press_exit_timeout_s = 4.0;
+    // 脱离段先用纯垂直速度指令拉起来，再交给位置环后撤。
+    double press_exit_climb_hold_s = 1.20;
+    double press_exit_climb_speed_mps = 1.20;
     // 允许的最大接触恢复次数和接触 episode 数；0 表示不限制。
     int press_max_recover_count = 2;
     int press_max_episodes = 3;
