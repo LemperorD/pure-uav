@@ -32,6 +32,14 @@ struct LocalPosition {
     float vx = 0.0F, vy = 0.0F, vz = 0.0F;  // 速度（m/s）
 };
 
+// 下视测距（MAVLink DISTANCE_SENSOR 原始报文）。
+// 仿真里由 Gazebo 的 lidar_down 经注入端口并入 MAVLink 上行流；PX4 侧 EKF2_RNG_CTRL=0
+// 不融合，所以 EKF 的 dist_bottom_valid 恒为 0，只有这里拿到的原始值可用。
+struct DistanceDown {
+    uint32_t time_boot_ms = 0;
+    float range_m = -1.0F;  // 机体正下方到反射面的距离；<0 表示无效
+};
+
 // 飞控回传 IMU（角速度 + 加速度，机体FRD）
 struct ImuData {
     uint64_t timestamp_us = 0;              // 该帧 IMU 时间戳（微秒，飞控 boot 时间）

@@ -136,6 +136,19 @@ struct MissionConfig {
     double strike_normal_down_m = 0.0;
     // 进场前先飞到板面法向线上距板 standoff 的点，再沿法向压入；避免从搜索点斜着切进去。
     double strike_standoff_m = 0.80;
+    // 低空高度基准切换到下视测距：standoff 处机体到板面的目标距离（m）。
+    // 低空时气压计被旋翼下洗抬高，EKF 的 z 比真值低约 0.30 m，位置环会据此
+    // 多下降 0.30 m，正好砸在板上沿（1.141 m）把机体掀翻（20261207_135838 实测
+    // pitch -86°、油门 100% 卡死）。测距不受下洗影响，低空只用它做垂直基准。
+    double strike_range_standoff_m = 0.40;
+    // 压到板心时同一条测距的目标值。机体下表面到板面约半个机身高，留 0.06 m
+    // 不让测距落进 0.03 m 的量程死区。
+    double strike_range_center_m = 0.06;
+    // 压入段测距闭环的实际控制量：从 latch 时的实测离板距离再往板面压多少（m）。
+    // 用相对量而非绝对目标，避开激光安装高度/机体姿态带来的绝对偏移。
+    double strike_range_descent_m = 0.14;
+    // 测距低于这个值就认为已经贴到板面，垂直通道改为只允许上升，防止压穿。
+    double strike_range_contact_m = 0.10;
     // 首次合格接触后持续顶压的时长；0 表示关闭，保持原来的“撞一次即返航”行为。
     double press_duration_s = 0.0;
     // 顶压时位置目标压入板面的深度。超过机体可用推力后会饱和，不能盲目加大。

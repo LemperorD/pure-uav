@@ -28,6 +28,18 @@ inline bool makeGuidanceIns(const Attitude& attitude, const LocalPosition& posit
     return true;
 }
 
+// 下视测距单独到达（频率和位置不同），不参与上面的姿态/位置时间对齐。
+// 缺这一路时保持 has_range=false，由调用方决定退回 EKF 高度。
+inline void attachDistanceDown(const DistanceDown& distance, double max_age_s, flight::GuidanceInsSample& out) {
+    if (!(distance.range_m > 0.0F)) {
+        out.has_range = false;
+        return;
+    }
+    out.has_range = true;
+    out.range_down_m = static_cast<double>(distance.range_m);
+    (void)max_age_s;  // 新鲜度已在 Communicator::getDistanceDown(max_age_ms) 里判过
+}
+
 inline GuidanceCmd makeGuidanceCmd(const flight::GuidanceOutput& output) {
     GuidanceCmd cmd;
     if (output.ctrl == flight::GuidanceControlMode::kAcceleration) {

@@ -65,6 +65,16 @@ mission::FlightFeedback MavlinkMissionPort::feedback(double now_s) {
         input.pose_time_s = pose_time_s_;  // 重读缓存或重复 boot 时间戳不刷新年龄。
     }
 
+    // 下视测距与姿态/位置不同源、不同频，单独挂上去。
+    // 100 ms 的窗口对应 50 Hz 上报（2 帧容错）：超过就说明激光断了，宁可退回 EKF 高度，
+    // 也不能拿一条旧读数当低空定高基准。
+    DistanceDown distance_down;
+    if (comm_.getDistanceDown(distance_down, 100)) {
+        attachDistanceDown(distance_down, 0.1, input.ins);
+    } else {
+        input.ins.has_range = false;
+    }
+
     SystemTime system_time;
     const bool system_time_ok = comm_.getSystemTime(system_time, preflight_.config().system_time_max_age_ms);
     Battery battery;

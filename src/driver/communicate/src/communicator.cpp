@@ -408,6 +408,29 @@ void Communicator::recvLoop() {
                             last_local_position_ns_.store(steadyNowNs());
                             break;
                         }
+                        case MAVLINK_MSG_ID_DISTANCE_SENSOR: {  // 下视测距（cm）
+                            mavlink_distance_sensor_t ds;
+                            mavlink_msg_distance_sensor_decode(&msg, &ds);
+                            // 只收朝下那一路。gz_lidar_to_px4.py 用
+                            // MAV_SENSOR_ROTATION_PITCH_270(=8) 标记，和机型文件里
+                            // distance_sensor.orientation=8 一致；其它方向不参与定高。
+                            // current_distance 单位是厘米；上游在无效回波时压根不发，
+                            // 所以这里不需要处理"发 0"的哨兵值。
+                            //
+                            // 量程上限 150 cm 是撞击段的硬约束：机体只要还在撞板附近，
+                            // 到板面不可能超过 1.5 m。20261207_142215 实测激光冻结在
+                            // 7.726 m（上游 scans 停止递增，PX4 仍按最后值转发），若照收
+                            // 就会算出 z_err=-7.46，飞机一直往上爬、14 s 零接触。
+                            // 这里连 last_distance_ns_ 都不推进，让它自然过期退化成 EKF 高度。
+                            constexpr uint16_t kDownRangeMaxCm = 150;
+                            if (ds.orientation == 8 && ds.current_distance > 0 && ds.current_distance <= kDownRangeMaxCm) {
+                                std::lock_guard<std::mutex> lk(distance_mutex_);
+                                distance_down_.time_boot_ms = ds.time_boot_ms;
+                                distance_down_.range_m = static_cast<float>(ds.current_distance) * 0.01F;
+                                last_distance_ns_.store(steadyNowNs());
+                            }
+                            break;
+                        }
                         case MAVLINK_MSG_ID_SYSTEM_TIME: {  // 时间戳
                             count_system_time_.fetch_add(1);
                             mavlink_system_time_t st;
@@ -817,6 +840,9 @@ void Communicator::requestDefaultStreams() {
     requestMessageInterval(MAVLINK_MSG_ID_BATTERY_STATUS, cfg_.battery_interval_us);
     requestMessageInterval(MAVLINK_MSG_ID_SYSTEM_TIME, cfg_.system_time_interval_us);
     requestMessageInterval(MAVLINK_MSG_ID_EXTENDED_SYS_STATE, 1000000);
+    // 下视测距 50 Hz：撞击段从板上 0.4 m 压到板心只有约 0.5 s，20 Hz 的采样间隔
+    // 对应 0.02 m 的漏检量，足够；再高会挤占同一链路的 IMU 带宽。
+    requestMessageInterval(MAVLINK_MSG_ID_DISTANCE_SENSOR, 20000);
 }
 
 // 各模块拿数据
@@ -860,6 +886,17 @@ bool Communicator::getImu(ImuData& out) const {
     std::lock_guard<std::mutex> lk(imu_mutex_);
     out = imu_;
     return true;
+}
+
+bool Communicator::getDistanceDown(DistanceDown& out) const {
+    return getDistanceDown(out, -1);
+}
+
+bool Communicator::getDistanceDown(DistanceDown& out, int max_age_ms) const {
+    std::lock_guard<std::mutex> lk(distance_mutex_);
+    if (!telemetryFresh(last_distance_ns_.load(), max_age_ms)) return false;
+    out = distance_down_;
+    return out.range_m > 0.0F;
 }
 
 // 【2026-10-28】逐帧 IMU 交付给 VIO。

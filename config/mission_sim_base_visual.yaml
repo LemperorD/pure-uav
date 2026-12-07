@@ -52,6 +52,19 @@ mission:
   strike_normal_east_m: 0.461749
   strike_normal_down_m: 0.887011
   strike_standoff_m: 0.450000
+  # 低空高度基准切到下视测距（MAVLink DISTANCE_SENSOR 原始值，不经 EKF）。
+  # 低空时旋翼下洗把气压计抬高，EKF 的 z 比真值低约 0.30 m：位置环据此多降
+  # 0.30 m，从板上沿 1.141 m 切进去把机体掀翻（实测 pitch -86°、油门 100% 卡死）。
+  # standoff 处目标 0.40 m（板上 0.40）；压到板心时用实测接触值 0.26 m。
+  # 之前按"激光装在下表面"取 0.06，等于多压 0.2 m 穿进板里：实测 20261207_141148
+  # 接触 57.76 s、冲量 160 N·s、机体卡在板上直到 stage_timeout。
+  strike_range_standoff_m: 0.400000
+  strike_range_center_m: 0.260000
+  # 压入段实际用相对量：从 latch 实测离板距离再往板面压 0.14 m。
+  # 绝对目标（center）只作参考，因为激光读数是"正下方最近反射面"，
+  # 板外会量到地面（1.2 m）、机上会随姿态改变，只有相对压入量是确定的。
+  strike_range_descent_m: 0.140000
+  strike_range_contact_m: 0.100000
 
   camera_height_above_body_m: 0.0792
   camera_forward_offset_m: 0.0413
@@ -120,6 +133,12 @@ mission:
   press_reapply_timeout_s: 5.00
   press_exit_backoff_m: 1.500000
   press_exit_climb_m: 0.550000
+  # 脱离段只爬升不后撤，直到高度到板心上方 press_exit_climb_m。
+  # 实测有效爬升速度约 0.3 m/s（指令 1.2 m/s 被姿态拖住），0.55 m 需约 2 s；
+  # 再加 1.5 m 水平后撤，4.0 s 边界太紧会走超时兜底，放宽到 8.0 s。
+  # 注意：这个超时只在真卡死时才会命中，正常路径靠高度判据退出。
+  press_exit_timeout_s: 8.000000
+  press_exit_climb_speed_mps: 1.200000
   press_max_recover_count: 0
   press_max_episodes: 0
 

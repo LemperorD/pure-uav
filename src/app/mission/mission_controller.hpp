@@ -71,6 +71,8 @@ class MissionController {
     bool holding_after_loss_ = false;
     bool strike_aligned_ = false;
     bool strike_approach_latched_ = false;
+    // latch 时的实测离板距离，作为压入段测距闭环的原点；<=0 表示当时没打在板上。
+    double strike_range_ref_ = -1.0;
     double strike_stall_since_s_ = -1.0;
     int hits_confirmed_ = 0;
     double last_hit_s_ = -1.0;

@@ -242,6 +242,8 @@ void MissionController::enter(MissionState state, double now_s) {
         last_target_u_px_ = 0.0;
         confirm_hit_count_ = 0;
         confirm_hit_times_s_.fill(0.0);
+        // 进入搜索段就清掉上一轮的测距原点，避免拿旧板的读数当这一轮基准。
+        strike_range_ref_ = -1.0;
     }
 }
 
@@ -1058,8 +1060,17 @@ MissionOutput MissionController::tick(const MissionInput& input) {
         }
         case MissionState::kReturnHome:
             if (press_exit_mode_) {
-                // 顶压退出：位置环退到板外 0.8 m，到位/超时后再飞回起飞点。
-                if (settled(input, press_exit_ned_) || elapsed_s >= config_.press_exit_timeout_s) {
+                // 脱离判据是"先到高度、再到位置"，不是时间硬切。
+                // 按 press_exit_timeout_s 硬切时实测只抬到 1.426 m（板心 1.081）就被交回
+                // 位置指令，水平 12 m 返航误差立刻把姿态压回去，机体又降回板上。
+                // 必须先确认已爬到板心上方 press_exit_climb_m，才允许判到位。
+                const bool cleared_height = input.ins.p.z <= press_exit_ned_.z;
+                if (cleared_height && settled(input, press_exit_ned_)) {
+                    press_exit_mode_ = false;
+                } else if (elapsed_s >= config_.press_exit_timeout_s) {
+                    // 超时兜底：记录实际高度，便于判断是姿态卡死还是爬升太慢。
+                    std::printf("[MISSION] press_exit timeout p_z=%.3f gate_z=%.3f cleared=%d t=%.2f\n",
+                                input.ins.p.z, press_exit_ned_.z, cleared_height ? 1 : 0, elapsed_s);
                     press_exit_mode_ = false;
                 }
             } else if (retreat_mode_) {
@@ -1124,10 +1135,13 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
             break;
         case MissionState::kReturnHome:
             if (press_exit_mode_) {
-                // 脱离段第一拍给纯垂直速度指令：位置指令会被 12 m 的水平返航误差稀释，
-                // 姿态一直压着机头，正骑在板材上时怎么都起不来（实测同一坐标 52 s）。
-                // 速度指令只有一个 z 分量，旋翼只能把机体往上推，没有可被稀释的横向通道。
-                if (input.now_s - entered_s_ < config_.press_exit_climb_hold_s) {
+                // 脱离分两段，顺序不可交换：
+                // 1) 没到高度：只给纯垂直速度指令。位置指令会被 12 m 的水平返航误差稀释，
+                //    姿态一直压着机头，正骑在板材上时怎么都起不来（实测同一坐标 52 s）。
+                //    速度指令只有一个 z 分量，旋翼只能把机体往上推，没有可被稀释的横向通道。
+                // 2) 到了高度：再交回位置指令做 1.5 m 水平后撤，此时机体已在板上方，
+                //    横向推力不会再把机体压在板材上。
+                if (input.ins.p.z > press_exit_ned_.z) {
                     result.setpoint = velocityCommand(Vec3{0.0, 0.0, -config_.press_exit_climb_speed_mps});
                 } else {
                     result.setpoint = positionCommand(press_exit_ned_);
@@ -1220,6 +1234,16 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         // 从斜上方切入，直接压板会擦到基地塔身/底座，表现为卡住或弹开。
                         Vec3 hold = strike_standoff_ned_;
                         hold.z += visual_altitude_trim_m_;
+                        // 低空高度基准切到下视测距 —— 但必须确认测距打在板上。
+                        // 板外时激光量到地面（1.2 m 左右），若照单全收，range_err 会把
+                        // 目标高度往下拉半米（限幅 0.5），等于把机体直接按进板里：
+                        // 20261207_142928 实测 t=40 起 pitch 就锁死在 -83.4°、油门 100%，
+                        // 之后 50 s 全是机头戳在板上顶着。
+                        // 这里只做"已经比 standoff 更低就不许再降"的单边保护，不做绝对闭环。
+                        const bool range_on_board = input.ins.has_range && input.ins.range_down_m < 0.80;
+                        if (range_on_board && input.ins.range_down_m < config_.strike_range_standoff_m) {
+                            hold.z = std::min(hold.z, input.ins.p.z);
+                        }
                         // 横向偏置同样叠到 standoff 点，保证压入线与板宽方向的修正一致。
                         hold.x += visual_lateral_trim_m_ + config_.strike_lateral_bias_m;
                         // 接近限速：距离越近速度越低，否则位置环会冲过 standoff 0.2 m 以上，
@@ -1251,6 +1275,14 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         const bool standoff_timeout = standoff_elapsed >= 6.0 && (ip_err <= 0.08 || standoff_elapsed >= 8.5);
                         if (at_standoff || standoff_timeout) {
                             strike_approach_latched_ = true;
+                            // 记录 standoff 处的实测离板距离，作为压入段测距闭环的原点。
+                            // 用相对量而不是绝对目标：激光安装高度、机体姿态都会改变读数，
+                            // 只有"从 standoff 往板面方向压多少"是确定的。
+                            // 板外（量到地面）时不取，压入段退回 EKF 高度。
+                            strike_range_ref_ = range_on_board ? input.ins.range_down_m : -1.0;
+                            std::printf("[STRIKE] standoff latch ip_err=%.3f along=%.3f p_z=%.3f rng=%.3f on_board=%d t=%.1f\n",
+                                        ip_err, along_hold, input.ins.p.z, input.ins.range_down_m,
+                                        range_on_board ? 1 : 0, standoff_elapsed);
                             if (!at_standoff) {
                                 // 没对正就放行时必须留证据：擦边失败的复盘全靠这一行。
                                 std::fprintf(stderr, "[STRIKE] standoff timeout ip_err=%.3f along=%.3f t=%.1f\n", ip_err, along_hold, standoff_elapsed);
@@ -1288,6 +1320,12 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         // 实际接触点落在板面下方约 30 mm（235547/235822 实测 v 中位 -29.3 mm，
                         // 22 段里 15 段 |v|>|u|），上抬后接触点才回到板心。
                         const double z_ref = strike_ned_.z - kStrikeHeightBiasM;
+                        // 压入段的垂直闭环：只有 latch 时测距确实打在板上（ref>0）才用，
+                        // 且用"从 standoff 往板面压多少"的相对量，避开激光安装高度和姿态
+                        // 带来的绝对偏移。途中测距突然跳远（被弹开/翻倒）立刻退回 EKF。
+                        const bool range_push_loop = strike_range_ref_ > 0.0 && input.ins.has_range &&
+                                                     input.ins.range_down_m < strike_range_ref_ + 0.25;
+                        const double range_target = strike_range_ref_ - config_.strike_range_descent_m;
                         const double z_floor = z_ref + 0.03;
                         const double z_ceil = z_ref - 0.05;
                         if (aim.z > z_floor) {
@@ -1295,6 +1333,12 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         }
                         if (aim.z < z_ceil) {
                             aim.z = z_ceil;
+                        }
+                        // 测距闭环生效时垂直方向完全交给下面的速度环：把位置目标的 z 设成
+                        // 当前 z，等于对位置环声明"垂直方向没有误差"，它就只会纠水平，
+                        // 不会再拿被下洗带偏 0.30 m 的 EKF z 去多降一段。
+                        if (range_push_loop) {
+                            aim.z = input.ins.p.z;
                         }
                         // 贴住后加压：dist 越小，法向前馈越大。已经被板挡住时这部分速度
                         // 不会真的跑出去，只会转成接触力；万一没挡住，下面的 along < -0.03
@@ -1313,7 +1357,11 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         // 0.665 m/s 向下会在 0.2 s 内把机体压过板下沿，随后被结构挡住再也出不来
                         // （235218 实测贴板 2 cm、卡在板下沿外 92 s、hits=0）。
                         // 高度改成板心闭环、限 ±0.30，水平 0.35 m/s 的进入速度保留，接触冲量仍够。
-                        const double z_err_vs_center = input.ins.p.z - z_ref;
+                        const double z_err_vs_center = range_push_loop
+                            // 测距口径：实测大于目标 = 还在板面上方，需要继续下降。
+                            // NED 下 stage_vel.z 为正才是下降，所以取 目标-实测。
+                            ? (range_target - input.ins.range_down_m)
+                            : (input.ins.p.z - z_ref);
                         // 低于板心时（NED z 更大 = 更低）要更强的上拉：122910 实测 p.z 漂到
                         // 0.64，而板底只有 0.6314——飞机整段贴在板下沿外，34 条 [PUSH] 里
                         // dist 一次都没进到 0.09，顶着空转 12 s 直到 strike_timeout。
@@ -1335,10 +1383,11 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         if (input.now_s - push_diag_last_s_ >= 0.4) {
                             push_diag_last_s_ = input.now_s;
                             const GuidanceCmd& cmd = *result.setpoint;
-                            std::printf("[PUSH] p=(%+.2f,%+.2f,%+.2f) aim=(%+.2f,%+.2f,%+.2f) dist=%.2f mode=%d v_cmd=(%+.2f,%+.2f,%+.2f) p_cmd=(%+.2f,%+.2f,%+.2f)\n",
+                            std::printf("[PUSH] p=(%+.2f,%+.2f,%+.2f) aim=(%+.2f,%+.2f,%+.2f) dist=%.2f mode=%d v_cmd=(%+.2f,%+.2f,%+.2f) p_cmd=(%+.2f,%+.2f,%+.2f) rng=%.2f%s\n",
                                         input.ins.p.x, input.ins.p.y, input.ins.p.z,
                                         aim.x, aim.y, aim.z, dist_to_push, static_cast<int>(cmd.mode),
-                                        cmd.vx, cmd.vy, cmd.vz, cmd.x, cmd.y, cmd.z);
+                                        cmd.vx, cmd.vy, cmd.vz, cmd.x, cmd.y, cmd.z,
+                                        input.ins.range_down_m, input.ins.has_range ? "" : "(no)");
                         }
                         // 俯冲保护：越过板面 3 cm 还没有接触，说明这一下擦边没撞上，
                         // 必须立刻收住。否则 0.35 m 的纯速度段会一路下压（0.67 m/s），

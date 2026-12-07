@@ -27,6 +27,11 @@ struct GuidanceInsSample {
     double q[4] = {1.0, 0.0, 0.0, 0.0};  // 姿态 [w,x,y,z]（机体→世界）
     bool has_position = false;
     bool has_attitude = false;
+    // 下视测距（机体正下方到反射面的原始距离）。
+    // 低空时 EKF 的 z 会被旋翼下洗抬高的气压读数带偏约 0.30 m，
+    // 这一段只能靠测距做高度基准；贴板时相机/VIO 同时失效，测距是唯一可靠的垂直观测量。
+    bool has_range = false;
+    double range_down_m = 0.0;
 };
 
 // 检测/视觉一帧（目标方向以像素给出；像素→视线由主循环完成）

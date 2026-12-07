@@ -101,6 +101,10 @@ class Communicator {
     bool getLocalPosition(LocalPosition& out, int max_age_ms) const;
     bool getLocalPosition(LocalPosition& out, int max_age_ms, int64_t* received_ns) const;
     bool getImu(ImuData& out) const;            // IMU数据
+    // 下视测距原始值（DISTANCE_SENSOR）。PX4 不融合时 EKF 的 dist_bottom_valid 恒 0，
+    // 低空（<0.8 m）气压计被旋翼下洗抬起约 0.30 m，只有这一路能给出真实离板高度。
+    bool getDistanceDown(DistanceDown& out) const;
+    bool getDistanceDown(DistanceDown& out, int max_age_ms) const;
     bool getSystemTime(SystemTime& out) const;  // 时间戳
     bool getSystemTime(SystemTime& out, int max_age_ms) const;
     int64_t attitudeAgeMs() const;
@@ -211,6 +215,10 @@ class Communicator {
     std::atomic<int64_t> last_attitude_ns_{0};
     std::atomic<int64_t> last_local_position_ns_{0};
     std::atomic<int64_t> last_system_time_ns_{0};
+    // 下视测距单值缓存：只有一路朝下传感器，不需要队列。
+    mutable std::mutex distance_mutex_;
+    DistanceDown distance_down_;
+    std::atomic<int64_t> last_distance_ns_{0};
     std::atomic<uint32_t> custom_mode_{0};             // 完整 custom_mode 整数值
     std::atomic<uint16_t> last_ack_command_{0};        // 最近一次 ACK 对应的命令号
     std::atomic<uint8_t> last_ack_result_{UINT8_MAX};  // 最近一次 ACK 结果（UINT8_MAX=未收到）
