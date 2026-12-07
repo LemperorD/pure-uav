@@ -1149,14 +1149,25 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
             break;
         case MissionState::kReturnHome:
             if (press_exit_mode_) {
-                // 脱离分两段，顺序不可交换：
-                // 1) 没到高度：只给纯垂直速度指令。位置指令会被 12 m 的水平返航误差稀释，
-                //    姿态一直压着机头，正骑在板材上时怎么都起不来（实测同一坐标 52 s）。
-                //    速度指令只有一个 z 分量，旋翼只能把机体往上推，没有可被稀释的横向通道。
-                // 2) 到了高度：再交回位置指令做 1.5 m 水平后撤，此时机体已在板上方，
-                //    横向推力不会再把机体压在板材上。
+                // 脱离分两段：
+                // 1) 还没到 gate 高度：沿反法向的水平投影边退边小爬。
+                //    只给纯垂直量是不够的 —— 机体正骑在板面上时垂直推力被结构吃掉，
+                //    实测 20261207_135838 纯垂直 8 s 只升 0.147 m；
+                //    20261207_154934 第二击冲量 4.9 N·s 后更彻底，return_home 40 s
+                //    水平位移 0.01 m、高度反而掉了 0.09 m，最后 return_timeout。
+                //    水平退开之后板就不再挡垂直通道，爬升才有余量。
+                // 2) 到了 gate 高度：交回位置指令做满 press_exit_backoff_m 的水平后撤，
+                //    此时机体已离开板面，横向推力不会再把机体压上去。
                 if (input.ins.p.z > press_exit_ned_.z) {
-                    result.setpoint = velocityCommand(Vec3{0.0, 0.0, -config_.press_exit_climb_speed_mps});
+                    Vec3 back{-strike_dir_ned_.x, -strike_dir_ned_.y, 0.0};
+                    const double back_norm = norm(back);
+                    if (back_norm > 1e-6) {
+                        back.x /= back_norm;
+                        back.y /= back_norm;
+                    }
+                    result.setpoint = velocityCommand(Vec3{back.x * config_.press_exit_climb_speed_mps,
+                                                          back.y * config_.press_exit_climb_speed_mps,
+                                                          -config_.press_exit_climb_speed_mps * 0.6});
                 } else {
                     result.setpoint = positionCommand(press_exit_ned_);
                 }
@@ -1410,7 +1421,13 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         const bool range_push_loop = range_est_valid_ && range_est_m_ < kRangeOnBoardM;
                         const double range_target = config_.strike_range_contact_m;
                         const double z_floor = z_ref + 0.03;
-                        const double z_ceil = z_ref - 0.05;
+                        // 上界必须贴着板心：原来的 z_ref - 0.05 让位置环把机体稳在
+                        // "板心上方 5 cm"，正好从板上沿（比板心高 6 cm）擦过去。
+                        // 20261207_160110 实测 p.z 全程停在 0.56（z_ceil=0.569），
+                        // 激光读数卡在 1.04 完全不跟随（机体根本不在板正上方），
+                        // 一次接触都没有。上界的本意是"被弹高时别追不回来"，
+                        // 留 1 cm 余量足够，不能吃掉整个接近行程。
+                        const double z_ceil = z_ref - 0.01;
                         if (!range_push_loop) {
                             // 测距不可用（还在远场量地面 / 被大姿态打飞 / 回波丢失）时，
                             // 仍用 EKF 的板心闭环，但把限幅收紧，绝不允许压到板下沿以外。
@@ -1479,7 +1496,14 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         // 俯冲保护：越过板面 3 cm 还没有接触，说明这一下擦边没撞上，
                         // 必须立刻收住。否则 0.35 m 的纯速度段会一路下压（0.67 m/s），
                         // 实测直接扎到板下 1 m 撞地，recover-alt 拉不回来。
-                        if (dist_to_push <= 0.35 && along < -0.03) {
+                        // 越界保护只在"真的压到板面以下"时才收口。原来的 along < -0.03
+                        // 把水平过冲也算进去了：p 比 push 点 east 多走 0.16 m 时
+                        // along = -0.043，飞机明明还没碰到板就被判 miss、退回 standoff。
+                        // 20261207_155734 实测 12 s 内重置 4 次（t=7.8/9.5/9.6/9.7），
+                        // 每次都在板前 0.2 m、比板心高 0.07 m 的位置打转，一次都没接触。
+                        const bool overshoot_depth = range_push_loop ? (range_est_m_ < 0.05)
+                                                                    : (input.ins.p.z > z_ref + 0.02);
+                        if (dist_to_push <= 0.35 && along < -0.03 && overshoot_depth) {
                             if (config_.multi_hit_window_s > 0.0) {
                                 // 擦边没撞上：连空两轮才回搜索点复校，单次擦边仍走快循环。
                                 ++consecutive_miss_;
