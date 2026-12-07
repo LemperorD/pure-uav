@@ -27,7 +27,7 @@ mission:
   min_target_confidence: 0.20
   target_class: 1
   target_confirm_frames: 3
-  target_confirm_window_s: 0.70
+  target_confirm_window_s: 2.000000
   navigation_px4_fallback: true
 
   target_mode: visual
@@ -127,7 +127,7 @@ mission:
   setup_timeout_s: 10.0
   takeoff_timeout_s: 40.0
   cruise_timeout_s: 20.0
-  search_timeout_s: 30.0
+  search_timeout_s: 45.000000
   # 单轮打击窗口：视觉对正 + 压入。
   strike_timeout_s: 12.0
   return_timeout_s: 40.0
