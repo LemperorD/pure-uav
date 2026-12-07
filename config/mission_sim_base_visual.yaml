@@ -64,7 +64,8 @@ mission:
   # 绝对目标（center）只作参考，因为激光读数是"正下方最近反射面"，
   # 板外会量到地面（1.2 m）、机上会随姿态改变，只有相对压入量是确定的。
   strike_range_descent_m: 0.140000
-  strike_range_contact_m: 0.100000
+  strike_range_contact_m: 0.110000
+  strike_range_ground_m: 1.480000
 
   camera_height_above_body_m: 0.0792
   camera_forward_offset_m: 0.0413

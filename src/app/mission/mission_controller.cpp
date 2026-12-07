@@ -27,6 +27,20 @@ double yawFromQuat(const double q[4]) {
     return std::atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z));
 }
 
+// 俯仰角（rad）。低空撞击段唯一的"机体还站着吗"的判据：
+// 20261207_142928 实测 t=40 起 pitch 锁死在 -83.4°、throttle 温度指令 xyz[2]=-1.00，
+// 之后 50 s 全是机头戳在板上顶着，看图只能看到"退不出来"，日志里却是姿态早废了。
+double pitchFromQuat(const double q[4]) {
+    const double w = q[0], x = q[1], y = q[2], z = q[3];
+    const double sinp = 2.0 * (w * y - z * x);
+    return (std::abs(sinp) >= 1.0) ? std::copysign(1.5707963267948966, sinp) : std::asin(sinp);
+}
+
+double rollFromQuat(const double q[4]) {
+    const double w = q[0], x = q[1], y = q[2], z = q[3];
+    return std::atan2(2.0 * (w * x + y * z), 1.0 - 2.0 * (x * x + y * y));
+}
+
 double wrapPi(double angle) {
     constexpr double kPi = 3.14159265358979323846;
     while (angle > kPi) {
@@ -1173,6 +1187,53 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
             }
             break;
         case MissionState::kStrike:
+            // 翻倒保护：低空撞击段一旦压到板上沿或基座，姿态会瞬间打到 -80° 以上
+            // （20261207_142928 ulg：t=40 起 pitch 恒为 -83.4°，thrust z = -1.00 饱和）。
+            // 之后位置环再下发什么都是对着一个已经废掉的机体，实测白烧 50 s，
+            // 而且 100% 油门顶着板会把 EKF 彻底带飞。
+            // 这里持续越界 0.4 s 就中止，让 PX4 走 failsafe，省下整轮时间去查别的。
+            if (input.ins.has_attitude) {
+                constexpr double kMaxTiltDeg = 60.0;
+                const double pitch_deg = std::abs(pitchFromQuat(input.ins.q)) * 57.29577951308232;
+                const double roll_deg = std::abs(rollFromQuat(input.ins.q)) * 57.29577951308232;
+                if (pitch_deg > kMaxTiltDeg || roll_deg > kMaxTiltDeg) {
+                    if (tilt_bad_since_s_ < 0.0) {
+                        tilt_bad_since_s_ = input.now_s;
+                    }
+                    if (input.now_s - tilt_bad_since_s_ >= 0.40) {
+                        std::fprintf(stderr, "[STRIKE] tilt abort pitch=%+.1f roll=%+.1f held=%.2f p_z=%.3f rng=%.3f latched=%d hits=%d\n",
+                                     pitch_deg, roll_deg, input.now_s - tilt_bad_since_s_,
+                                     input.ins.p.z, input.ins.range_down_m,
+                                     strike_approach_latched_ ? 1 : 0, hits_confirmed_);
+                        abort(MissionReason::kStageTimeout, input.now_s);
+                        return output(input, previous);
+                    }
+                } else {
+                    tilt_bad_since_s_ = -1.0;
+                }
+            }
+            // 下视测距的连续估计：有效帧直接用读数，无效帧用 EKF 的相对变化续推。
+            // Gazebo 的向下载荷 lidar 在贴板前 0.16 s 会把 scan 彻底停掉
+            // （20261207_153905：scans 冻结在 1551、bad 一路涨到 641、range 冻在 5.511），
+            // 恰好是本段最需要它的时刻。激光读数本身是可信的绝对量，
+            // 而 EKF 低空 z 的偏差方向都不稳定（135838 偏低 0.30、153905 偏高 0.34），
+            // 只能拿它 1.5 s 内的变化量做增量，锚点仍用最后一次激光读数。
+            if (input.ins.has_range && input.ins.range_down_m > 0.05) {
+                range_est_m_ = input.ins.range_down_m;
+                range_anchor_range_m_ = range_est_m_;
+                range_anchor_z_m_ = input.ins.p.z;
+                range_anchor_t_s_ = input.now_s;
+                range_est_valid_ = true;
+            } else if (range_est_valid_ && input.now_s - range_anchor_t_s_ <= 1.5) {
+                // NED z 增大 = 下降 = 离面更近 = range 变小
+                range_est_m_ = range_anchor_range_m_ - (input.ins.p.z - range_anchor_z_m_);
+                if (range_est_m_ < 0.03) {
+                    range_est_m_ = 0.03;
+                }
+            } else {
+                range_est_valid_ = false;
+                range_est_m_ = -1.0;
+            }
             // 撞板后常见“被弹开 + 掉高”：先纯爬升回板心上方，再交给位置环纠横向。
             // 否则位置环会一边纠横向一边爬升，姿态被占满，实测会在 0.2 m 高度卡住 20 s。
             if (input.ins.p.z > strike_ned_.z + 0.22) {
@@ -1240,9 +1301,18 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         // 20261207_142928 实测 t=40 起 pitch 就锁死在 -83.4°、油门 100%，
                         // 之后 50 s 全是机头戳在板上顶着。
                         // 这里只做"已经比 standoff 更低就不许再降"的单边保护，不做绝对闭环。
-                        const bool range_on_board = input.ins.has_range && input.ins.range_down_m < 0.80;
-                        if (range_on_board && input.ins.range_down_m < config_.strike_range_standoff_m) {
+                        const bool range_on_board = range_est_valid_ && range_est_m_ < 0.80;
+                        if (range_on_board) {
+                            // 已经在板上方：绝不允许目标高度比当前更低，否则会压到板上沿。
                             hold.z = std::min(hold.z, input.ins.p.z);
+                        } else if (range_est_valid_ && range_est_m_ > 0.60) {
+                            // 远场：机体还在板外（板只覆盖 east 12.49~12.62），激光量到地面，
+                            // range ≈ 机体离地高度（20261207_131003 标定 wz 1.226 ↔ range 1.261）。
+                            // 用它把 standoff 高度从 EKF 手里夺回来：EKF 低空偏低 0.30 时
+                            // 位置环会照着错误的目标多降一段，直接从板上沿切进去（135838）。
+                            // 限幅 ±0.25：万一打在塔身/立柱上，不能把飞机拉飞。
+                            const double z_corr = std::clamp(range_est_m_ - config_.strike_range_ground_m, -0.25, 0.25);
+                            hold.z = input.ins.p.z + z_corr;
                         }
                         // 横向偏置同样叠到 standoff 点，保证压入线与板宽方向的修正一致。
                         hold.x += visual_lateral_trim_m_ + config_.strike_lateral_bias_m;
@@ -1319,25 +1389,41 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         // 另外整体上抬 30 mm：机体滑橇/机臂在重心前下方，按重心压到板心时
                         // 实际接触点落在板面下方约 30 mm（235547/235822 实测 v 中位 -29.3 mm，
                         // 22 段里 15 段 |v|>|u|），上抬后接触点才回到板心。
+                        // 压入段的垂直闭环：以"激光到正下方反射面的距离"为唯一高度基准。
+                        //
+                        // 为什么不能用 EKF 的 z：实测低空（离板 0.3~0.6 m）EKF 高度比真值
+                        // 低约 0.30 m（20261207_135838：激光与真值一致报机上 0.34~0.37 m，
+                        // EKF 同期报 world 1.07~1.12 而真值 1.366~1.386）。位置环据此多降
+                        // 0.30 m，正好从板上沿（1.141 m）切进去，把机头插进板与基座之间。
+                        //
+                        // 为什么不能再用"latch 时刻的相对参考"：latch 判据用的是 EKF 的
+                        // 板面内误差，而 EKF 自己就骗了 0.3 m。20261207_143542 实测
+                        // t=5.6 就 latch，当时 rng=1.130（还在 1.1 m 外量到地面）、
+                        // on_board=0，ref 被置 -1，整段压入退回 EKF，于是又压穿。
+                        // 改成绝对目标后，只要测距确认打在近板结构上就直接闭环。
+                        //
+                        // 标定点：20261207_131003（中心误差 11.7 mm，历史最好）机体贴住板面
+                        // 那一刻 range 稳定在 0.09~0.12，所以绝对目标取 strike_range_contact_m
+                        // （0.11），比它小就是要往上抬，比它大就继续下降。
+                        constexpr double kRangeOnBoardM = 0.80;
                         const double z_ref = strike_ned_.z - kStrikeHeightBiasM;
-                        // 压入段的垂直闭环：只有 latch 时测距确实打在板上（ref>0）才用，
-                        // 且用"从 standoff 往板面压多少"的相对量，避开激光安装高度和姿态
-                        // 带来的绝对偏移。途中测距突然跳远（被弹开/翻倒）立刻退回 EKF。
-                        const bool range_push_loop = strike_range_ref_ > 0.0 && input.ins.has_range &&
-                                                     input.ins.range_down_m < strike_range_ref_ + 0.25;
-                        const double range_target = strike_range_ref_ - config_.strike_range_descent_m;
+                        const bool range_push_loop = range_est_valid_ && range_est_m_ < kRangeOnBoardM;
+                        const double range_target = config_.strike_range_contact_m;
                         const double z_floor = z_ref + 0.03;
                         const double z_ceil = z_ref - 0.05;
-                        if (aim.z > z_floor) {
-                            aim.z = z_floor;
-                        }
-                        if (aim.z < z_ceil) {
-                            aim.z = z_ceil;
-                        }
-                        // 测距闭环生效时垂直方向完全交给下面的速度环：把位置目标的 z 设成
-                        // 当前 z，等于对位置环声明"垂直方向没有误差"，它就只会纠水平，
-                        // 不会再拿被下洗带偏 0.30 m 的 EKF z 去多降一段。
-                        if (range_push_loop) {
+                        if (!range_push_loop) {
+                            // 测距不可用（还在远场量地面 / 被大姿态打飞 / 回波丢失）时，
+                            // 仍用 EKF 的板心闭环，但把限幅收紧，绝不允许压到板下沿以外。
+                            if (aim.z > z_floor) {
+                                aim.z = z_floor;
+                            }
+                            if (aim.z < z_ceil) {
+                                aim.z = z_ceil;
+                            }
+                        } else {
+                            // 测距可用时垂直方向完全交给下面的速度环：把位置目标的 z 设成
+                            // 当前 z，等于对位置环声明"垂直方向没有误差"，它只纠水平，
+                            // 不会再拿被下洗带偏 0.30 m 的 EKF z 去多降一段。
                             aim.z = input.ins.p.z;
                         }
                         // 贴住后加压：dist 越小，法向前馈越大。已经被板挡住时这部分速度
@@ -1360,7 +1446,7 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         const double z_err_vs_center = range_push_loop
                             // 测距口径：实测大于目标 = 还在板面上方，需要继续下降。
                             // NED 下 stage_vel.z 为正才是下降，所以取 目标-实测。
-                            ? (range_target - input.ins.range_down_m)
+                            ? (range_target - range_est_m_)
                             : (input.ins.p.z - z_ref);
                         // 低于板心时（NED z 更大 = 更低）要更强的上拉：122910 实测 p.z 漂到
                         // 0.64，而板底只有 0.6314——飞机整段贴在板下沿外，34 条 [PUSH] 里
@@ -1383,11 +1469,12 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         if (input.now_s - push_diag_last_s_ >= 0.4) {
                             push_diag_last_s_ = input.now_s;
                             const GuidanceCmd& cmd = *result.setpoint;
-                            std::printf("[PUSH] p=(%+.2f,%+.2f,%+.2f) aim=(%+.2f,%+.2f,%+.2f) dist=%.2f mode=%d v_cmd=(%+.2f,%+.2f,%+.2f) p_cmd=(%+.2f,%+.2f,%+.2f) rng=%.2f%s\n",
+                            std::printf("[PUSH] p=(%+.2f,%+.2f,%+.2f) aim=(%+.2f,%+.2f,%+.2f) dist=%.2f mode=%d v_cmd=(%+.2f,%+.2f,%+.2f) p_cmd=(%+.2f,%+.2f,%+.2f) rng=%.2f%s est=%.2f ev=%d rl=%d\n",
                                         input.ins.p.x, input.ins.p.y, input.ins.p.z,
                                         aim.x, aim.y, aim.z, dist_to_push, static_cast<int>(cmd.mode),
                                         cmd.vx, cmd.vy, cmd.vz, cmd.x, cmd.y, cmd.z,
-                                        input.ins.range_down_m, input.ins.has_range ? "" : "(no)");
+                                        input.ins.range_down_m, input.ins.has_range ? "" : "(no)",
+                                        range_est_m_, range_est_valid_ ? 1 : 0, range_push_loop ? 1 : 0);
                         }
                         // 俯冲保护：越过板面 3 cm 还没有接触，说明这一下擦边没撞上，
                         // 必须立刻收住。否则 0.35 m 的纯速度段会一路下压（0.67 m/s），

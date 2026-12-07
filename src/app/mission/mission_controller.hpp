@@ -73,6 +73,20 @@ class MissionController {
     bool strike_approach_latched_ = false;
     // latch 时的实测离板距离，作为压入段测距闭环的原点；<=0 表示当时没打在板上。
     double strike_range_ref_ = -1.0;
+    // 下视测距的连续估计：激光有效帧直接取读数，无效帧用 EKF 的相对变化续推。
+    // Gazebo 的 lidar 在贴板前 0.16 s 会把 scan 彻底停掉（20261207_153905：
+    // scans 冻结在 1551、bad 一路涨到 641，range 冻在 5.511），恰好是最需要它的时刻。
+    // EKF 的绝对值低空不可信（135838 偏低 0.30，153905 偏高 0.34，方向都不稳定），
+    // 但 1.5 s 内的变化量可信，所以用它做增量、用最后一次激光读数做锚点。
+    double range_est_m_ = -1.0;
+    double range_anchor_range_m_ = -1.0;
+    double range_anchor_z_m_ = 0.0;
+    double range_anchor_t_s_ = -1.0;
+    bool range_est_valid_ = false;
+    // 低空翻倒保护：机体一旦压到板上沿/基座就会被打到 -80° 以上，油门饱和、
+    // 姿态不可恢复，之后所有脱离/返航指令都是对着一个已经废掉的机体下发的。
+    // 记录首次越界时刻，持续超过阈值就中止本次撞击，别白烧几十秒。
+    double tilt_bad_since_s_ = -1.0;
     double strike_stall_since_s_ = -1.0;
     int hits_confirmed_ = 0;
     double last_hit_s_ = -1.0;

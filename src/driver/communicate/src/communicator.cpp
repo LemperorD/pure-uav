@@ -417,12 +417,17 @@ void Communicator::recvLoop() {
                             // current_distance 单位是厘米；上游在无效回波时压根不发，
                             // 所以这里不需要处理"发 0"的哨兵值。
                             //
-                            // 量程上限 150 cm 是撞击段的硬约束：机体只要还在撞板附近，
-                            // 到板面不可能超过 1.5 m。20261207_142215 实测激光冻结在
-                            // 7.726 m（上游 scans 停止递增，PX4 仍按最后值转发），若照收
-                            // 就会算出 z_err=-7.46，飞机一直往上爬、14 s 零接触。
-                            // 这里连 last_distance_ns_ 都不推进，让它自然过期退化成 EKF 高度。
-                            constexpr uint16_t kDownRangeMaxCm = 150;
+                            // 量程上限 200 cm：撞击段要覆盖"standoff 处打地面"这一档。
+                            // 20261207_131003 标定：激光打地面时 range ≈ 机体离地高度
+                            // （wz 1.226 / range 1.261），standoff 高度 1.48 m 对应 range
+                            // 约 1.50，正好卡在原 150 cm 限幅上。抬到 200 cm 后远场也能闭环，
+                            // 不必再退回低空误差 ±0.35 m 的 EKF。
+                            //
+                            // 仍必须过滤"冻结值"：20261207_142215 激光冻结在 7.726 m
+                            // （上游 scans 停止递增，PX4 仍按最后值转发），若照收就会算出
+                            // z_err=-7.46，飞机一直往上爬、14 s 零接触。
+                            // 这里连 last_distance_ns_ 都不推进，让它自然过期。
+                            constexpr uint16_t kDownRangeMaxCm = 200;
                             if (ds.orientation == 8 && ds.current_distance > 0 && ds.current_distance <= kDownRangeMaxCm) {
                                 std::lock_guard<std::mutex> lk(distance_mutex_);
                                 distance_down_.time_boot_ms = ds.time_boot_ms;

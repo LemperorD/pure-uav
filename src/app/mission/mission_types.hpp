@@ -149,6 +149,11 @@ struct MissionConfig {
     double strike_range_descent_m = 0.14;
     // 测距低于这个值就认为已经贴到板面，垂直通道改为只允许上升，防止压穿。
     double strike_range_contact_m = 0.10;
+    // standoff 阶段激光打的是地面（机体还在板外，板只覆盖 east 12.49~12.62），
+    // 此时 range ≈ 机体离地高度（20261207_131003 标定：wz 1.226 ↔ range 1.261）。
+    // standoff 世界高度 1.48 m 对应 range 约 1.48~1.52，取 1.48 作为远场闭环目标，
+    // 让 standoff 段也不再依赖低空偏差 ±0.35 m 的 EKF。
+    double strike_range_ground_m = 1.48;
     // 首次合格接触后持续顶压的时长；0 表示关闭，保持原来的“撞一次即返航”行为。
     double press_duration_s = 0.0;
     // 顶压时位置目标压入板面的深度。超过机体可用推力后会饱和，不能盲目加大。

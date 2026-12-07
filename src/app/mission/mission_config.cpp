@@ -65,6 +65,7 @@ bool loadRuntimeConfig(const std::string& path, RuntimeConfig& out, std::string&
                                                            {"strike_range_center_m", &m.strike_range_center_m},
                                                            {"strike_range_descent_m", &m.strike_range_descent_m},
                                                            {"strike_range_contact_m", &m.strike_range_contact_m},
+                                                           {"strike_range_ground_m", &m.strike_range_ground_m},
                                                            {"press_duration_s", &m.press_duration_s},
                                                            {"press_depth_m", &m.press_depth_m},
                                                            {"press_forward_speed_mps", &m.press_forward_speed_mps},
