@@ -1,4 +1,4 @@
-// 唯一相机采集进程：按配置选择 Orbbec 或 UVC，只在这里初始化设备。
+// 唯一相机采集进程：按配置选择 Orbbec、UVC 或 Intel RealSense，只在这里初始化设备。
 // main 内的 VIO（或独立 vio_live）与 detect_rt 从两条共享内存通道取帧。
 #include <fcntl.h>
 #include <sys/file.h>
@@ -27,10 +27,12 @@
 #include "cpu_affinity.hpp"
 #include "frame_publisher.hpp"
 #include "orbbec_camera.hpp"
+#include "realsense_camera.hpp"
 #include "uvc_camera.hpp"
 
 namespace {
 using pure_uav::OrbbecCamera;
+using pure_uav::RealSenseCamera;
 using pure_uav::UvcCamera;
 using pure_uav::camera::FramePublisher;
 using pure_uav::camera::PublisherConfig;
@@ -45,6 +47,7 @@ struct ServerConfig {
     std::string backend = "orbbec";
     OrbbecCamera::Config camera;
     UvcCamera::Config uvc;
+    RealSenseCamera::Config realsense;
     PublisherConfig publisher;
     double status_period_s = 1.0;
     int ready_timeout_ms = 5000;
@@ -53,7 +56,7 @@ struct ServerConfig {
 void usage(const char* name) {
     std::fprintf(stderr,
                  "用法: %s [选项]\n"
-                 "  相机服务：独占 Orbbec/UVC 采集，向 VIO / 检测分发共享内存帧。\n"
+                 "  相机服务：独占 Orbbec/UVC/RealSense 采集，向 VIO / 检测分发共享内存帧。\n"
                  "  --config FILE       配置文件（默认 config/camera.yaml）\n"
                  "  --check-config      只校验配置，不打开相机/不创建通道\n"
                  "  --vio-channel NAME  VIO 通道名（覆盖配置）\n"
@@ -115,8 +118,8 @@ bool loadConfig(const YAML::Node& root, ServerConfig& out, std::string& error) {
             return false;
         }
         read(cam, "backend", out.backend);
-        if (out.backend != "orbbec" && out.backend != "uvc") {
-            error = "config/camera.yaml: camera.backend must be 'orbbec' or 'uvc'";
+        if (out.backend != "orbbec" && out.backend != "uvc" && out.backend != "realsense") {
+            error = "config/camera.yaml: camera.backend must be 'orbbec', 'uvc' or 'realsense'";
             return false;
         }
         read(cam, "width", out.camera.width);
@@ -192,6 +195,49 @@ bool loadConfig(const YAML::Node& root, ServerConfig& out, std::string& error) {
             if (!UvcCamera::validateConfig(out.uvc, &error)) {
                 return false;
             }
+        } else if (out.backend == "realsense") {
+            out.realsense.width = out.camera.width;
+            out.realsense.height = out.camera.height;
+            out.realsense.fps = out.camera.fps;
+            out.realsense.use_depth = out.camera.use_depth;
+            out.realsense.warmup_frames = out.camera.warmup_frames;
+            read(cam, "serial_number", out.realsense.serial_number);
+            std::string rs_output = "ir_stereo";
+            read(cam, "output", rs_output);
+            if (!pure_uav::parseRealSenseOutput(rs_output, &out.realsense.output)) {
+                error = "config/camera.yaml: RealSense camera.output must be ir_stereo, ir_left or color";
+                return false;
+            }
+            read(cam, "depth_width", out.realsense.depth_width);
+            read(cam, "depth_height", out.realsense.depth_height);
+            read(cam, "depth_fps", out.realsense.depth_fps);
+            read(cam, "color_width", out.realsense.color_width);
+            read(cam, "color_height", out.realsense.color_height);
+            read(cam, "color_fps", out.realsense.color_fps);
+            read(cam, "enable_imu", out.realsense.enable_imu);
+            read(cam, "gyro_fps", out.realsense.gyro_fps);
+            read(cam, "accel_fps", out.realsense.accel_fps);
+            read(cam, "emitter_enabled", out.realsense.emitter_enabled);
+            readOptional(cam, "laser_power", out.realsense.laser_power);
+            readOptional(cam, "auto_exposure", out.realsense.auto_exposure);
+            readOptional(cam, "exposure", out.realsense.exposure);
+            readOptional(cam, "gain", out.realsense.gain);
+            readOptional(cam, "auto_exposure_limit_us", out.realsense.auto_exposure_limit_us);
+            readOptional(cam, "auto_gain_limit", out.realsense.auto_gain_limit);
+            readOptional(cam, "color_auto_exposure", out.realsense.color_auto_exposure);
+            readOptional(cam, "color_exposure", out.realsense.color_exposure);
+            readOptional(cam, "color_gain", out.realsense.color_gain);
+            readOptional(cam, "color_auto_white_balance", out.realsense.color_auto_white_balance);
+            readOptional(cam, "color_white_balance", out.realsense.color_white_balance);
+            read(cam, "global_time_enabled", out.realsense.global_time_enabled);
+            out.realsense.range_color_calibration_path = out.camera.range_color_calibration_path;
+            if (!out.realsense.range_color_calibration_path.empty()) {
+                out.realsense.range_color_calibration_path = locateConfig(out.realsense.range_color_calibration_path);
+                pure_uav::RangeCameraModel checked;
+                if (!pure_uav::loadRangeColorCalibration(out.realsense.range_color_calibration_path, out.realsense.width, out.realsense.height, checked, &error)) {
+                    return false;
+                }
+            }
         } else if (!out.camera.range_color_calibration_path.empty()) {
             out.camera.range_color_calibration_path = locateConfig(out.camera.range_color_calibration_path);
             pure_uav::RangeCameraModel checked;
@@ -217,9 +263,14 @@ bool loadConfig(const YAML::Node& root, ServerConfig& out, std::string& error) {
         read(channels, "color_max_hz", out.publisher.color_max_hz);
         read(channels, "ready_timeout_ms", out.ready_timeout_ms);
 
-        // UVC 只在彩色通道真正需要的那一帧解码 BGR（VIO 每帧只解灰度）。
+        // UVC / RealSense 只在彩色通道真正需要时采集/解码 BGR（VIO 每帧只用灰度）。
         if (out.backend == "uvc") {
             out.uvc.color_hz = out.publisher.color_max_hz;
+        } else if (out.backend == "realsense") {
+            out.realsense.color_hz = out.publisher.color_max_hz;
+            if (!RealSenseCamera::validateConfig(out.realsense, &error)) {
+                return false;
+            }
         }
 
         const YAML::Node runtime = root["runtime"];
@@ -242,6 +293,16 @@ bool loadConfig(const YAML::Node& root, ServerConfig& out, std::string& error) {
             const bool encoded_stitched = out.uvc.view == pure_uav::UvcView::stitched && out.uvc.pixel_format == pure_uav::ColorEncoding::jpeg;
             if (output_pixels > out.publisher.vio_payload_bytes || (!encoded_stitched && output_pixels * 3U > out.publisher.color_payload_bytes)) {
                 error = "config/camera.yaml: UVC output exceeds configured shared-memory slots";
+                return false;
+            }
+        } else if (out.backend == "realsense") {
+            const size_t pixels = static_cast<size_t>(out.realsense.width) * static_cast<size_t>(out.realsense.height);
+            const size_t depth_bytes = out.realsense.use_depth ? static_cast<size_t>(out.realsense.effectiveDepthWidth()) * static_cast<size_t>(out.realsense.effectiveDepthHeight()) * sizeof(uint16_t) : 0U;
+            const size_t imu_bytes = out.realsense.enable_imu ? pure_uav::camera::kMaxImuSamplesPerFrame * sizeof(pure_uav::camera::ShmImuSample) : 0U;
+            const size_t vio_need = pixels * (out.realsense.stereoEnabled() ? 2U : 1U) + imu_bytes + depth_bytes;
+            const size_t color_need = depth_bytes + (out.realsense.colorEnabled() ? pixels * 3U : 0U);
+            if (vio_need > out.publisher.vio_payload_bytes || color_need > out.publisher.color_payload_bytes) {
+                error = "config/camera.yaml: RealSense output exceeds configured shared-memory slots";
                 return false;
             }
         }
@@ -299,6 +360,41 @@ StreamMeta buildUvcStreamMeta(const ServerConfig& cfg) {
     meta.has_imu = cfg.uvc.embedded_imu ? 1U : 0U;
     const bool encoded_stitched = cfg.uvc.view == pure_uav::UvcView::stitched && cfg.uvc.pixel_format == pure_uav::ColorEncoding::jpeg;
     meta.color_encoding = static_cast<uint32_t>(encoded_stitched ? pure_uav::ColorEncoding::jpeg : pure_uav::ColorEncoding::bgr);
+    return meta;
+}
+
+StreamMeta buildRealSenseStreamMeta(const ServerConfig& cfg, const RealSenseCamera& camera) {
+    StreamMeta meta;
+    meta.width = static_cast<uint32_t>(cfg.realsense.width);
+    meta.height = static_cast<uint32_t>(cfg.realsense.height);
+    meta.fps = static_cast<uint32_t>(cfg.realsense.fps);
+    meta.has_depth = cfg.realsense.use_depth ? 1U : 0U;
+    meta.has_stereo = cfg.realsense.stereoEnabled() ? 1U : 0U;
+    meta.has_imu = cfg.realsense.enable_imu ? 1U : 0U;
+    meta.color_encoding = static_cast<uint32_t>(pure_uav::ColorEncoding::bgr);
+
+    const auto range = camera.rangeCalibration();
+    meta.range_calibration_valid = range.valid() ? 1U : 0U;
+    meta.color_fx = range.color.fx;
+    meta.color_fy = range.color.fy;
+    meta.color_cx = range.color.cx;
+    meta.color_cy = range.color.cy;
+    std::copy(range.depth.distortion.begin(), range.depth.distortion.end(), meta.depth_distortion);
+    std::copy(range.color.distortion.begin(), range.color.distortion.end(), meta.color_distortion);
+
+    const auto depth = camera.depthInfo();
+    meta.fx = depth.fx;
+    meta.fy = depth.fy;
+    meta.cx = depth.cx;
+    meta.cy = depth.cy;
+    meta.depth_width = static_cast<uint32_t>(depth.width);
+    meta.depth_height = static_cast<uint32_t>(depth.height);
+    for (int index = 0; index < 9; ++index) {
+        meta.R_c2d[index] = depth.R_c2d[index];
+    }
+    for (int index = 0; index < 3; ++index) {
+        meta.t_mm[index] = depth.t_mm[index];
+    }
     return meta;
 }
 
@@ -424,11 +520,19 @@ int main(int argc, char** argv) {
     }
     if (hz_override > 0) {
         cfg.publisher.color_max_hz = hz_override;
+        if (cfg.backend == "uvc") {
+            cfg.uvc.color_hz = hz_override;
+        } else if (cfg.backend == "realsense") {
+            cfg.realsense.color_hz = hz_override;
+        }
     }
     if (check_config) {
         if (cfg.backend == "uvc") {
             std::printf("[camera_server] 配置有效: backend=uvc device=%s source=%dx%d@%d output=%s %dx%d depth=0 vio=%s color=%s color_hz=%d\n", cfg.uvc.device.c_str(), cfg.uvc.width, cfg.uvc.height, cfg.uvc.fps, pure_uav::uvcViewName(cfg.uvc.view), cfg.uvc.outputWidth(), cfg.uvc.outputHeight(),
                         cfg.publisher.vio_name.c_str(), cfg.publisher.color_name.c_str(), cfg.publisher.color_max_hz);
+        } else if (cfg.backend == "realsense") {
+            std::printf("[camera_server] 配置有效: backend=realsense output=%s %dx%d@%d depth=%d imu=%d(%d/%dHz) emitter=%d vio=%s color=%s color_hz=%d\n", pure_uav::realSenseOutputName(cfg.realsense.output), cfg.realsense.width, cfg.realsense.height, cfg.realsense.fps,
+                        cfg.realsense.use_depth ? 1 : 0, cfg.realsense.enable_imu ? 1 : 0, cfg.realsense.gyro_fps, cfg.realsense.accel_fps, cfg.realsense.emitter_enabled ? 1 : 0, cfg.publisher.vio_name.c_str(), cfg.publisher.color_name.c_str(), cfg.publisher.color_max_hz);
         } else {
             std::printf("[camera_server] 配置有效: backend=orbbec %dx%d@%d depth=%d vio=%s color=%s color_hz=%d retune_interval_s=%g\n", cfg.camera.width, cfg.camera.height, cfg.camera.fps, cfg.camera.use_depth ? 1 : 0,
                         cfg.publisher.vio_name.c_str(), cfg.publisher.color_name.c_str(), cfg.publisher.color_max_hz, cfg.camera.retune_interval_s);
@@ -466,6 +570,9 @@ int main(int argc, char** argv) {
     if (cfg.backend == "uvc") {
         UvcCamera camera;
         exit_code = runCameraService(camera, cfg.uvc, cfg, publisher, [&cfg] { return buildUvcStreamMeta(cfg); }, ready_fd);
+    } else if (cfg.backend == "realsense") {
+        RealSenseCamera camera;
+        exit_code = runCameraService(camera, cfg.realsense, cfg, publisher, [&cfg, &camera] { return buildRealSenseStreamMeta(cfg, camera); }, ready_fd);
     } else {
         OrbbecCamera camera;
         exit_code = runCameraService(camera, cfg.camera, cfg, publisher, [&cfg, &camera] { return buildStreamMeta(cfg, camera); }, ready_fd);

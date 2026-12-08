@@ -1,14 +1,14 @@
 # main 的 VIO 运行参数；相机规格、标定与就绪超时来自 camera.yaml，IMU 请求来自 driver.yaml。
 vio:
-  # AR0234 双目靠视差不靠原生深度：深度初始化/深度更新关闭。
+  # RealSense D435i 双目红外靠视差不靠原生深度：深度初始化/深度更新关闭。
   use_depth_init: false
   init_vel_zero: true
   static_init: false
-  # 硬件同步：相机曝光时间戳与 IMU 采样同源，时移是常数，交给标定链的
-  # timeshift_cam_imu 固定，不再在线估计（避免和标定值打架）。
-  online_timeoffset: false
-  # IMU 焊在相机板上，IMU 系 -> 机体系的安装旋转（度，ZYX 顺序）。
-  # TODO: 用安装标定的结果替换；全 0 表示 IMU 与机体对齐（现在还没量）。
+  # RealSense D435i 使用 librealsense2 全局时钟域映射，开启在线时间偏移估计以吸收 USB 固定时移；
+  # 完成 Kalibr 精标定并写入 timeshift_cam_imu 后可按需关闭。
+  online_timeoffset: true
+  # IMU 位于 D435i 相机内部，IMU 系 -> 机体系的安装旋转（度，ZYX 顺序）。
+  # TODO: 用实际装机标定结果替换；全 0 表示 IMU 与机体对齐。
   imu_to_body_rpy: [0.0, 0.0, 0.0]
   input:
     shm_vio: /pure_uav_camera_vio

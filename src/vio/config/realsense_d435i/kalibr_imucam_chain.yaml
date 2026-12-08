@@ -1,0 +1,48 @@
+%YAML:1.0
+---
+#=====================================================================================
+# Intel RealSense D435i 双目红外（848x480 Y8 全视场硬件去畸变）+ 内置 BMI085 IMU 标定链
+#
+# 来源：实机 rs-enumerate-devices -c 读取工厂标定（SN=244222071697, FW=5.14.0, IMU=BMI085）
+# 约定：OpenVINS 使用 T_imu_cam = T_CtoI（p_I = T_imu_cam @ p_C），对应 librealsense2 的
+#       Extrinsic from "Infrared 1/2" To "Gyro"；
+#       T_cn_cnm1 = T_c1_c0（cam0 -> cam1），对应 Extrinsic from "Infrared 1" To "Infrared 2"，
+#       实测基线 50.034 mm。
+# 注意：848x480 档位使用 D435i 全水平视场（89.74° x 58.8°），须在 USB 3.x 连接下运行；
+#       若回退 640x480（USB 2.1），对应工厂内参为 [385.722106933594, 385.722106933594, 323.364929199219, 234.790344238281]。
+#       工厂外参旋转阵为单位阵，estimator_config.yaml 已开启 calib_cam_extrinsics 在线估计安装偏角；
+#       正式飞行前建议用 Kalibr 完成双目-IMU 联合精标定替换工厂外参与 timeshift_cam_imu。
+#=====================================================================================
+cam0:
+  T_imu_cam:
+    - [1.0, 0.0, 0.0, -0.00552000012248755]
+    - [0.0, 1.0, 0.0, 0.00510000018402934]
+    - [0.0, 0.0, 1.0, 0.011739999987185]
+    - [0.0, 0.0, 0.0, 1.0]
+  cam_overlaps: [1]
+  camera_model: pinhole
+  distortion_coeffs: [0.0, 0.0, 0.0, 0.0]
+  distortion_model: radtan
+  intrinsics: [425.901489257812, 425.901489257812, 427.715454101562, 234.247665405273]
+  resolution: [848, 480]
+  rostopic: /cam0/image_raw
+  timeshift_cam_imu: 0.0
+cam1:
+  T_imu_cam:
+    - [1.0, 0.0, 0.0, 0.0445141084492207]
+    - [0.0, 1.0, 0.0, 0.00510000018402934]
+    - [0.0, 0.0, 1.0, 0.011739999987185]
+    - [0.0, 0.0, 0.0, 1.0]
+  cam_overlaps: [0]
+  camera_model: pinhole
+  distortion_coeffs: [0.0, 0.0, 0.0, 0.0]
+  distortion_model: radtan
+  intrinsics: [425.901489257812, 425.901489257812, 427.715454101562, 234.247665405273]
+  resolution: [848, 480]
+  rostopic: /cam1/image_raw
+  timeshift_cam_imu: 0.0
+  T_cn_cnm1:
+    - [1.0, 0.0, 0.0, -0.0500341095030308]
+    - [0.0, 1.0, 0.0, 0.0]
+    - [0.0, 0.0, 1.0, 0.0]
+    - [0.0, 0.0, 0.0, 1.0]

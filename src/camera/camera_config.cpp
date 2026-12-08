@@ -63,7 +63,7 @@ bool loadCaptureConfig(const YAML::Node& root, CaptureConfig& out, std::string& 
         config.vio_config_dir = dir.string();
         config.color_calibration_path = (dir / chain).string();
         // 解析 cam0 内参/畸变与分辨率，供制导与启动期一致性校验使用。
-        if (config.use_depth || backend == "uvc") {
+        if (config.use_depth || backend == "uvc" || backend == "realsense") {
             std::string why;
             if (!loadRangeColorCalibration(config.color_calibration_path, config.width, config.height, config.color, &why)) return fail(why);
         }

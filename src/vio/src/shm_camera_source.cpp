@@ -181,7 +181,7 @@ bool ShmCameraSource::pop(VioFrame& out, int timeout_ms) {
             const bool has_imu = (meta.flags & camera::kFrameHasImu) != 0U;
             if (meta.width != static_cast<uint32_t>(config_.width) || meta.height != static_cast<uint32_t>(config_.height) || meta.gray_bytes != gray_bytes || meta.color_bytes != 0 || meta.host_ns <= 0 ||
                 meta.right_bytes != (has_stereo ? right_bytes : 0U) || has_stereo != (reader_.streamMeta().has_stereo != 0U) || imu_bytes % sizeof(CameraImuSample) != 0U ||
-                imu_bytes > 11U * sizeof(CameraImuSample) || has_imu != (imu_bytes != 0U) ||
+                imu_bytes > camera::kMaxImuSamplesPerFrame * sizeof(CameraImuSample) || has_imu != (imu_bytes != 0U) ||
                 (meta.depth_bytes != 0 && ((reader_.streamMeta().has_depth == 0u) || !depth_info_.valid() || meta.depth_bytes != depth_bytes || ((meta.flags & camera::kFrameHasDepth) == 0u)))) {
                 failLocked("Malformed camera_server VIO frame dimensions, lengths, stereo, IMU or depth metadata");
                 return false;

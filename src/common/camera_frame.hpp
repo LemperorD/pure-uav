@@ -24,9 +24,10 @@ constexpr const char* kColorChannel = "/pure_uav_camera_color";
 constexpr uint32_t kShmMagic = 0x5055434DU;  // "PUCM"
 constexpr uint32_t kShmVersion = 3U;
 constexpr int kDefaultSlotCount = 3;
-constexpr size_t kDefaultVioPayloadBytes = 8U * 1024U * 1024U;    // 1920x1080 gray + CV_16U depth
-constexpr size_t kDefaultColorPayloadBytes = 8U * 1024U * 1024U;  // 原生深度 + MJPG 单帧
-constexpr uint64_t kHeartbeatTimeoutNs = 2000000000ULL;           // 2 s
+constexpr size_t kMaxImuSamplesPerFrame = 64U;                     // 单帧附带的相机内置 IMU 上限（覆盖 200~400 Hz IMU 与偶发掉帧）
+constexpr size_t kDefaultVioPayloadBytes = 8U * 1024U * 1024U;     // 1920x1080 gray + CV_16U depth
+constexpr size_t kDefaultColorPayloadBytes = 8U * 1024U * 1024U;   // 原生深度 + MJPG 单帧
+constexpr uint64_t kHeartbeatTimeoutNs = 2000000000ULL;            // 2 s
 
 enum class ChannelType : uint32_t {
     vio = 0,    // 负载 = gray | right(可为空) | imu(可为空) | depth_mm(可为空)

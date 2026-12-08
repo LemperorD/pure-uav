@@ -51,9 +51,11 @@ run(["--no-send", "--check-config"], contains="odometry_send_enabled: false")
 effective = run(["--check-config"], contains="Configuration OK")
 assert str(root / "config/app.yaml") in effective
 assert str(root / "config/vio.yaml") in effective
-assert "vio.resolution/fps: 960x600@30" in effective
+assert "vio.resolution/fps: 848x480@30" in effective
 assert "vio.use_depth/use_depth_init: false/false" in effective
-assert "vio.init_vel_zero/static_init/online_timeoffset: true/false/false" in effective
+assert "vio.init_vel_zero/static_init/online_timeoffset: true/false/true" in effective
+# 保留的原 AR0234 配置同样通过校验。
+run(["--camera-config", "config/camera-ar0234.yaml", "--check-config"], contains="vio.resolution/fps: 960x600@30")
 run(["--config"], 2, "缺少参数值")
 run(["--vio-config"], 2, "缺少参数值")
 run(["--unknown"], 2, "未知参数")
@@ -87,9 +89,9 @@ with tempfile.TemporaryDirectory(prefix="app-config-", dir=root / "build") as di
     app_variant("old-vio", "main_loop_hz: 50", "vio: {}", "Unknown setting app.vio")
     app_variant("unknown", "main_loop_hz: 50", "main_loop_typo: 50", "Unknown setting")
     app_variant("guidance", "guidance_enabled: false", "guidance_enabled: true", "guidance_enabled")
-    camera_variant("missing-dir", "src/vio/config/ar0234_stereo", "not-a-directory", "estimator_config.yaml")
+    camera_variant("missing-dir", "src/vio/config/realsense_d435i", "not-a-directory", "estimator_config.yaml")
     vio_variant("bad-age", "max_age_ms: 150", "max_age_ms: -1", "max_age_ms")
-    camera_variant("resolution", "view_width: 960", "view_width: 1280", "分辨率")
+    camera_variant("resolution", "width: 848", "width: 1280", "分辨率")
     vio_variant("quality", "quality_ok: 90", "quality_ok: 101", "quality_ok")
     vio_variant("old-imu-rate", "use_depth_init: false", "imu_hz: 100", "Unknown setting vio.imu_hz")
     vio_variant("old-timeout", "shm_vio: /pure_uav_camera_vio", "timeout_ms: 5000", "Unknown setting vio.input.timeout_ms")
@@ -98,34 +100,30 @@ with tempfile.TemporaryDirectory(prefix="app-config-", dir=root / "build") as di
     camera_variant("bad-fps", "fps: 30", "fps: 0", "resolution/fps")
     vio_variant("old-camera-vio", "use_depth_init: false", "fps: 30", "Unknown setting vio.fps")
     custom = tmp / "custom-vio.yaml"
-    custom.write_text(vio_text.replace("quality_ok: 90", "quality_ok: 80").replace("online_timeoffset: false", "online_timeoffset: true"))
+    custom.write_text(vio_text.replace("quality_ok: 90", "quality_ok: 80").replace("online_timeoffset: true", "online_timeoffset: false"))
     custom_app = tmp / "custom-app.yaml"
     custom_app.write_text(json.dumps({"app": {"main_loop_hz": 25, "vio_config": str(custom)}}))
     custom_camera = tmp / "custom-camera.yaml"
-    custom_camera.write_text(camera_text.replace("fps: 30", "fps: 45").replace("ready_timeout_ms: 5000", "ready_timeout_ms: 750"))
+    custom_camera.write_text(camera_text.replace("fps: 30", "fps: 60").replace("ready_timeout_ms: 5000", "ready_timeout_ms: 750"))
     output = run(["--config", str(custom_app), "--camera-config", str(custom_camera), "--check-config"], contains="main_loop_hz: 25")
-    assert "vio.resolution/fps: 960x600@45" in output
+    assert "vio.resolution/fps: 848x480@60" in output
     assert "camera.ready_timeout_ms: 750" in output
     assert "vio.pose.quality_ok/degraded: 80/50" in output
     assert "vio.use_depth/use_depth_init: false/false" in output
-    run(["--config", str(custom_app), "--vio-config", "config/vio.yaml", "--check-config"], contains="vio.resolution/fps: 960x600@30")
-    synth_720 = tmp / "ar0234_1280x720"
-    synth_720.mkdir()
-    prod_dir = root / "src/vio/config/ar0234_stereo"
+    run(["--config", str(custom_app), "--vio-config", "config/vio.yaml", "--check-config"], contains="vio.resolution/fps: 848x480@30")
+    synth_640 = tmp / "d435i_640x480"
+    synth_640.mkdir()
+    prod_dir = root / "src/vio/config/realsense_d435i"
     for fname in ("estimator_config.yaml", "kalibr_imu_chain.yaml"):
-        (synth_720 / fname).write_text((prod_dir / fname).read_text())
-    (synth_720 / "kalibr_imucam_chain.yaml").write_text(
-        (prod_dir / "kalibr_imucam_chain.yaml").read_text().replace("resolution: [960, 600]", "resolution: [1280, 720]")
+        (synth_640 / fname).write_text((prod_dir / fname).read_text())
+    (synth_640 / "kalibr_imucam_chain.yaml").write_text(
+        (prod_dir / "kalibr_imucam_chain.yaml").read_text().replace("resolution: [848, 480]", "resolution: [640, 480]")
     )
     custom_camera.write_text(
-        camera_text.replace("view_width: 960", "view_width: 1280")
-        .replace("view_height: 600", "view_height: 720")
-        .replace("decode_scale: 2", "decode_scale: 1")
-        .replace("left_crop: [160, 0, 1920, 1200]", "left_crop: [160, 0, 1280, 720]")
-        .replace("right_crop: [2080, 0, 1920, 1200]", "right_crop: [2080, 0, 1280, 720]")
-        .replace("src/vio/config/ar0234_stereo", str(synth_720))
+        camera_text.replace("width: 848", "width: 640")
+        .replace("src/vio/config/realsense_d435i", str(synth_640))
     )
-    run(["--camera-config", str(custom_camera), "--check-config"], contains="vio.resolution/fps: 1280x720@30")
+    run(["--camera-config", str(custom_camera), "--check-config"], contains="vio.resolution/fps: 640x480@30")
     run(["--shm-vio", "/test_vio", "--shm-timeout-ms", "123", "--check-config"], contains="vio.input.shm_vio: /test_vio")
     run(["--shm-timeout-ms", "0", "--check-config"], contains="camera.ready_timeout_ms: 0")
     for value in ("-1", "60001", "abc", "1x", "9999999999999999999"):

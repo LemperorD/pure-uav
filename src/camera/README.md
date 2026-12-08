@@ -1,27 +1,44 @@
-# camera_server：Orbbec 与 UVC 相机采集
+# camera_server：Orbbec、UVC 与 Intel RealSense 相机采集
 
 本目录提供统一的相机采集入口 `camera_server`，把一次采集拆成两条 POSIX 共享内存通道：
 
 ```text
-相机 → camera_server → /pure_uav_camera_vio   → main / vio_live
+相机 → camera_server → /pure_uav_camera_vio   → main / vio_live / vio_bench
                     → /pure_uav_camera_color → detect_rt
 ```
 
-Orbbec 与 UVC 共用同一套 `CameraFrames` 和共享内存协议，区别只在设备初始化、彩色编码和深度能力。
+Orbbec、UVC 与 Intel RealSense 共用同一套 `CameraFrames` 和 V3 共享内存协议，区别只在设备初始化、彩色编码、双目/IMU 和深度能力。
 
-## 1. 两种相机
+## 1. 三种相机后端
 
-| 项目 | Orbbec Gemini Max | Global Shutter UVC |
-|---|---|---|
-| 配置中的后端 | `camera.backend: orbbec`，未填写时也是默认值 | `camera.backend: uvc` |
-| 配置文件 | `config/camera.yaml` | `config/camera-uvc.yaml` |
-| 设备节点 | Orbbec SDK 管理 | `camera.device`，可填写任意 `/dev/videoN` 或稳定符号链接 |
-| 生产采集模式 | 1920×1080@30 | 4000×1200@60 MJPG |
-| 彩色原始格式 | 驱动优先选择 MJPG，其次 RGB、YUYV | 当前设备支持 MJPG；也支持 4000×1200@30 YUYV |
-| 灰度输出 | `CV_8UC1`，与彩色原图同尺寸 | `CV_8UC1`，与所选视图同尺寸 |
-| 彩色通道编码 | SDK 原始字节：MJPG、RGB 或 YUYV | 左目/右目：连续 BGR；拼接图：原始 MJPG |
-| 深度输出 | 可选原生深度，`CV_16UC1`，单位毫米 | 无深度；`use_depth` 必须为 `false` |
-| 测距/VIO 标定 | 可从 SDK 和标定文件加载 | 当前只做采集，不加载新相机标定 |
+| 项目 | Intel RealSense D435i（`intel` 分支默认） | Global Shutter UVC (AR0234) | Orbbec Gemini Max |
+|---|---|---|---|
+| 配置中的后端 | `camera.backend: realsense` | `camera.backend: uvc` | `camera.backend: orbbec`，未填写时默认值 |
+| 配置文件 | `config/camera.yaml` | `config/camera-ar0234.yaml` | — |
+| 设备管理 | `librealsense2`（支持 `serial_number` 指定） | `camera.device`（`/dev/videoN` 或 `by-id`） | Orbbec SDK 管理 |
+| 典型采集模式 | 双目红外 `848×480@30` Y8（全视场 + 5ms AE 上限）+ RGB `848×480` BGR8 + 400Hz IMU | `4000×1200@30` MJPG（半分辨率 `960×600` 双目） | `1920×1080@30` |
+| 灰度输出 | `ir_stereo`（IR1+IR2 全局快门）/ `ir_left` / `color` 转灰度 | `CV_8UC1`，与所选视图同尺寸 | `CV_8UC1`，与彩色原图同尺寸 |
+| 彩色通道编码 | 独立 RGB 传感器 `BGR8`（按 `color_max_hz` 限频；设为 `0` 时关闭 RGB 省带宽） | 左目/右目：连续 BGR；拼接图：原始 MJPG | SDK 原始字节：MJPG、RGB 或 YUYV |
+| 深度输出 | 可选原生深度 `CV_16UC1`（mm），带工厂内参/外参 | 无深度；`use_depth` 必须为 `false` | 可选原生深度，`CV_16UC1`，单位毫米 |
+| 内置 IMU | BMI055/BMI085（Gyro+Accel 线性插值写入 V3 通道） | 左侧 160 px 数据条内嵌 ICM-42688-P | 无 |
+| VIO 标定 | `src/vio/config/realsense_d435i` | `src/vio/config/ar0234_stereo` | 标定文件 |
+
+RealSense 权限与依赖：
+
+```bash
+# Ubuntu 22.04 安装 librealsense2（或使用系统 librealsense2-dev / 源码编译）
+sudo apt update && sudo apt install -y ros-humble-librealsense2
+# 安装 USB + IIO(IMU) udev 规则
+sudo ./scripts/install_realsense_udev.sh
+```
+
+RealSense 实机自检与共享内存探针：
+
+```bash
+./bin/camera_server --config config/camera.yaml --check-config
+./bin/test/test_realsense_camera --live build/rs-probe/check
+./bin/test/test_realsense_camera --server build/rs-probe/shm
+```
 
 UVC 设备的实际帧布局为：
 
@@ -187,9 +204,10 @@ mkdir -p build/uvc-probe
 
 - `camera_server_main.cpp`：配置解析、后端选择和服务主循环；
 - `frame_publisher.{hpp,cpp}`：把 `CameraFrames` 同步发布到两条共享内存通道；
+- `realsense_camera.{hpp,cpp}`：Intel RealSense `librealsense2` 驱动（双目红外、RGB、深度、内置 IMU 同步）；
 - `uvc_camera.{hpp,cpp}`：V4L2/MMAP UVC 驱动；
-- `../vio/estimator/src/orbbec_camera.{hpp,cpp}`：Orbbec SDK 驱动；
+- `../vio/src/orbbec_camera.{hpp,cpp}`：Orbbec SDK 驱动；
 - `../common/color_frame.hpp`：后端无关的 `CameraFrames` 和 `ColorEncoding`；
 - `../common/camera_frame.hpp`、`../common/camera_shm.hpp`：共享内存协议和读写接口；
-- `../../config/camera.yaml`、`../../config/camera-uvc.yaml`：两种相机的配置；
+- `../../config/camera.yaml`、`../../config/camera-ar0234.yaml`：RealSense D435i 与 AR0234 配置；
 - `../../assets/docs/app/camera-ipc.md`：VIO 接入和共享内存协议细节。

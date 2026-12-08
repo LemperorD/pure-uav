@@ -1,7 +1,7 @@
-# 彩色内参和畸变由 camera.yaml 选择；这里只维护 AR0234 装机后的相机安装外参。
-# 旧 Gemini 2026-11-23 外参已弃用；装机标定完成前保持未标定状态。
+# 相机内参和畸变由 camera.yaml 选择；这里只维护 Intel RealSense D435i 装机后的相机安装外参。
+# 装机标定完成前保持未标定状态。
 calibrated: false
-source: "TODO: AR0234 airframe mounting calibration"
+source: "TODO: Intel RealSense D435i airframe mounting calibration"
 
 # 相机光学系（右/下/前）→ 机体 FRD（前/右/下），行主序；不得直接用 T_imu_cam 代替。
 R_body_cam: [0.0, 0.0, 1.0,
