@@ -15,6 +15,8 @@ camera:
   fps: 30
   # VIO 标定配置目录（由实机 D435i 848x480 工厂标定导出）。
   vio_config_dir: src/vio/config/realsense_d435i
+  # 独立 RGB 彩色标定（D435i 的双目红外与 RGB 不是同一镜头；供制导反投影与 RGB-D 测距共用，保证与 camera_server 严格一致）。
+  range_color_calibration_path: src/vio/config/realsense_d435i/color_calibration.yaml
   # 双目红外 VIO 靠视差不依赖深度图；需要 RGB-D 测距时可改为 true。
   use_depth: false
   # 红外散斑投射器：双目红外 VIO 必须关闭（false），防止散斑干扰特征点跟踪。

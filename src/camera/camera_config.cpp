@@ -61,10 +61,26 @@ bool loadCaptureConfig(const YAML::Node& root, CaptureConfig& out, std::string& 
         const auto chain = static_cast<std::string>(estimator["relative_config_imucam"]);
         if (chain.empty()) return fail("missing relative_config_imucam in " + estimator_path);
         config.vio_config_dir = dir.string();
-        config.color_calibration_path = (dir / chain).string();
-        // 解析 cam0 内参/畸变与分辨率，供制导与启动期一致性校验使用。
-        if (config.use_depth || backend == "uvc" || backend == "realsense") {
+        const auto vio_cam_path = (dir / chain).string();
+        config.color_calibration_path = vio_cam_path;
+        bool has_separate_color_calib = false;
+        if (camera["range_color_calibration_path"]) {
+            const auto range_cal = camera["range_color_calibration_path"].as<std::string>();
+            if (!range_cal.empty()) {
+                config.color_calibration_path = fs::weakly_canonical(locateCameraConfig(range_cal)).string();
+                has_separate_color_calib = true;
+            }
+        }
+        // 校验 VIO cam0 与独立彩色标定（如 RealSense D435i 的红外双目与 RGB 为不同镜头）：
+        // 两者均须与配置的分辨率匹配；config.color 保存供制导反投影与测距使用的彩色相机内参。
+        if (config.use_depth || backend == "uvc" || backend == "realsense" || has_separate_color_calib) {
             std::string why;
+            if (has_separate_color_calib) {
+                RangeCameraModel vio_cam0;
+                if (!loadRangeColorCalibration(vio_cam_path, config.width, config.height, vio_cam0, &why)) {
+                    return fail("VIO 标定校验失败: " + why);
+                }
+            }
             if (!loadRangeColorCalibration(config.color_calibration_path, config.width, config.height, config.color, &why)) return fail(why);
         }
 

@@ -15,6 +15,7 @@
 #include <thread>
 #include <vector>
 
+#include "camera_config.hpp"
 #include "camera_geometry.hpp"
 #include "camera_shm.hpp"
 #include "realsense_camera.hpp"
@@ -202,6 +203,22 @@ void testExtrinsicsRoundTrip() {
     }
 }
 
+void testSeparateColorCalibration() {
+    CaptureConfig rs_cfg;
+    std::string error;
+    check(loadCaptureConfig("config/camera.yaml", rs_cfg, error), error.c_str());
+    check(rs_cfg.width == 848 && rs_cfg.height == 480 && rs_cfg.fps == 30, "RealSense camera.yaml geometry mismatch");
+    // 必须加载独立 RGB 彩色内参（fx≈607.09），而不是 IR1 双目红外内参（fx≈425.90）。
+    check(rs_cfg.color.valid(), "RealSense RGB color calibration invalid");
+    check(near(rs_cfg.color.fx, 607.085998535156, 1e-3), "RealSense capture.color.fx did not load RGB calibration");
+    check(near(rs_cfg.color.fy, 606.706237792969, 1e-3), "RealSense capture.color.fy did not load RGB calibration");
+    check(rs_cfg.color_calibration_path.find("color_calibration.yaml") != std::string::npos, "RealSense color_calibration_path did not use separate color_calibration.yaml");
+
+    CaptureConfig ar_cfg;
+    check(loadCaptureConfig("config/camera-ar0234.yaml", ar_cfg, error), error.c_str());
+    check(ar_cfg.width == 960 && ar_cfg.height == 600 && near(ar_cfg.color.fx, 297.6435, 1e-2), "AR0234 fallback color calibration regression");
+}
+
 int runLiveProbe(int argc, char** argv) {
     RealSenseCamera::Config cfg;
     cfg.width = 848;
@@ -376,7 +393,15 @@ int runServerProbe(const std::string& prefix) {
         return 1;
     }
     const auto stream = vio_reader.streamMeta();
-    std::printf("SHM StreamMeta: %ux%u@%u stereo=%u imu=%u depth=%u range_cal=%u\n", stream.width, stream.height, stream.fps, stream.has_stereo, stream.has_imu, stream.has_depth, stream.range_calibration_valid);
+    std::printf("SHM StreamMeta: %ux%u@%u stereo=%u imu=%u depth=%u range_cal=%u color_fx=%.3f depth_fx=%.3f\n", stream.width, stream.height, stream.fps, stream.has_stereo, stream.has_imu, stream.has_depth, stream.range_calibration_valid, stream.color_fx, stream.fx);
+    if (stream.range_calibration_valid == 1U) {
+        CaptureConfig cfg;
+        if (loadCaptureConfig("config/camera.yaml", cfg, error) && cfg.width == static_cast<int>(stream.width) && cfg.height == static_cast<int>(stream.height)) {
+            check(near(cfg.color.fx, stream.color_fx, 1e-6) && near(cfg.color.fy, stream.color_fy, 1e-6) && near(cfg.color.cx, stream.color_cx, 1e-6) && near(cfg.color.cy, stream.color_cy, 1e-6),
+                  "StreamMeta RGB intrinsics differ from camera.yaml range_color_calibration_path");
+            std::printf("Color calibration match: OK (fx=%.6f fy=%.6f cx=%.6f cy=%.6f)\n", stream.color_fx, stream.color_fy, stream.color_cx, stream.color_cy);
+        }
+    }
 
     FrameMeta vio_meta{};
     std::vector<uint8_t> vio_payload;
@@ -439,6 +464,7 @@ int main(int argc, char** argv) {
         testConfigValidation();
         testImuSynchronizer();
         testExtrinsicsRoundTrip();
+        testSeparateColorCalibration();
         std::printf("PASS: RealSense unit tests (sdk=%s)\n", RealSenseCamera::compiledWithSdk() ? "enabled" : "stub");
         return 0;
     } catch (const std::exception& e) {

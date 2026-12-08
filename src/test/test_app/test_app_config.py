@@ -116,14 +116,16 @@ with tempfile.TemporaryDirectory(prefix="app-config-", dir=root / "build") as di
     prod_dir = root / "src/vio/config/realsense_d435i"
     for fname in ("estimator_config.yaml", "kalibr_imu_chain.yaml"):
         (synth_640 / fname).write_text((prod_dir / fname).read_text())
-    (synth_640 / "kalibr_imucam_chain.yaml").write_text(
-        (prod_dir / "kalibr_imucam_chain.yaml").read_text().replace("resolution: [848, 480]", "resolution: [640, 480]")
-    )
+    for fname in ("kalibr_imucam_chain.yaml", "color_calibration.yaml"):
+        (synth_640 / fname).write_text(
+            (prod_dir / fname).read_text().replace("resolution: [848, 480]", "resolution: [640, 480]")
+        )
     custom_camera.write_text(
         camera_text.replace("width: 848", "width: 640")
         .replace("src/vio/config/realsense_d435i", str(synth_640))
     )
     run(["--camera-config", str(custom_camera), "--check-config"], contains="vio.resolution/fps: 640x480@30")
+    camera_variant("missing-color-calib", "src/vio/config/realsense_d435i/color_calibration.yaml", "not-a-color-calib.yaml", "彩色标定文件无法读取")
     run(["--shm-vio", "/test_vio", "--shm-timeout-ms", "123", "--check-config"], contains="vio.input.shm_vio: /test_vio")
     run(["--shm-timeout-ms", "0", "--check-config"], contains="camera.ready_timeout_ms: 0")
     for value in ("-1", "60001", "abc", "1x", "9999999999999999999"):

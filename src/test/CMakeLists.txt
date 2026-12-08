@@ -181,8 +181,8 @@ endif()
 if(TARGET realsense_camera)
   add_executable(test_realsense_camera test_driver/test_realsense_camera.cpp)
   target_link_libraries(
-    test_realsense_camera PRIVATE realsense_camera pure_camera_ipc
-                                  ${OpenCV_LIBS}
+    test_realsense_camera PRIVATE realsense_camera pure_camera_config
+                                  pure_camera_ipc ${OpenCV_LIBS}
   )
   set_target_properties(
     test_realsense_camera PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${TEST_OUTPUT_DIR}
@@ -195,7 +195,9 @@ if(TARGET realsense_camera)
     )
   endif()
   add_test(NAME realsense_camera COMMAND test_realsense_camera)
-  set_tests_properties(realsense_camera PROPERTIES TIMEOUT 15)
+  set_tests_properties(
+    realsense_camera PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 15
+  )
 endif()
 
 # 检测配置：字段解析、严格白名单、范围校验与模型路径解析（无硬件）。
