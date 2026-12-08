@@ -16,7 +16,7 @@ Orbbec、UVC 与 Intel RealSense 共用同一套 `CameraFrames` 和 V3 共享内
 | 配置中的后端 | `camera.backend: realsense` | `camera.backend: uvc` | `camera.backend: orbbec`，未填写时默认值 |
 | 配置文件 | `config/camera.yaml` | `config/camera-ar0234.yaml` | — |
 | 设备管理 | `librealsense2`（支持 `serial_number` 指定） | `camera.device`（`/dev/videoN` 或 `by-id`） | Orbbec SDK 管理 |
-| 典型采集模式 | 双目红外 `848×480@30` Y8（全视场 + 5ms AE 上限）+ RGB `848×480` BGR8 + 400Hz IMU | `4000×1200@30` MJPG（半分辨率 `960×600` 双目） | `1920×1080@30` |
+| 典型采集模式 | 双目红外 `848×480@30` Y8（全视场 + 8.5ms AE 上限）+ RGB `848×480` BGR8 + 400Hz IMU | `4000×1200@30` MJPG（半分辨率 `960×600` 双目） | `1920×1080@30` |
 | 灰度输出 | `ir_stereo`（IR1+IR2 全局快门）/ `ir_left` / `color` 转灰度 | `CV_8UC1`，与所选视图同尺寸 | `CV_8UC1`，与彩色原图同尺寸 |
 | 彩色通道编码 | 独立 RGB 传感器 `BGR8`（按 `color_max_hz` 限频；设为 `0` 时关闭 RGB 省带宽） | 左目/右目：连续 BGR；拼接图：原始 MJPG | SDK 原始字节：MJPG、RGB 或 YUYV |
 | 深度输出 | 可选原生深度 `CV_16UC1`（mm），带工厂内参/外参 | 无深度；`use_depth` 必须为 `false` | 可选原生深度，`CV_16UC1`，单位毫米 |

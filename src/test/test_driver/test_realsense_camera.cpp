@@ -215,8 +215,8 @@ int runLiveProbe(int argc, char** argv) {
     cfg.accel_fps = 400;
     cfg.emitter_enabled = false;
     cfg.auto_exposure = true;
-    cfg.auto_exposure_limit_us = 5000;
-    cfg.auto_gain_limit = 96;
+    cfg.auto_exposure_limit_us = 8500;
+    cfg.auto_gain_limit = 160;
     cfg.warmup_frames = 5;
 
     std::string prefix;
@@ -231,6 +231,10 @@ int runLiveProbe(int argc, char** argv) {
             cfg.use_depth = true;
         } else if (arg == "--emitter") {
             cfg.emitter_enabled = true;
+        } else if (arg == "--ae-limit" && i + 1 < argc) {
+            cfg.auto_exposure_limit_us = std::atoi(argv[++i]);
+        } else if (arg == "--gain-limit" && i + 1 < argc) {
+            cfg.auto_gain_limit = std::atoi(argv[++i]);
         } else if (arg == "--seconds" && i + 1 < argc) {
             duration_s = std::max(1, std::atoi(argv[++i]));
         } else if (arg == "--output" && i + 1 < argc) {
@@ -315,6 +319,9 @@ int runLiveProbe(int argc, char** argv) {
     std::printf("Device: %s\n", camera.deviceSummary().c_str());
     std::printf("Elapsed: %.2fs | frames=%llu (%.1f Hz) | color=%llu (%.1f Hz) | depth=%llu | imu=%llu (%.1f Hz)\n", elapsed_s, static_cast<unsigned long long>(n_frames), static_cast<double>(n_frames) / elapsed_s, static_cast<unsigned long long>(n_color), static_cast<double>(n_color) / elapsed_s,
                 static_cast<unsigned long long>(n_depth), static_cast<unsigned long long>(n_imu), static_cast<double>(n_imu) / elapsed_s);
+    if (!snap_left.empty()) {
+        std::printf("Luma mean: left=%.1f right=%.1f\n", cv::mean(snap_left)[0], snap_right.empty() ? 0.0 : cv::mean(snap_right)[0]);
+    }
     if (n_imu > 0) {
         const double inv = 1.0 / static_cast<double>(n_imu);
         const double ax = acc_sum[0] * inv;

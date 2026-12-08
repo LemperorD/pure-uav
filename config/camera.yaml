@@ -27,10 +27,11 @@ camera:
   accel_fps: 400
   # 开启 librealsense2 全局时钟域，保证 IR/RGB/Depth/IMU 共享同一微秒时基。
   global_time_enabled: true
-  # 自动曝光并锁死曝光/增益上限，抑制暗光下运动模糊与曝光中点漂移。
+  # 自动曝光并限制曝光/增益上限（8.5 ms / 160）：
+  # 兼顾室内暗光纹理亮度，同时避免无上限 AE 拉到 33 ms 造成严重运动模糊与曝光中点漂移。
   auto_exposure: true
-  auto_exposure_limit_us: 5000
-  auto_gain_limit: 96
+  auto_exposure_limit_us: 8500
+  auto_gain_limit: 160
   warmup_frames: 5
 
 channels:

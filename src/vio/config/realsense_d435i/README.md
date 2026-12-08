@@ -2,7 +2,7 @@
 
 本目录保存 **Intel RealSense D435i（SN=`244222071697`，FW=`5.14.0`，IMU=`BMI085`）** 的 OpenVINS 标定与运行配置：
 
-- **双目红外**：Infrared 1（左目 `cam0`）+ Infrared 2（右目 `cam1`），`848×480@30` Y8 全水平视场（`89.74°`）硬件去畸变全局快门，基线 `50.034 mm`，关闭红外散斑投射器（`emitter_enabled: false`），并锁定自动曝光上限（`auto_exposure_limit_us: 5000`）与增益上限（`auto_gain_limit: 96`）以抑制运动模糊和曝光中点漂移。
+- **双目红外**：Infrared 1（左目 `cam0`）+ Infrared 2（右目 `cam1`），`848×480@30` Y8 全水平视场（`89.74°`）硬件去畸变全局快门，基线 `50.034 mm`，关闭红外散斑投射器（`emitter_enabled: false`），并限制自动曝光上限（`auto_exposure_limit_us: 8500`）与增益上限（`auto_gain_limit: 160`）以兼顾暗光纹理亮度并抑制运动模糊。
 - **内置 IMU**：BMI085 陀螺/加计 `400 Hz`，在 `camera_server` 内按陀螺时间戳线性插值合成为统一 `CameraImuSample` 写入 V3 共享内存通道。
 - **RGB 彩色**：`848×480` BGR8（独立传感器异步采集，按 `color_max_hz` 限频发布到 `/pure_uav_camera_color`，不阻塞双目红外 VIO）。
 
