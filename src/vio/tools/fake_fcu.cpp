@@ -158,7 +158,7 @@ int main(int argc, char** argv) {
         device = link_path;
     }
     std::printf("[fake_fcu] 模拟飞控串口: %s\n", device.c_str());
-    std::printf("[fake_fcu] 心跳: sysid=1 compid=1 %s；IMU: 200 Hz\n", armed ? "已解锁" : "未解锁");
+    std::printf("[fake_fcu] 心跳: PX4 sysid=1 compid=1 %s；IMU: 200 Hz\n", armed ? "已解锁" : "未解锁");
     std::printf("[fake_fcu] 上位机端请跑：odometry_sender --serial %s --rate 30\n", device.c_str());
     std::fflush(stdout);
 
@@ -201,7 +201,7 @@ int main(int argc, char** argv) {
         // 1 Hz HEARTBEAT
         if (now >= next_hb_ns) {
             mavlink_message_t m;
-            mavlink_msg_heartbeat_pack(1, 1, &m, MAV_TYPE_QUADROTOR, MAV_AUTOPILOT_ARDUPILOTMEGA, armed ? (MAV_MODE_FLAG_SAFETY_ARMED | MAV_MODE_FLAG_CUSTOM_MODE_ENABLED) : MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, 0, MAV_STATE_ACTIVE);
+            mavlink_msg_heartbeat_pack(1, 1, &m, MAV_TYPE_QUADROTOR, MAV_AUTOPILOT_PX4, armed ? (MAV_MODE_FLAG_SAFETY_ARMED | MAV_MODE_FLAG_CUSTOM_MODE_ENABLED) : MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, 0, MAV_STATE_ACTIVE);
             sendMsg(master, m);
             next_hb_ns += 1000000000LL;
         }
