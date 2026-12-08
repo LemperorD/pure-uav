@@ -54,8 +54,9 @@ assert str(root / "config/vio.yaml") in effective
 assert "vio.resolution/fps: 848x480@30" in effective
 assert "vio.use_depth/use_depth_init: false/false" in effective
 assert "vio.init_vel_zero/static_init/online_timeoffset: true/false/true" in effective
-# 保留的原 AR0234 配置同样通过校验。
+# 保留的原 AR0234 配置与 USB 2.0 兼容配置同样通过校验。
 run(["--camera-config", "config/camera-ar0234.yaml", "--check-config"], contains="vio.resolution/fps: 960x600@30")
+run(["--camera-config", "config/camera-realsense-usb2.yaml", "--check-config"], contains="vio.resolution/fps: 640x480@30")
 run(["--config"], 2, "缺少参数值")
 run(["--vio-config"], 2, "缺少参数值")
 run(["--unknown"], 2, "未知参数")
