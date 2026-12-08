@@ -208,16 +208,16 @@ void testSeparateColorCalibration() {
     std::string error;
     check(loadCaptureConfig("config/camera.yaml", rs_cfg, error), error.c_str());
     check(rs_cfg.width == 848 && rs_cfg.height == 480 && rs_cfg.fps == 30, "RealSense camera.yaml geometry mismatch");
-    // 必须加载独立 RGB 彩色内参（fx≈607.09），而不是 IR1 双目红外内参（fx≈425.90）。
+    // 必须加载独立 RGB 彩色内参（fx≈603.43），而不是 IR1 双目红外内参（fx≈429.33）。
     check(rs_cfg.color.valid(), "RealSense RGB color calibration invalid");
-    check(near(rs_cfg.color.fx, 607.085998535156, 1e-3), "RealSense capture.color.fx did not load RGB calibration");
-    check(near(rs_cfg.color.fy, 606.706237792969, 1e-3), "RealSense capture.color.fy did not load RGB calibration");
+    check(near(rs_cfg.color.fx, 603.433288574219, 1e-3), "RealSense capture.color.fx did not load RGB calibration");
+    check(near(rs_cfg.color.fy, 603.414978027344, 1e-3), "RealSense capture.color.fy did not load RGB calibration");
     check(rs_cfg.color_calibration_path.find("color_calibration.yaml") != std::string::npos, "RealSense color_calibration_path did not use separate color_calibration.yaml");
 
     CaptureConfig usb2_cfg;
     check(loadCaptureConfig("config/camera-realsense-usb2.yaml", usb2_cfg, error), error.c_str());
     check(usb2_cfg.width == 640 && usb2_cfg.height == 480 && usb2_cfg.fps == 30, "RealSense USB2 camera config geometry mismatch");
-    check(near(usb2_cfg.color.fx, 607.086059570312, 1e-3) && near(usb2_cfg.color.cx, 328.209411621094, 1e-3), "RealSense USB2 RGB color calibration mismatch");
+    check(near(usb2_cfg.color.fx, 603.433288574219, 1e-3) && near(usb2_cfg.color.cx, 327.439086914062, 1e-3), "RealSense USB2 RGB color calibration mismatch");
 
     CaptureConfig ar_cfg;
     check(loadCaptureConfig("config/camera-ar0234.yaml", ar_cfg, error), error.c_str());
