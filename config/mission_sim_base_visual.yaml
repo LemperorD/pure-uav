@@ -39,8 +39,16 @@ mission:
   search_east_m: 11.703000
   search_altitude_m: -0.420000
 
-  strike_north_m: 2.209960
-  strike_east_m: 13.663253
+  # 语义：strike_ned_ = home_ned_ + 本值（mission_controller.cpp:508-511），即“相对起飞点”。
+  # 板心在 EKF 局部系里是 (0.000, 11.453)，home_ned_ ≈ (-1.10, -1.09)，
+  # 所以相对值必须是 (1.100, 12.543)——也就是下面这两个数。
+  # 20261207_154934 用这组值命中，接触中心误差 14 mm。
+  # 22ca616 把它们改成了 2.209960/13.663253（两轴各 +1.110），
+  # 等于把撞点推到板心东北 1.57 m 的空处：
+  #   20261209_185116 实测飞机乖乖飞到 EKF (1.38,12.79) 真值 (2.48,13.89)，
+  #   离板 1.9 m，法向冲量 0，与 175412/174404 同样 episodes=0。
+  strike_north_m: 1.099960
+  strike_east_m: 12.553253
   # 相对 home 的高度增量。板心真值 down = 1.596-1.081143 = 0.514857，
   # 而 home.z 是 EKF 局部原点的偏置（各轮实测 0.00~0.12 漂），
   # 目标点与 home 同源，所以这里必须写"相对该原点的板心值"= -0.514857。
@@ -78,8 +86,9 @@ mission:
   roi_size_px: 0.0
   roi_max_range_m: 6.0
   # 注意：strike 段的 u 误差是 u - (search_yaw_center_u_px + strike_align_u_offset_px)，
-  # 两者是相加关系。中心已由下面 search_yaw_center_u_px 收到 455，这里必须归零，
-  # 否则会再叠一个 -135 px 的假偏置，strike 期间持续左转把机头转离板。
+  # 两者是相加关系。中心已由下面 search_yaw_center_u_px 收回到真实主点 320，这里必须归零。
+  # 历史教训：曾经把 135 px 的偏置从本项“搬”到 search_yaw_center_u_px（写成 455），
+  # 两项相加，搬到哪里都没消掉，结果机头常值差 16.2°，进撞板段时 yaw_err 一直 17~19°。
   strike_align_u_offset_px: 0.0
   strike_vertical_gain_m_per_px: 0.000140
   strike_altitude_trim_limit_m: 0.047
@@ -97,7 +106,12 @@ mission:
   search_yaw_rate_rps: 0.25
   search_yaw_gain_rps_per_px: 0.0012
   search_yaw_deadband_px: 40.0
-  search_yaw_center_u_px: 455.0
+  # 画面光轴对应的 u。内参主点 cx=320.0（kalibr_imucam_chain.yaml:10，
+  # intrinsics [465.741, 465.741, 320.0, 180.0]），机身无横向安装偏置
+  # （camera_lateral_offset_m: 0.0），所以必须取 320。
+  # 原值 455 等于把“目标居中”定义成“目标在光轴右侧 135 px”，
+  # fx=465.7 下即 16.2°；三轮实测进撞板段时 yaw_err 正好是 +17.6/+19.6/+18.7。
+  search_yaw_center_u_px: 320.0
   search_yaw_sweep_rad: 0.90
   search_yaw_candidate_hold_s: 0.50
   search_yaw_candidate_rate_rps: 0.12

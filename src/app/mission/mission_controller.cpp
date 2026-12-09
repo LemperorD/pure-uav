@@ -642,8 +642,18 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                         const Vec3 to_target{strike_ned_.x - input.ins.p.x, strike_ned_.y - input.ins.p.y, 0.0};
                         yaw_err_deg = wrapPi(std::atan2(to_target.y, to_target.x) - yawFromQuat(input.ins.q)) * 57.29577951308232;
                     }
-                    std::printf("[SEARCH] dp=%.2f |v|=%.3f |vz|=%.3f at_point=%d seen=%d centered=%d yaw_err=%.0f has_att=%d\n", norm(dp), norm(input.ins.v), std::abs(input.ins.v.z), at_search_point ? 1 : 0, target_seen ? 1 : 0,
-                                target_centered ? 1 : 0, yaw_err_deg, input.ins.has_attitude ? 1 : 0);
+                    // u 必须打出来：判定"目标居中没有"全靠 u 与 search_yaw_center_u_px 的差，
+                    // 而 20261209 那次的 16.2° 常值航向偏置就是 u 中心写成 455（真实主点 320）
+                    // 引起的，日志里却看不到 u，只能从 yaw_err 反推。现在直接可见。
+                    const bool u_ok = std::isfinite(input.target.u_px);
+                    char u_buf[16] = "-";
+                    if (u_ok) {
+                        std::snprintf(u_buf, sizeof(u_buf), "%d", static_cast<int>(input.target.u_px));
+                    }
+                    std::printf("[SEARCH] dp=%.2f |v|=%.3f |vz|=%.3f at_point=%d seen=%d centered=%d yaw_err=%.0f u=%s du=%.0f has_att=%d\n", norm(dp), norm(input.ins.v), std::abs(input.ins.v.z), at_search_point ? 1 : 0, target_seen ? 1 : 0,
+                                target_centered ? 1 : 0, yaw_err_deg, u_buf,
+                                u_ok ? input.target.u_px - config_.search_yaw_center_u_px : 0.0,
+                                input.ins.has_attitude ? 1 : 0);
                 }
             }
 
