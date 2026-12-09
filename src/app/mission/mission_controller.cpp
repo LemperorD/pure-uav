@@ -389,8 +389,16 @@ Vec3 MissionController::recoilTargetNed() const {
     }
     // 只退水平分量：按法向退 0.45 m 里约 0.40 m 是竖直抬升，相机被抬到板顶以上，
     // 真实水平间距只剩 0.208 m，复撞既没有加速距离，视觉也回不到 340 px 以内。
+    // 先抬起来再退。命中瞬间机体是被顶进板面的：接触 token 有 ~0.45 s 延迟，
+    // 这段时间仍在按 0.5 m/s 压，实测压进去约 0.22 m、冲量 1.08 N·s（等效 5.7 m/s）。
+    // 只退水平等于在板面里横向拖，拖不动还激起翻转
+    // （20261209_191638：复撞段 p_z 从 0.49 被弹到 1.30，roll=129° 触发 tilt abort）。
+    // 抬 0.14 m：高于机体半高（0.05）+ 板面，且远小于"三维后撤 0.45 m"那次的 0.40 m
+    // 抬升（那次相机直接出画、永久停在板上方）。0.14 m 处相机竖直半视场约 ±0.17 m，
+    // 板仍在画内。
+    constexpr double kRehitClimbM = 0.14;
     return Vec3{strike_ned_.x - back_dir.x * config_.rehit_backoff_m + config_.strike_lateral_bias_m,
-                strike_ned_.y - back_dir.y * config_.rehit_backoff_m, strike_ned_.z};
+                strike_ned_.y - back_dir.y * config_.rehit_backoff_m, strike_ned_.z - kRehitClimbM};
 }
 
 MissionOutput MissionController::tick(const MissionInput& input) {
@@ -765,6 +773,24 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                 if (duplicate_hit) {
                     // 诊断：被去重窗并掉的接触。dt 接近 guard 说明是独立的一段被误并。
                     std::printf("[MISSION] hit-dup dt=%.3f guard=%.2f t=%.2f\n", input.now_s - last_hit_s_, config_.rehit_confirm_guard_s, input.now_s - started_s_);
+                    // 关键：这里不能直接 break。一段"长接触"（机体压在板上起不来）会让
+                    // strike_confirmed 连续几十秒为真，每拍都落进这个分支 —— 状态机原地
+                    // 冻结在 kStrike，output() 继续按法向压板，接触自然永远断不了，形成
+                    // 死循环。20261209_192509 实测一段接触连续 53.87 s、累计 134.7 N·s，
+                    // 直到外层 290 s 超时被杀。
+                    // 计数已由去重窗保证只加一次，这里只补"该不该收尾"的判定，其余一律
+                    // 强制转 kRecoil，让机体先离开板面。
+                    const bool window_enabled_dup = config_.multi_hit_window_s > 0.0;
+                    const double window_left_dup = window_enabled_dup && first_hit_s_ >= 0.0
+                                                       ? config_.multi_hit_window_s - (input.now_s - first_hit_s_)
+                                                       : -1.0;
+                    const bool count_done_dup = config_.multi_hit_count > 0 && hits_confirmed_ >= config_.multi_hit_count;
+                    const bool window_done_dup = window_enabled_dup && window_left_dup <= 0.0;
+                    if (count_done_dup || window_done_dup) {
+                        finishMultiHit(input);
+                    } else {
+                        enter(MissionState::kRecoil, input.now_s);
+                    }
                     break;
                 }
                 last_hit_s_ = input.now_s;
@@ -884,6 +910,14 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                 // 诊断：后撤途中又撞上。recoil 分支当前不计数，这里显式留痕，
                 // 用来判断“4 段合格接触只记 1 次”里有多少是在后撤过程中被吞掉的。
                 std::printf("[MISSION] contact-in-recoil t=%.2f\n", input.now_s - started_s_);
+                // 后撤 2 s 还贴在板上，说明第一段 0.40 s 纯上升没有把机体拔出来
+                // （接触 token 的 0.3 s 延迟里机体已经被顶进板面）。继续留在这里
+                // 只会每拍 break、状态机空转，交给 return_home 的 press_exit
+                // （爬 0.55 m + 水平退 1.5 m，12-07 实测 6/6 能出来）收场。
+                if (elapsed_s >= 2.0) {
+                    finishMultiHit(input);
+                    break;
+                }
                 // 后撤途中又撞上也是物理撞击，必须记一次。只登记计数并跳过本拍的
                 // recoil→strike 到位判定（setpoint 仍由 output() 照常生成，后撤不停）。
                 const bool duplicate = last_hit_s_ >= 0.0 && input.now_s - last_hit_s_ < config_.rehit_confirm_guard_s;
@@ -907,13 +941,17 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                 }
                 break;
             }
-            // 卡死保护：命中后若后撤 2 s 仍离不开板面（到板心距离 < 0.30 m），
-            // 说明机体已经骑进基地板座凹槽，推力被接触力抵消——继续 Recoil→复撞
-            // 只会原地空转（实测同一坐标静止 92 s），直接结束撞击段返航。
-            if (elapsed_s >= config_.recoil_stuck_timeout_s &&
-                norm(input.ins.p - strike_ned_) < config_.recoil_stuck_radius_m) {
-                std::printf("[MISSION] recoil stuck dist=%.2f t=%.2f -> return\n",
-                            norm(input.ins.p - strike_ned_), input.now_s - started_s_);
+            // 卡死保护：命中后若后撤 3 s 仍离不开板面，说明机体已经骑进基地板座凹槽，
+            // 推力被接触力抵消——继续 Recoil→复撞只会原地空转（实测同一坐标静止 92 s），
+            // 直接结束撞击段返航。
+            // 只用水平距离：撞板段的 EKF z 本身就是坏的（190324 接触瞬间 p.z=-0.04，
+            // 板心 0.515，差 0.55 m），拿三维距离判"是否还贴着板"会把正常停在
+            // 后撤点（水平 0.21 m）也判成卡死，一命中就 finishMultiHit 返航，
+            // 多次撞击永远起不来第二下。
+            const Vec3 dp_stuck{input.ins.p.x - strike_ned_.x, input.ins.p.y - strike_ned_.y, 0.0};
+            if (elapsed_s >= config_.recoil_stuck_timeout_s && norm(dp_stuck) < config_.recoil_stuck_radius_m) {
+                std::printf("[MISSION] recoil stuck horiz=%.2f t=%.2f -> return\n",
+                            norm(dp_stuck), input.now_s - started_s_);
                 finishMultiHit(input);
                 break;
             }
@@ -1361,7 +1399,16 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                                            dp_hold.y - strike_dir_ned_.y * along_hold,
                                            dp_hold.z - strike_dir_ned_.z * along_hold};
                         const double ip_err = norm(ip_hold);
-                        const bool at_standoff = ip_err <= 0.05 && std::abs(along_hold) <= 0.12 && norm(input.ins.v) <= config_.settled_speed_mps;
+                        // along_hold = (p - standoff)·法向：正 = 还在法向线上、离板更远；
+                        // 负 = 已经越过 standoff 往板里压了。原来用 abs()，越过去也算"没到位"，
+                        // 于是 190324/190631 两轮都在板上方干等满 6.0 s 超时才放行
+                        // （日志 along=-0.140 / -0.226，p 其实已经压到板心 n/e）。
+                        // 越过就该立刻 latch，只有"还差 12 cm 以上没到"才继续等。
+                        // 速度门限放宽到 0.50：等待 standoff 时垂直环一直在压（实测 |v|=0.42），
+                        // 用 settled_speed 0.20 判"停稳"永远不成立，只能等满 6.0 s 硬超时
+                        // （190324/190631/191638 三轮都在板上方空等 6 s，白烧窗口时间的 20%）。
+                        // along<=0.12 已经保证不会在半路上提前 latch，0.5 m/s 进入压入段也够。
+                        const bool at_standoff = ip_err <= 0.05 && along_hold <= 0.12 && norm(input.ins.v) <= 0.50;
                         const double standoff_elapsed = input.now_s - entered_s_;
                         const bool standoff_timeout = standoff_elapsed >= 6.0 && (ip_err <= 0.08 || standoff_elapsed >= 8.5);
                         if (at_standoff || standoff_timeout) {
@@ -1605,6 +1652,19 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
             }
             break;
         case MissionState::kRecoil: {
+            // 撞击逃逸第一段：前 0.40 s 只给纯上升速度，不做任何水平后撤。
+            // 命中时接触 token 有 impact_hold_s(0.3) 的延迟，这 0.3 s 里机体一直被
+            // 往板面里压（实测压入 0.1~0.2 m）且姿态低头；此时直接横向拖，等于拿机臂
+            // 在板面上蹭，蹭出滚转力矩 —— 20261209_192100 真值 down 从 +0.66 直接掉到
+            // +1.40（世界 z 0.94 → 0.20，落到基地上）并 roll=121° 触发 tilt abort。
+            // 0.90 m/s × 0.40 s = 0.36 m 的抬升，足以把机体抬离板面再走水平后撤。
+            // 只在进入 recoil 的头 0.40 s 生效，不会像"接触触发逃逸"那样被
+            // contact_active 的 0.3~0.5 s 尾巴反复触发（那条路历史实测是负收益）。
+            if (input.now_s - entered_s_ < 0.40) {
+                result.setpoint = velocityCommand(Vec3{0.0, 0.0, -0.90});
+                holding_after_loss_ = false;
+                break;
+            }
             // 与状态机共用 recoilTargetNed()：rehit_backoff_m 是水平间距，z 固定在板心高度。
             Vec3 back_target = recoilTargetNed();
             // 复校轮与状态机一致：目标是搜索点，否则飞机在搜索点却被位置环拉回板下。
