@@ -1,6 +1,8 @@
 #include "communicator.hpp"
 
 #include <poll.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -81,13 +83,23 @@ bool Communicator::start(const std::string& device, int baud) {  // 打开串口
 
     running_.store(true);
     recv_thread_ = std::thread(&Communicator::recvLoop, this);  // 开启接收线程
+    // 下视测距直连通道：配置了端口就另起一条线程直收 gz 的原始读数。
+    // 与 MAVLink 那条独立：MAVLink 走串口、这里走 UDP，互不干扰。
+    if (cfg_.distance_udp_port > 0 && !distance_thread_.joinable()) {
+        distance_running_.store(true);
+        distance_thread_ = std::thread(&Communicator::distanceLoop, this);
+    }
     return true;
 }
 
 void Communicator::stop() {  // 关闭接收线程
     running_.store(false);
+    distance_running_.store(false);
     if (recv_thread_.joinable()) {
         recv_thread_.join();
+    }
+    if (distance_thread_.joinable()) {
+        distance_thread_.join();
     }
     port_.close();
     // 会话结束：队列里的数据不能再被 popImu() 取到；解锁/心跳/缓存全部失效
@@ -428,7 +440,11 @@ void Communicator::recvLoop() {
                             // z_err=-7.46，飞机一直往上爬、14 s 零接触。
                             // 这里连 last_distance_ns_ 都不推进，让它自然过期。
                             constexpr uint16_t kDownRangeMaxCm = 200;
-                            if (ds.orientation == 8 && ds.current_distance > 0 && ds.current_distance <= kDownRangeMaxCm) {
+                            // 直连生效时这条路径整体停用：PX4 回发的是 EKF 融合量，
+                            // 与 gz 原始读数实测能差 1.1 m 以上（160412：main 收 1.19、
+                            // gz 报 0.042），两个源交替写入会让高度环来回跳。
+                            if (!distance_direct_locked_.load() && ds.orientation == 8 && ds.current_distance > 0 &&
+                                ds.current_distance <= kDownRangeMaxCm) {
                                 std::lock_guard<std::mutex> lk(distance_mutex_);
                                 distance_down_.time_boot_ms = ds.time_boot_ms;
                                 distance_down_.range_m = static_cast<float>(ds.current_distance) * 0.01F;
@@ -891,6 +907,82 @@ bool Communicator::getImu(ImuData& out) const {
     std::lock_guard<std::mutex> lk(imu_mutex_);
     out = imu_;
     return true;
+}
+
+// 下视测距直连通道：收 gz 侧发来的原始读数，绕开 PX4 的融合与回发。
+//
+// 报文格式（8 字节小端）：uint32 magic('R''M''L''D') + float32 range_m
+// 只认 magic 正确的包；量程 0.02~8.0 m 之外一律丢弃且不推进新鲜度，
+// 让 getDistanceDown() 自然返回 false，上层退回 EKF 增量。
+void Communicator::distanceLoop() {
+    const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        std::fprintf(stderr, "[DIST] UDP socket 创建失败: %s\n", std::strerror(errno));
+        return;
+    }
+    int reuse = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(static_cast<uint16_t>(cfg_.distance_udp_port));
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+        std::fprintf(stderr, "[DIST] UDP bind %d 失败: %s\n", cfg_.distance_udp_port, std::strerror(errno));
+        ::close(fd);
+        return;
+    }
+    timeval tv{};
+    tv.tv_sec = 0;
+    tv.tv_usec = 20000;  // 20 ms 超时，保证 stop() 能及时退出
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    std::printf("[DIST] 下视测距直连已监听 udp:%d\n", cfg_.distance_udp_port);
+
+    uint64_t packets = 0;
+    uint64_t rejected = 0;
+    while (distance_running_.load()) {
+        uint8_t buf[32];
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
+            break;
+        }
+        if (n != 8) {
+            ++rejected;
+            continue;
+        }
+        uint32_t magic = 0;
+        float range = 0.0F;
+        std::memcpy(&magic, buf, 4);
+        std::memcpy(&range, buf + 4, 4);
+        if (magic != 0x444C4D52U) {  // 'RMLD' 小端
+            ++rejected;
+            continue;
+        }
+        if (!std::isfinite(range) || range < 0.02F || range > 8.0F) {
+            ++rejected;
+            continue;
+        }
+        {
+            std::lock_guard<std::mutex> lk(distance_mutex_);
+            distance_down_.time_boot_ms = timeBootMs();
+            distance_down_.range_m = range;
+            last_distance_ns_.store(steadyNowNs());
+        }
+        if (packets++ == 0) {
+            // 直连一旦生效就锁死，MAVLink 的 DISTANCE_SENSOR 分支随之停用，
+            // 否则两个源会以 50 Hz 的频率互相覆盖，读数来回跳。
+            distance_direct_locked_.store(true);
+        }
+        if (packets % 500 == 0) {
+            std::printf("[DIST] 直连累计 %llu 包 range=%.3f 拒收=%llu\n",
+                        static_cast<unsigned long long>(packets), static_cast<double>(range),
+                        static_cast<unsigned long long>(rejected));
+        }
+    }
+    ::close(fd);
+    std::printf("[DIST] 直连已停止 收到=%llu 拒收=%llu\n",
+                static_cast<unsigned long long>(packets), static_cast<unsigned long long>(rejected));
 }
 
 bool Communicator::getDistanceDown(DistanceDown& out) const {

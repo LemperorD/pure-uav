@@ -2,6 +2,8 @@ communicate:
   file: /tmp/rm_px4_mavlink
   baudrate: 1500000 # 伪串口忽略波特率，保持与实机驱动一致
   heartbeat_timeout_ms: 2000
+  # 下视测距直连通道：main 直接收 gz 激光桥的原始读数，绕开 PX4 的 DISTANCE_SENSOR 回发
+  distance_udp_port: 14542
   stream:
     attitude_us: 20000
     local_position_us: 20000

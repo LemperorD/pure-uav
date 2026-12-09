@@ -31,6 +31,7 @@ bool loadCommConfig(const std::string& yaml_path, CommConfig& cfg) {
         if (comm["baudrate"]) cfg.baudrate = comm["baudrate"].as<int>();
         if (comm["baud"]) cfg.baudrate = comm["baud"].as<int>();
         if (comm["heartbeat_timeout_ms"]) cfg.heartbeat_timeout_ms = comm["heartbeat_timeout_ms"].as<int>();
+        if (comm["distance_udp_port"]) cfg.distance_udp_port = comm["distance_udp_port"].as<int>();
         if (comm["stream"]) {
             YAML::Node s = comm["stream"];
             if (s["attitude_us"]) cfg.attitude_interval_us = s["attitude_us"].as<int>();

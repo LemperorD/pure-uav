@@ -1421,13 +1421,15 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         const bool range_push_loop = range_est_valid_ && range_est_m_ < kRangeOnBoardM;
                         const double range_target = config_.strike_range_contact_m;
                         const double z_floor = z_ref + 0.03;
-                        // 上界必须贴着板心：原来的 z_ref - 0.05 让位置环把机体稳在
-                        // "板心上方 5 cm"，正好从板上沿（比板心高 6 cm）擦过去。
-                        // 20261207_160110 实测 p.z 全程停在 0.56（z_ceil=0.569），
-                        // 激光读数卡在 1.04 完全不跟随（机体根本不在板正上方），
-                        // 一次接触都没有。上界的本意是"被弹高时别追不回来"，
-                        // 留 1 cm 余量足够，不能吃掉整个接近行程。
-                        const double z_ceil = z_ref - 0.01;
+                        // 上界的本意是"被弹高时别追不回来"，不是"锁死在板心上方 1 cm"。
+                        // 20261209_174404 实测反例：机体沿法向压入时被 EKF 的低空偏差带着
+                        // 掉到法向线下方 0.17 m，追击律本想把 aim.z 抬到 0.844（世界 0.75 m、
+                        // 板心下方 0.17 m 的对称位置），却被 z_ceil=0.609 硬夹到 0.649，
+                        // 等于命令"继续往下"，最后从板下方穿过去，rng 全程 ≥1.13、
+                        // 一次接触都没有。放宽到板心上方 0.25 m：追击律能把掉下去的机体
+                        // 抬回板面；真正防止"弹高后追不回来"的是下面 stage_vel.z 的
+                        // -2*z_err（0.25 m 偏差给 0.5 m/s，被 ±0.40 限到 0.40），足够。
+                        const double z_ceil = z_ref - 0.25;
                         if (!range_push_loop) {
                             // 测距不可用（还在远场量地面 / 被大姿态打飞 / 回波丢失）时，
                             // 仍用 EKF 的板心闭环，但把限幅收紧，绝不允许压到板下沿以外。

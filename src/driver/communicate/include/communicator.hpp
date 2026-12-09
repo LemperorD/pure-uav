@@ -162,6 +162,8 @@ class Communicator {
     bool sendGuidanceCmd(const GuidanceCmd& c, std::optional<uint64_t> expected_session);
     bool requestFlightCommand(uint16_t command, float p1, float p2, uint64_t expected_session);
     void recvLoop();  // 接收线程
+    // 下视测距直连 UDP 接收线程（绕开 PX4 的 DISTANCE_SENSOR 转发）
+    void distanceLoop();
     // 心跳是否来自目标飞控；首次匹配时锁定 sysid/compid
     bool acceptHeartbeat(uint8_t sysid, uint8_t compid, uint8_t autopilot, uint8_t type);
     // 每次连接会话开始/结束时的状态复位：清空 IMU 队列、缓存数据、解锁状态与身份锁定
@@ -180,6 +182,11 @@ class Communicator {
     CommConfig cfg_;  // 运行时配置（start 时保存）
     SerialPort port_;
     std::thread recv_thread_;
+    // 直连测距线程与它的运行标志（与 recv_thread_ 独立生命周期）
+    std::thread distance_thread_;
+    std::atomic<bool> distance_running_{false};
+    // 直连一旦收到过有效报文就置位，MAVLink 的 DISTANCE_SENSOR 分支随即停用。
+    std::atomic<bool> distance_direct_locked_{false};
     std::atomic<bool> running_{false};
     std::atomic<bool> connected_{false};
     std::atomic<bool> streams_requested_{false};  // 是否已请求过消息流
