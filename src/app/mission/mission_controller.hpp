@@ -80,6 +80,12 @@ class MissionController {
     // 用绝对 180 会把机体压到板下；锁定触发帧的 v 等于锁定触发高度。
     double visual_v_ref_px_ = 180.0;
     bool has_visual_v_ref_ = false;
+    // 末段画面 v 把板心对到 targetVCenterPx 时记下当时的 EKF p.z，作为“本轮的板高”。
+    // search/recheck 用这个实测值，而不是配置里按 GT-home 推的标称高度：
+    // 低空 EKF z 在板前会漂 0.5~0.7 m（20261209_214155 标称 0.545、实际到板 p.z≈1.22），
+    // Recoil 再按标称 0.545 复检就会把机体抬高 0.5 m，复检必然丢目标。
+    double visual_plate_z_ned_ = 0.0;
+    bool has_visual_plate_z_ = false;
     double pose_invalid_since_s_ = -1.0;
     std::uint64_t last_target_boot_us_ = 0;
     unsigned confirmed_frames_ = 0;

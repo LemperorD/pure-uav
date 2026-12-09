@@ -635,13 +635,25 @@ bool MissionController::visualTerminalServo(const MissionInput& input, Vec3& cmd
     // 不能用触发帧 v_ref 死锁：v_ref 是触发高度在画面里的位置，range 变小后
     // 同样的世界高度会让 v 迅速增大（211945 从 299 涨到 332，板从画面下沿消失）。
     // 也不能用绝对 180：相机有俯仰，180 会把机体压到板下。
-    if (frame_ok && r < 0.85) {
+    // 高度基准改为“板心相对平台精确值”后，末段从 1.30 m 就开始用画面 v 收敛，
+    // 不再等 r<0.85：213321 触发了但 r=0.89 时垂向被门限锁死，机体一直在板上方
+    // 0.28 m，最后丢目标。远段给小 cap（0.06），避免 212230 的 0.20 m/s 翻车。
+    if (frame_ok && r <= 1.30) {
         const double v_target = targetVCenterPx(r, config_.camera_height_above_body_m);
-        // 分两档下降：0.60~0.85 m 最多 0.08 m/s，<0.60 m 最多 0.12 m/s。
-        // 20261209_212230 在 1.01 m 就给 0.20 m/s 下降，0.4 s 内 roll 179° 翻掉；
-        // 远段先保持触发高度，让 range 把机体带到板前再降。
-        const double down_cap = r < 0.60 ? 0.12 : 0.08;
+        double down_cap = 0.06;
+        if (r < 0.85) {
+            down_cap = 0.08;
+        }
+        if (r < 0.60) {
+            down_cap = 0.12;
+        }
         cmd.z = std::clamp(0.006 * (t.v_px - v_target), -0.08, down_cap);
+        // 画面 v 已经把板心对到目标像面高度：记下此刻的 EKF p.z 作为本轮实测板高，
+        // 供 Recoil 复检点和 Search 保持点使用。±10 px 对应约 ±1.5 cm（r≈0.8 m）。
+        if (std::abs(t.v_px - v_target) <= 10.0) {
+            visual_plate_z_ned_ = input.ins.p.z;
+            has_visual_plate_z_ = true;
+        }
     }
     static double last_diag_s = -1.0;
     if (input.now_s - last_diag_s >= 0.25) {
@@ -658,7 +670,11 @@ Vec3 MissionController::visualRecheckNed() const {
     const Vec3 dir = horizontalStrikeDir();
     // 复检点固定在板心高度、板前 visual_recheck_backoff_m；不跟法向抬升，
     // 否则相机被抬到板顶上方，复检必然 target=off（旧 recoil 的实测教训）。
-    return Vec3{strike_ned_.x - dir.x * config_.visual_recheck_backoff_m, strike_ned_.y - dir.y * config_.visual_recheck_backoff_m, strike_ned_.z};
+    // 高度优先用末段画面 v 实测到的板高（visual_plate_z_ned_）；
+    // 没有实测值时退回配置的标称 strike_ned_.z。20261209_214155：标称 0.545、
+    // 画面到板时 EKF p.z=1.22，按标称复检会把机体抬回 0.5 m 以上，复检必丢目标。
+    const double plate_z = has_visual_plate_z_ ? visual_plate_z_ned_ : strike_ned_.z;
+    return Vec3{strike_ned_.x - dir.x * config_.visual_recheck_backoff_m, strike_ned_.y - dir.y * config_.visual_recheck_backoff_m, plate_z};
 }
 
 MissionOutput MissionController::tick(const MissionInput& input) {
@@ -1653,17 +1669,23 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
             }
             break;
         case MissionState::kSearch:
-            if (yaw_scan_active_) {
-                // 原地保持搜索点，仅下发小 yaw_rate；不能用“当前位置”作为保持点，
-                // 否则搜索段被风吹偏后会边转边漂进前哨站。
-                Vec3 hold = search_ned_;
-                hold.z += visual_altitude_trim_m_;
-                result.yaw_rate = static_cast<float>(yaw_rate_cmd_rps_);
-                result.yaw_hold_ned = hold;
-            } else {
-                Vec3 hold = search_ned_;
-                hold.z += visual_altitude_trim_m_;
-                result.setpoint = positionCommand(hold);
+            // 低空视觉分支：一旦末段画面 v 标定过本轮板高，Search 也保持在那个实测高度，
+            // 不再回到配置的标称 search_ned_.z（标称与 EKF 实测可差 0.5~0.7 m，
+            // 20261209_214155 复检/搜索两次都是在标称高度丢目标）。
+            {
+                const double search_hold_z = has_visual_plate_z_ ? visual_plate_z_ned_ : search_ned_.z + visual_altitude_trim_m_;
+                if (yaw_scan_active_) {
+                    // 原地保持搜索点，仅下发小 yaw_rate；不能用“当前位置”作为保持点，
+                    // 否则搜索段被风吹偏后会边转边漂进前哨站。
+                    Vec3 hold = search_ned_;
+                    hold.z = search_hold_z;
+                    result.yaw_rate = static_cast<float>(yaw_rate_cmd_rps_);
+                    result.yaw_hold_ned = hold;
+                } else {
+                    Vec3 hold = search_ned_;
+                    hold.z = search_hold_z;
+                    result.setpoint = positionCommand(hold);
+                }
             }
             break;
         case MissionState::kStrike:
@@ -1716,11 +1738,11 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
             }
             // 撞板后常见“被弹开 + 掉高”：先纯爬升回板心上方，再交给位置环纠横向。
             // 否则位置环会一边纠横向一边爬升，姿态被占满，实测会在 0.2 m 高度卡住 20 s。
-            if (input.ins.p.z > strike_ned_.z + 0.22) {
+            if (input.ins.p.z > (has_visual_plate_z_ ? visual_plate_z_ned_ : strike_ned_.z) + 0.22) {
                 result.setpoint = velocityCommand(Vec3{0.0, 0.0, -kStrikeLostAltitudeClimbMps});
                 if (input.now_s - strike_diag_last_s_ >= 1.0) {
                     strike_diag_last_s_ = input.now_s;
-                    std::printf("[STRIKE] recover-alt p_z=%.2f floor=%.2f hits=%d cap=%d\n", input.ins.p.z, strike_ned_.z + 0.22, hits_confirmed_, config_.multi_hit_count);
+                    std::printf("[STRIKE] recover-alt p_z=%.2f floor=%.2f hits=%d cap=%d\n", input.ins.p.z, (has_visual_plate_z_ ? visual_plate_z_ned_ : strike_ned_.z) + 0.22, hits_confirmed_, config_.multi_hit_count);
                 }
                 break;
             }
