@@ -105,6 +105,8 @@ constexpr double kTargetCenterGateVPx = 160.0;
 constexpr double kTargetImageCenterVPx = 180.0;
 // 相机比机体装甲面高多少由模型决定，已移到 MissionConfig；这里只保留图像中心。
 constexpr double kVerticalFyPx = 510.0;
+// 640x360 仿真相机的水平焦距；框宽反算距离 r ≈ fx * plate_width / w_px。
+constexpr double kHorizontalFocalPx = 465.741;
 
 double targetVCenterPx(double range_m, double camera_height_above_body_m) {
     const double range = std::clamp(std::isfinite(range_m) && range_m > 0.1 ? range_m : 2.5, 1.0, 5.0);
@@ -189,7 +191,7 @@ MissionController::MissionController(MissionConfig config) : config_(config) {
         throw std::invalid_argument("mission: invalid target selection or takeoff tolerance");
     }
     const double positive_low_visual[] = {config.visual_engage_range_m, config.visual_front_offset_m, config.visual_approach_speed_mps, config.visual_strike_speed_mps, config.visual_recheck_backoff_m,
-                                          config.visual_recheck_timeout_s, config.visual_recheck_arrive_timeout_s, config.visual_detach_climb_mps};
+                                          config.visual_recheck_timeout_s, config.visual_recheck_arrive_timeout_s, config.visual_detach_climb_mps, config.visual_plate_width_m};
     for (double value : positive_low_visual) {
         if (!std::isfinite(value) || value <= 0.0) {
             throw std::invalid_argument("mission: low_visual speeds/distances must be finite and positive");
@@ -201,6 +203,7 @@ MissionController::MissionController(MissionConfig config) : config_(config) {
     }
     std::printf("[MISSION] cfg search=(%.3f,%.3f,alt=%.3f) takeoff=%.3f camera_h=%.3f u_off=%.2f v_gain=%.6f trim=%.3f roi=%.0fpx\n", config_.search_north_m, config_.search_east_m, config_.search_altitude_m, config_.takeoff_height_m, config_.camera_height_above_body_m, config_.strike_align_u_offset_px,
                 config_.strike_vertical_gain_m_per_px, config_.strike_altitude_trim_limit_m, config_.roi_size_px);
+    std::printf("[MISSION] timing strike_timeout=%.2f search_timeout=%.2f cruise_timeout=%.2f\n", config_.strike_timeout_s, config_.search_timeout_s, config_.cruise_timeout_s);
 }
 
 void MissionController::reset() {
@@ -504,7 +507,7 @@ bool MissionController::visualCenteringVelocity(const MissionInput& input, Vec3&
         return false;
     }
     const auto& t = input.target;
-    if (!t.present || !std::isfinite(t.u_px) || !std::isfinite(t.v_px) || !std::isfinite(t.range_m) ||
+    if (!t.present || !std::isfinite(t.u_px) || !std::isfinite(t.v_px) ||
         !std::isfinite(t.conf) || t.conf < config_.min_target_confidence || t.conf > 1.0) {
         return false;
     }
@@ -515,7 +518,8 @@ bool MissionController::visualCenteringVelocity(const MissionInput& input, Vec3&
         return false;
     }
     const double u_err = t.u_px - config_.search_yaw_center_u_px;
-    const double v_err = t.v_px - kTargetImageCenterVPx;
+    const double v_ref = has_visual_v_ref_ ? visual_v_ref_px_ : kTargetImageCenterVPx;
+    const double v_err = t.v_px - v_ref;
     // u>0：目标在画面右侧，机体应向右（机体系 +y）平移。机体系 +y 在 NED
     // 里是 (-sin yaw, +cos yaw)，yaw=90°(朝东) 时即朝南，正是“画面右侧”。
     const double vy = std::clamp(0.003 * u_err, -0.15, 0.15);
@@ -529,20 +533,125 @@ bool MissionController::visualCenteringVelocity(const MissionInput& input, Vec3&
 
 void MissionController::seedVisualAlignmentFromTrigger(const MissionInput& input) {
     const auto& t = input.target;
-    if (!t.present || !t.has_range || !std::isfinite(t.range_m) || t.range_m < 0.30 || t.range_m > 2.5 ||
-        !std::isfinite(t.u_px) || !std::isfinite(t.v_px)) {
+    if (!t.present || !std::isfinite(t.u_px) || !std::isfinite(t.v_px)) {
         return;
     }
-    // 起撞帧的 v 只用来做横向；高度不用 v 绝对标定（相机俯仰随机体姿态变，
-    // 实测同一板高在 run1 v=187、run8 v=288，直接换算会把机体压到板下）。
-    // 高度交给压入段的下视测距 hold（见 output 的 laser hold）。
+    // 锁定触发帧的 v 作为“板心在画面里的基准”。低空相机俯仰随机体姿态变，
+    // 用绝对 180 会把机体压到板下（20261209_205416 实测 v=288、真值却已在板高）。
+    visual_v_ref_px_ = t.v_px;
+    has_visual_v_ref_ = true;
+    visual_term_range_m_ = -1.0;
+    visual_term_seen_s_ = -1.0;
     visual_altitude_trim_m_ = 0.0;
-    // u 同理换成横向：u>320 板在画面右侧，机体系 +y 向右；当前撞线以 x(北) 为正，
-    // yaw≈90° 时机体系右=南=-x，所以取负号。
-    const double lat_off = -(t.u_px - config_.search_yaw_center_u_px) * t.range_m / 465.741;
-    visual_lateral_trim_m_ = std::clamp(lat_off, -config_.strike_lateral_trim_limit_m, config_.strike_lateral_trim_limit_m);
-    std::printf("[MISSION] low_visual seed align dv=%.0fpx rng=%.2f -> z_trim=%+.3f lat=%+.3f\n",
-                t.v_px - kTargetImageCenterVPx, t.range_m, visual_altitude_trim_m_, visual_lateral_trim_m_);
+    if (t.has_range && std::isfinite(t.range_m) && t.range_m >= 0.30 && t.range_m <= 2.5) {
+        // u 同理换成横向：u>320 板在画面右侧，机体系 +y 向右；当前撞线以 x(北) 为正，
+        // yaw≈90° 时机体系右=南=-x，所以取负号。
+        const double lat_off = -(t.u_px - config_.search_yaw_center_u_px) * t.range_m / kHorizontalFocalPx;
+        visual_lateral_trim_m_ = std::clamp(lat_off, -config_.strike_lateral_trim_limit_m, config_.strike_lateral_trim_limit_m);
+    } else {
+        visual_lateral_trim_m_ = 0.0;
+    }
+    std::printf("[MISSION] low_visual seed align v_ref=%.0f rng=%.2f -> z_trim=%+.3f lat=%+.3f\n",
+                visual_v_ref_px_, t.range_m, visual_altitude_trim_m_, visual_lateral_trim_m_);
+}
+
+bool MissionController::visualTerminalServo(const MissionInput& input, Vec3& cmd) {
+    cmd = Vec3{};
+    if (!lowVisual()) {
+        return false;
+    }
+    const auto& t = input.target;
+    const double age = input.now_s - input.target_time_s;
+    const bool fresh = t.present && age >= 0.0 && age <= 0.30 && std::isfinite(t.u_px) && std::isfinite(t.v_px) &&
+                       std::isfinite(t.conf) && t.conf >= config_.min_target_confidence && t.conf <= 1.0 &&
+                       (config_.target_class < 0 || t.class_id == config_.target_class) && targetGeometryOk(t);
+    bool frame_ok = fresh;
+    if (fresh) {
+        const double r_depth = (t.has_range && std::isfinite(t.range_m) && t.range_m > 0.05 && t.range_m < 1.5) ? t.range_m : -1.0;
+        // 深度失效/跳到地面时用框宽反算：r ≈ fx * plate_width / w_px。
+        const double r_width = (t.w_px > 8.0) ? (kHorizontalFocalPx * config_.visual_plate_width_m / t.w_px) : -1.0;
+        // 深度与框宽差 >0.45 m：这一帧的框多半是板边/部分遮挡（20261209_211529
+        // 实测 w 从 199 掉到 47、u 从 302 跳到 198）。整帧作废，保留上一帧的
+        // range 滑行，横向也不拿这个假 u 去打舵。
+        if (r_depth > 0.0 && r_width > 0.0 && std::abs(r_depth - r_width) > 0.45) {
+            frame_ok = false;
+        } else {
+            double r = r_depth > 0.0 ? r_depth : r_width;
+            if (r > 0.0) {
+                // 单帧跳变 >0.50 m 先按住，避免深度图在地面/板面之间跳。
+                if (visual_term_range_m_ > 0.0 && std::abs(r - visual_term_range_m_) > 0.50 &&
+                    input.now_s - visual_term_seen_s_ < 0.30) {
+                    r = visual_term_range_m_;
+                }
+                visual_term_range_m_ = visual_term_range_m_ > 0.0 ? (0.70 * r + 0.30 * visual_term_range_m_) : r;
+                visual_term_seen_s_ = input.now_s;
+            }
+        }
+    }
+    const double since_seen = input.now_s - visual_term_seen_s_;
+    // 只在最后 1.30 m 生效；更远仍交给 standoff/几何进场。
+    const double seen_gate = visual_term_range_m_ <= 0.50 ? 1.20 : 0.65;
+    if (visual_term_range_m_ <= 0.0 || since_seen > seen_gate || visual_term_range_m_ > 1.30) {
+        return false;
+    }
+    const double r = visual_term_range_m_;
+    const Vec3 dir = horizontalStrikeDir();
+    // 巡航段进入触发区时可能还带着 1 m/s 的进场速度（20261209_212706：
+    // 触发瞬间 v=+1.06，末段给 0.18 前向等于继续加速，机体直接冲过板面撞到基座）。
+    // 用 EKF 的沿撞线闭合速度先刹车，再交给 range 前向伺服。
+    const double closing = input.ins.v.x * dir.x + input.ins.v.y * dir.y;
+    double v_fwd = 0.0;
+    if (r > 0.16) {
+        v_fwd = std::clamp(0.45 * (r - 0.12), 0.04, 0.18);
+    } else {
+        // 已经贴到 0.16 内：保持 0.10 前推，让前表面压上板；接触后由 tick 收口。
+        v_fwd = 0.10;
+    }
+    if (closing > 0.35 && r > 0.25) {
+        v_fwd = 0.0;
+    } else if (closing > 0.20 && r > 0.25) {
+        v_fwd = std::min(v_fwd, 0.10);
+    }
+    if (!fresh && r > 0.50) {
+        // 视觉短暂丢失但还在 0.50 m 外：降速滑行，给检测恢复留时间；
+        // 不再直接退回 standoff（低空 standoff 在板上方 0.40 m，会把已经
+        // 到板高的机体重新拉高，20261209_211529 就是这样从 p.z=0.47 掉到 0.15）。
+        v_fwd = std::min(v_fwd, 0.10);
+    } else if (!fresh && r <= 0.50) {
+        // 贴板最后 0.30 m 目标框会从画面下沿消失，不能停：按最后 range 盲推，
+        // 由接触 watcher 收口。20261209_212706 在 r=0.42 丢目标后零速，
+        // 停在板前 0.13 m，白等 1.5 s 判 miss。
+        v_fwd = 0.14;
+    }
+    cmd.x = dir.x * v_fwd;
+    cmd.y = dir.y * v_fwd;
+    cmd.z = 0.0;
+    Vec3 vis{};
+    if (frame_ok && visualCenteringVelocity(input, vis)) {
+        cmd.x += vis.x;
+        cmd.y += vis.y;
+    }
+    // 垂向：用当前 range 对应的“板心像面高度” targetVCenterPx(r) 闭环。
+    // 不能用触发帧 v_ref 死锁：v_ref 是触发高度在画面里的位置，range 变小后
+    // 同样的世界高度会让 v 迅速增大（211945 从 299 涨到 332，板从画面下沿消失）。
+    // 也不能用绝对 180：相机有俯仰，180 会把机体压到板下。
+    if (frame_ok && r < 0.85) {
+        const double v_target = targetVCenterPx(r, config_.camera_height_above_body_m);
+        // 分两档下降：0.60~0.85 m 最多 0.08 m/s，<0.60 m 最多 0.12 m/s。
+        // 20261209_212230 在 1.01 m 就给 0.20 m/s 下降，0.4 s 内 roll 179° 翻掉；
+        // 远段先保持触发高度，让 range 把机体带到板前再降。
+        const double down_cap = r < 0.60 ? 0.12 : 0.08;
+        cmd.z = std::clamp(0.006 * (t.v_px - v_target), -0.08, down_cap);
+    }
+    static double last_diag_s = -1.0;
+    if (input.now_s - last_diag_s >= 0.25) {
+        last_diag_s = input.now_s;
+        std::printf("[TERM] p=(%+.2f,%+.2f,%+.2f) r=%.2f raw=%.2f w=%.0f v_ref=%.0f tgt=(%.0f,%.0f) v_cmd=(%+.2f,%+.2f,%+.2f) rng=%.2f t=%.2f\n",
+                    input.ins.p.x, input.ins.p.y, input.ins.p.z, r,
+                    t.has_range ? t.range_m : -1.0, t.w_px, visual_v_ref_px_, t.u_px, t.v_px, cmd.x, cmd.y, cmd.z,
+                    input.ins.range_down_m, input.now_s - started_s_);
+    }
+    return true;
 }
 
 Vec3 MissionController::visualRecheckNed() const {
@@ -1069,7 +1178,11 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                     // 或板下穿过去了，继续压只会撞基地结构。直接进复检，等检测到再撞。
                     const Vec3 dir = horizontalStrikeDir();
                     const double along_board = (input.ins.p.x - strike_ned_.x) * dir.x + (input.ins.p.y - strike_ned_.y) * dir.y;
-                    if (along_board > 0.18) {
+                    // 末段视觉测距仍在 0.20 m 外时，EKF 的 along 不可信（低空横向漂
+                    // 0.5~0.7 m，实测 EKF 已 +0.18 而真值还在板前 0.4 m）；此时不判过冲，
+                    // 让 range 伺服把最后一段飞完。
+                    const bool term_range_fresh = visual_term_range_m_ > 0.20 && input.now_s - visual_term_seen_s_ < 0.65;
+                    if (along_board > 0.18 && !term_range_fresh) {
                         const double window_left_s = config_.multi_hit_window_s > 0.0 && first_hit_s_ >= 0.0
                                                          ? config_.multi_hit_window_s - (input.now_s - first_hit_s_)
                                                          : -1.0;
@@ -1621,6 +1734,24 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                             input.target.present ? "on" : "off", yaw_now_deg, strike_yaw_ref_rad_ * 57.29577951308232, yaw_err_deg);
             }
             result.reset_guidance = result.state_changed;
+            {
+                Vec3 term_cmd{};
+                if (visualTerminalServo(input, term_cmd)) {
+                    // 最后 1.3 m：检测框 range/框宽控前向，u/v 控横向，v_ref 锁高度；
+                    // 不再走 standoff 的 EKF 法向线，避免 EKF 横向漂 0.5 m 后停在板前。
+                    result.setpoint = velocityCommand(term_cmd);
+                    result.yaw_hold_ned = strike_ned_;
+                    break;
+                }
+            }
+            if (lowVisual()) {
+                // kLowVisual 不再回落到 standoff：standoff 点在板上方 0.40 m
+                // （法向 down 0.887 × 0.45），低空 EKF 一旦漂，机体就被拉到板顶以上。
+                // 视觉/测距暂时不可用时原地保持触发高度，等 tick 超时进 Recoil 复检。
+                result.setpoint = velocityCommand(Vec3{});
+                result.yaw_hold_ned = strike_ned_;
+                break;
+            }
             if (!strike_aligned_) {
                 // 对正阶段先退到板面法向线上距板 standoff 的点，机头沿法向指向板中心；
                 // 不再从搜索点斜着切进去，否则接触点容易滑到板边。

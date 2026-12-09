@@ -111,6 +111,9 @@ struct MissionConfig {
     double visual_contact_height_bias_m = 0.04;
     // kLowVisual：撞点在水平方向再压进板面的深度（m）；只影响位置目标，不加速度前馈。
     double visual_press_depth_m = 0.02;
+    // 装甲板视觉宽度（m）：深度失效时用检测框宽度 w_px 反算距离
+    // （r ≈ fx * width / w_px）。基地中央板可视宽度约 0.135 m。
+    double visual_plate_width_m = 0.135;
     // kLowVisual：远段接近速度（>0.60 m）与近段撞击速度（<=0.60 m）。
     double visual_approach_speed_mps = 0.80;
     double visual_strike_speed_mps = 0.30;

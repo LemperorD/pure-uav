@@ -53,6 +53,7 @@ bool loadRuntimeConfig(const std::string& path, RuntimeConfig& out, std::string&
                                                            {"visual_front_offset_m", &m.visual_front_offset_m},
                                                            {"visual_contact_height_bias_m", &m.visual_contact_height_bias_m},
                                                            {"visual_press_depth_m", &m.visual_press_depth_m},
+                                                           {"visual_plate_width_m", &m.visual_plate_width_m},
                                                            {"visual_approach_speed_mps", &m.visual_approach_speed_mps},
                                                            {"visual_strike_speed_mps", &m.visual_strike_speed_mps},
                                                            {"visual_recheck_backoff_m", &m.visual_recheck_backoff_m},

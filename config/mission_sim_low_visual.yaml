@@ -40,7 +40,7 @@ mission:
   # 巡航点直接取这个三维点，起飞 1 m 后一边前飞一边下降到板高。
   search_north_m: 1.099951
   search_east_m: 11.703000
-  search_altitude_m: -0.480000
+  search_altitude_m: -0.370000
 
   # 语义：strike_ned_ = home_ned_ + 本值（mission_controller.cpp:508-511），即“相对起飞点”。
   # 板心在 EKF 局部系里是 (0.000, 11.453)，home_ned_ ≈ (-1.10, -1.09)，
@@ -56,7 +56,7 @@ mission:
   # 而 home.z 是 EKF 局部原点的偏置（各轮实测 0.00~0.12 漂），
   # 目标点与 home 同源，所以这里必须写"相对该原点的板心值"= -0.514857。
   # 原 -0.528857 会让瞄准点比板心低 14 mm，且随 home.z 漂移整段压入行程。
-  strike_altitude_m: -0.514857
+  strike_altitude_m: -0.380000
   # 压入速度。0.75 的问题不在"命中判据"（0.031 N·s 就够资格），而在"撞完出不来"：
   # 接触 token 要攒满 impact_hold_s(0.3) 才置位，这 0.3 s 里仍按 0.5~1.2 m/s 压，
   # 实测压进去 0.22 m、累积 1.08 N·s，等效 5.7 m/s —— 撞完直接弹到 1.3 m 高、
@@ -78,6 +78,8 @@ mission:
   # 机体前表面在重心前方约 0.177 m，所以 0.20 - 0.02 = 0.18 让前表面压入约 3 mm。
   visual_front_offset_m: 0.20
   visual_press_depth_m: 0.02
+  # 装甲板视觉宽度：深度失效时用框宽反算距离 r ≈ 465.7*0.135/w_px。
+  visual_plate_width_m: 0.135
   # 滑橇/机臂在重心下方，水平撞 27.5° 斜面时接触点天然偏下，抬高 40 mm 补回来。
   # 若实测接触中心误差恒为 -40 mm 左右，说明这个偏置没生效/符号反了。
   visual_contact_height_bias_m: 0.04
@@ -213,7 +215,7 @@ mission:
   search_timeout_s: 12.000000
   # 低空水平撞一轮：0.9 m 复检点 → 0.18 m 撞点，远段 0.8 m/s、近段 0.3 m/s，
   # 约 2.5 s；5 s 足够覆盖一次打空 + 失焦。
-  strike_timeout_s: 6.0
+  strike_timeout_s: 9.0
   return_timeout_s: 40.0
   landing_timeout_s: 45.0
   mission_timeout_s: 170.0

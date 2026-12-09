@@ -53,6 +53,8 @@ class MissionController {
     bool visualCenteringVelocity(const MissionInput& input, Vec3& out) const;
     // 起撞瞬间用检测框 v/u 一次性标定高度/横向偏置（EKF 低空可偏 0.3 m）。
     void seedVisualAlignmentFromTrigger(const MissionInput& input);
+    // 末段测距伺服：用检测框 range（失效时用框宽）+ 激光，替代 EKF 做最后 0.5 m。
+    bool visualTerminalServo(const MissionInput& input, Vec3& cmd);
     // 复撞后撤点：以“实际水平距离”rehit_backoff_m 沿板法向的水平投影后退，
     // z 固定在板心高度（不跟着法向抬升，否则相机被抬到板顶以上）。
     Vec3 recoilTargetNed() const;
@@ -70,6 +72,14 @@ class MissionController {
     double last_target_range_m_ = 0.0;
     double last_target_seen_s_ = -1.0;
     double last_target_u_px_ = 0.0;
+    // 末段视觉测距的滤波值：检测框 range 有效时直接取，失效时用框宽 w_px 反算；
+    // 视觉丢失后 0.6 s 内仍允许沿用，让最后几厘米靠惯性/激光收口。
+    double visual_term_range_m_ = -1.0;
+    double visual_term_seen_s_ = -1.0;
+    // 起撞帧的 v 像素作为“板心在画面里的基准”：低空相机俯仰随机体姿态变，
+    // 用绝对 180 会把机体压到板下；锁定触发帧的 v 等于锁定触发高度。
+    double visual_v_ref_px_ = 180.0;
+    bool has_visual_v_ref_ = false;
     double pose_invalid_since_s_ = -1.0;
     std::uint64_t last_target_boot_us_ = 0;
     unsigned confirmed_frames_ = 0;
