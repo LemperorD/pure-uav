@@ -20,6 +20,8 @@ namespace pure_uav::camera {
 // POSIX shm 名字必须以 '/' 开头；两个通道互相独立，慢消费者不会占用对方槽位。
 constexpr const char* kVioChannel = "/pure_uav_camera_vio";
 constexpr const char* kColorChannel = "/pure_uav_camera_color";
+// 双目右目：复用 vio 通道格式（gray + 可为空的 depth），只带图像，seq 与左目通道一致。
+constexpr const char* kVioRightChannel = "/pure_uav_camera_vio_right";
 
 constexpr uint32_t kShmMagic = 0x5055434DU;  // "PUCM"
 constexpr uint32_t kShmVersion = 2U;

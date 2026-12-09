@@ -118,8 +118,9 @@ bool loadAppConfig(const std::string& app_name, const ConfigOverrides& overrides
         read(vio, "static_init", c.vio.static_init);
         read(vio, "online_timeoffset", c.vio.estimate_camera_timeoffset);
         const auto input = vio["input"];
-        keys(input, {"shm_vio"}, "vio.input");
+        keys(input, {"shm_vio", "shm_vio_right"}, "vio.input");
         read(input, "shm_vio", c.camera.channel);
+        read(input, "shm_vio_right", c.camera.right_channel);
         if (!overrides.shm_vio.empty()) c.camera.channel = overrides.shm_vio;
         if (overrides.shm_timeout_ms >= 0) c.camera.timeout_ms = overrides.shm_timeout_ms;
         require(c.camera.channel.size() > 1 && c.camera.channel.front() == '/' && c.camera.channel.find('/', 1) == std::string::npos, "vio.input.shm_vio must be a POSIX shared memory name such as /pure_uav_camera_vio");

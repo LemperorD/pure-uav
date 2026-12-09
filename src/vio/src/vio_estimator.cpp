@@ -382,6 +382,10 @@ bool init_still_likely(const std::deque<double>& acc_hist, const std::deque<doub
 }  // namespace
 
 bool VioEstimator::feedImage(const cv::Mat& gray, uint64_t timestamp_us) {
+    return feedStereo(gray, cv::Mat(), timestamp_us);
+}
+
+bool VioEstimator::feedStereo(const cv::Mat& gray, const cv::Mat& right, uint64_t timestamp_us) {
     if (!impl_->ok) {
         return false;
     }
@@ -416,6 +420,21 @@ bool VioEstimator::feedImage(const cv::Mat& gray, uint64_t timestamp_us) {
         impl_->empty_mask = cv::Mat::zeros(img.rows, img.cols, CV_8UC1);
     }
     cam.masks = {impl_->empty_mask};
+    if (!right.empty()) {
+        cv::Mat img1 = right;
+        if (img1.channels() != 1) {
+            cv::cvtColor(img1, img1, cv::COLOR_BGR2GRAY);
+        }
+        if (img1.depth() != CV_8U) {
+            img1.convertTo(img1, CV_8U);
+        }
+        if (img1.rows != img.rows || img1.cols != img.cols) {
+            return false;  // 双目必须同尺寸，配错帧直接拒绝
+        }
+        cam.sensor_ids.push_back(1);
+        cam.images.push_back(img1);
+        cam.masks.push_back(impl_->empty_mask);
+    }
 
     const int before = impl_->images;
     impl_->vio->feed_measurement_camera(cam);

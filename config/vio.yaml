@@ -1,11 +1,13 @@
 # main 的 VIO 运行参数；相机规格、标定与就绪超时来自 camera.yaml，IMU 请求来自 driver.yaml。
 vio:
-  use_depth_init: true
+  # 双目自带尺度，关闭深度初始化：深度相机与左目不同心，深度反投影会带系统偏差。
+  use_depth_init: false
   init_vel_zero: true
   static_init: false
   online_timeoffset: true
   input:
     shm_vio: /pure_uav_camera_vio
+    shm_vio_right: /pure_uav_camera_vio_right
   pose:
     max_age_ms: 150
     quality_ok: 90

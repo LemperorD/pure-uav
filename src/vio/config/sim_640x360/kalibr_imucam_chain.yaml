@@ -1,18 +1,41 @@
 %YAML:1.0
 ---
-# Gazebo OakD-Lite 仿真相机：640x360，彩色 HFOV 1.204（fx=465.74），无畸变。
-# T_imu_cam 按 0.30 m 过渡模型 SDF 安装位姿：相机光心在 base_link 前 0.06195 m、上 0.12209 m，光轴沿 +x。
-cam0:
+# Gazebo OakD-Lite：VIO 用双目（左 cam0 / 右 cam1），彩色流另由 color 段描述（IMX214）。
+# 双目：640x360，HFOV 1.274（fx=432.496），基线 75 mm。
+# color：640x360，HFOV 1.204（fx=465.741），与 sim_camera_server 的 kColorFx 一致。
+# T_imu_cam 按 200 mm 机型安装位姿：相机中心在 base_link 前 0.0413 m、上 0.0814 m，光轴沿 +x。
+# 左目 y=-0.0375（机体系右为正），右目 y=+0.0375。
+color:
   camera_model: pinhole
   intrinsics: [465.74115647465027, 465.74115647465027, 320.0, 180.0]
+  distortion_model: radtan
+  distortion_coeffs: [0.0, 0.0, 0.0, 0.0]
+  resolution: [640, 360]
+cam0:
+  camera_model: pinhole
+  intrinsics: [432.496042035043, 432.496042035043, 320.0, 180.0]
   distortion_model: radtan
   distortion_coeffs: [0.0, 0.0, 0.0, 0.0]
   resolution: [640, 360]
   rostopic: /cam0/image_raw
   timeshift_cam_imu: 0.0
   T_imu_cam:
-    - [0.0, 0.0, 1.0, 0.06195]
-    - [1.0, 0.0, 0.0, 0.0]
-    - [0.0, 1.0, 0.0, -0.12209]
+    - [0.0, 0.0, 1.0, 0.04130]
+    - [1.0, 0.0, 0.0, -0.03750]
+    - [0.0, 1.0, 0.0, -0.08139]
     - [0.0, 0.0, 0.0, 1.0]
-  cam_overlaps: []
+  cam_overlaps: [1]
+cam1:
+  camera_model: pinhole
+  intrinsics: [432.496042035043, 432.496042035043, 320.0, 180.0]
+  distortion_model: radtan
+  distortion_coeffs: [0.0, 0.0, 0.0, 0.0]
+  resolution: [640, 360]
+  rostopic: /cam1/image_raw
+  timeshift_cam_imu: 0.0
+  T_imu_cam:
+    - [0.0, 0.0, 1.0, 0.04130]
+    - [1.0, 0.0, 0.0, 0.03750]
+    - [0.0, 1.0, 0.0, -0.08139]
+    - [0.0, 0.0, 0.0, 1.0]
+  cam_overlaps: [0]

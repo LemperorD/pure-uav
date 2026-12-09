@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <iterator>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace pure_uav {
@@ -75,6 +76,16 @@ bool ShmCameraSource::start(const Config& config, std::string* error) {
             }
         }
         require(!resolved.use_depth || ((stream.has_depth != 0u) && depth.valid()), "Depth requested but camera_server depth calibration is unavailable or invalid");
+        if (!resolved.right_channel.empty()) {
+            std::string right_why;
+            if (!right_reader_.open(resolved.right_channel, camera::ChannelType::vio, resolved.timeout_ms, &right_why)) {
+                throw std::runtime_error("right camera channel: " + right_why);
+            }
+            const auto& right_stream = right_reader_.streamMeta();
+            require(right_stream.width == stream.width && right_stream.height == stream.height && right_stream.fps == stream.fps, "stereo right channel resolution/fps differ from left");
+            require(!right_reader_.closing() && right_reader_.writerAlive(), "camera_server right channel is stopped or its heartbeat has expired");
+            stereo_ = true;
+        }
         depth_info_ = depth;
         config_ = resolved;
         session_ = reader_.session();
@@ -86,6 +97,8 @@ bool ShmCameraSource::start(const Config& config, std::string* error) {
         return true;
     } catch (const std::exception& e) {
         reader_.close();
+        right_reader_.close();
+        stereo_ = false;
         failLocked(std::string("VIO camera channel: ") + e.what());
         if (error != nullptr) {
             *error = error_;
@@ -116,7 +129,10 @@ void ShmCameraSource::stop() {
         std::lock_guard<std::mutex> lock(mutex_);
         accepting_ = false;
         reader_.close();
+        right_reader_.close();
+        stereo_ = false;
         payload_.clear();
+        right_payload_.clear();
     }
     cv_.notify_all();
 }
@@ -158,9 +174,15 @@ bool ShmCameraSource::pop(VioFrame& out, int timeout_ms) {
                     frame.device_us = meta.device_us;
                     frame.depth_device_us = meta.depth_device_us;
                     frame.system_us = meta.sys_us;
-                    last_frame_ns_ = frame.host_ns;
-                    out = std::move(frame);
-                    return true;
+                    if (stereo_ && !readRightLocked(meta, frame.gray_right)) {
+                        // 配不上就整帧丢弃：宁可少一帧，也不拿错帧喂双目。
+                        ++stereo_missed_;
+                        ++dropped_;
+                    } else {
+                        last_frame_ns_ = frame.host_ns;
+                        out = std::move(frame);
+                        return true;
+                    }
                 } catch (const std::exception& e) {
                     failLocked(std::string("Camera frame copy: ") + e.what());
                     return false;
@@ -173,6 +195,34 @@ bool ShmCameraSource::pop(VioFrame& out, int timeout_ms) {
         cv_.wait_until(lock, std::min(deadline, steady_clock::now() + milliseconds(1)));
     }
     return false;
+}
+
+bool ShmCameraSource::readRightLocked(const camera::FrameMeta& left, cv::Mat& gray_right) {
+    using namespace std::chrono;
+    const auto deadline = steady_clock::now() + milliseconds(20);
+    camera::FrameMeta meta;
+    for (;;) {
+        uint64_t session = 0;
+        uint64_t generation = 0;
+        if (right_reader_.readLatest(meta, right_payload_, session, generation)) {
+            if (meta.seq == left.seq) {
+                const uint64_t gray_bytes = static_cast<uint64_t>(config_.width) * config_.height;
+                if (meta.width != static_cast<uint32_t>(config_.width) || meta.height != static_cast<uint32_t>(config_.height) || meta.gray_bytes != gray_bytes) {
+                    failLocked("Malformed stereo right frame dimensions or lengths");
+                    return false;
+                }
+                gray_right = cv::Mat(config_.height, config_.width, CV_8UC1, right_payload_.data()).clone();
+                return true;
+            }
+            if (meta.seq > left.seq) {
+                return false;  // 右目已越过该帧，配对失败
+            }
+        }
+        if (steady_clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(milliseconds(1));
+    }
 }
 
 void ShmCameraSource::discardBefore(int64_t stamp) {

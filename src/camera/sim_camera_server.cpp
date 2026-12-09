@@ -35,7 +35,10 @@ void onSignal(int) {
 struct Options {
     std::string color_topic = "/camera";
     std::string depth_topic = "/depth_camera";
+    std::string left_topic = "/camera_left";
+    std::string right_topic = "/camera_right";
     std::string vio_channel = "/pure_uav_camera_vio";
+    std::string vio_right_channel = "/pure_uav_camera_vio_right";
     std::string color_channel = "/pure_uav_camera_color";
     int width = 640;
     int height = 360;
@@ -58,7 +61,8 @@ struct LatestDepth {
 
 class Bridge {
   public:
-    Bridge(const Options& options, pure_uav::camera::ShmChannelWriter& vio, pure_uav::camera::ShmChannelWriter& color) : options_(options), vio_(vio), color_(color) {
+    Bridge(const Options& options, pure_uav::camera::ShmChannelWriter& vio, pure_uav::camera::ShmChannelWriter& vio_right, pure_uav::camera::ShmChannelWriter& color)
+        : options_(options), vio_(vio), vio_right_(vio_right), color_(color) {
         depth_.mm.resize(static_cast<size_t>(options.width) * options.height);
     }
 
@@ -85,6 +89,131 @@ class Bridge {
         depth_.host_ns = pure_uav::camera::monotonicNs();
         depth_.valid = true;
         ++depth_msgs_;
+    }
+
+    // gz 图像 -> RGB888，兼容 RGB/RGBA/BGR 三种像素格式。
+    static bool toRgb(const gz::msgs::Image& message, size_t pixels, std::vector<uint8_t>& rgb) {
+        const auto format = message.pixel_format_type();
+        const auto& data = message.data();
+        if (format == gz::msgs::PixelFormatType::RGB_INT8 && data.size() >= pixels * 3) {
+            std::memcpy(rgb.data(), data.data(), pixels * 3);
+            return true;
+        }
+        if (format == gz::msgs::PixelFormatType::RGBA_INT8 && data.size() >= pixels * 4) {
+            for (size_t i = 0; i < pixels; ++i) {
+                rgb[i * 3 + 0] = static_cast<uint8_t>(data[i * 4 + 0]);
+                rgb[i * 3 + 1] = static_cast<uint8_t>(data[i * 4 + 1]);
+                rgb[i * 3 + 2] = static_cast<uint8_t>(data[i * 4 + 2]);
+            }
+            return true;
+        }
+        if (format == gz::msgs::PixelFormatType::BGR_INT8 && data.size() >= pixels * 3) {
+            for (size_t i = 0; i < pixels; ++i) {
+                rgb[i * 3 + 0] = static_cast<uint8_t>(data[i * 3 + 2]);
+                rgb[i * 3 + 1] = static_cast<uint8_t>(data[i * 3 + 1]);
+                rgb[i * 3 + 2] = static_cast<uint8_t>(data[i * 3 + 0]);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    static void toGray(const std::vector<uint8_t>& rgb, size_t pixels, std::vector<uint8_t>& gray) {
+        for (size_t i = 0; i < pixels; ++i) {
+            gray[i] = static_cast<uint8_t>((rgb[i * 3 + 0] * 77U + rgb[i * 3 + 1] * 150U + rgb[i * 3 + 2] * 29U) >> 8);
+        }
+    }
+
+    // 左目只缓存，不单独发布：必须和右目成对出现，两路 seq 才能一致。
+    void onLeft(const gz::msgs::Image& message) {
+        const int width = static_cast<int>(message.width());
+        const int height = static_cast<int>(message.height());
+        if (width != options_.width || height != options_.height || message.data().empty()) {
+            return;
+        }
+        const size_t pixels = static_cast<size_t>(width) * height;
+        std::vector<uint8_t> rgb(pixels * 3);
+        if (!toRgb(message, pixels, rgb)) {
+            ++unsupported_;
+            return;
+        }
+        std::vector<uint8_t> gray(pixels);
+        toGray(rgb, pixels, gray);
+        std::lock_guard<std::mutex> lock(left_.mutex);
+        left_.gray = std::move(gray);
+        left_.host_ns = pure_uav::camera::monotonicNs();
+        left_.valid = true;
+    }
+
+    void onRight(const gz::msgs::Image& message) {
+        const int width = static_cast<int>(message.width());
+        const int height = static_cast<int>(message.height());
+        if (width != options_.width || height != options_.height || message.data().empty()) {
+            return;
+        }
+        const size_t pixels = static_cast<size_t>(width) * height;
+        std::vector<uint8_t> rgb(pixels * 3);
+        if (!toRgb(message, pixels, rgb)) {
+            ++unsupported_;
+            return;
+        }
+        std::vector<uint8_t> gray(pixels);
+        toGray(rgb, pixels, gray);
+
+        std::vector<uint8_t> left_gray;
+        int64_t left_ns = 0;
+        {
+            std::lock_guard<std::mutex> lock(left_.mutex);
+            // 同一渲染帧的左右目相差通常 <10 ms；超过 100 ms 说明左目断了，宁可不发也不配错帧。
+            if (!left_.valid || pure_uav::camera::monotonicNs() - left_.host_ns > 100000000LL) {
+                return;
+            }
+            left_gray.swap(left_.gray);
+            left_ns = left_.host_ns;
+            left_.valid = false;
+        }
+
+        std::vector<uint16_t> depth_mm;
+        {
+            std::lock_guard<std::mutex> lock(depth_.mutex);
+            if (depth_.valid && pure_uav::camera::monotonicNs() - depth_.host_ns <= 800000000LL) {
+                depth_mm = depth_.mm;
+            }
+        }
+
+        const uint64_t seq = ++seq_;
+        const int64_t host_us = left_ns / 1000;
+
+        pure_uav::camera::FrameMeta vio_meta;
+        vio_meta.seq = seq;
+        vio_meta.host_ns = left_ns;
+        vio_meta.device_us = host_us;
+        vio_meta.sys_us = host_us;
+        vio_meta.depth_device_us = depth_mm.empty() ? 0 : host_us;
+        vio_meta.gray_bytes = static_cast<uint32_t>(left_gray.size());
+        vio_meta.width = static_cast<uint32_t>(width);
+        vio_meta.height = static_cast<uint32_t>(height);
+        if (!depth_mm.empty()) {
+            vio_meta.depth_bytes = static_cast<uint32_t>(depth_mm.size() * sizeof(uint16_t));
+            vio_meta.flags = pure_uav::camera::kFrameHasDepth;
+        }
+        const bool left_ok = vio_.publish(vio_meta, left_gray.data(), depth_mm.empty() ? nullptr : reinterpret_cast<const uint8_t*>(depth_mm.data()), nullptr);
+
+        pure_uav::camera::FrameMeta right_meta;
+        right_meta.seq = seq;
+        right_meta.host_ns = pure_uav::camera::monotonicNs();
+        right_meta.device_us = host_us;
+        right_meta.sys_us = host_us;
+        right_meta.gray_bytes = static_cast<uint32_t>(gray.size());
+        right_meta.width = static_cast<uint32_t>(width);
+        right_meta.height = static_cast<uint32_t>(height);
+        const bool right_ok = vio_right_.publish(right_meta, gray.data(), nullptr, nullptr);
+
+        if (!left_ok || !right_ok) {
+            ++dropped_;
+        } else {
+            ++published_;
+        }
     }
 
     void onColor(const gz::msgs::Image& message) {
@@ -116,12 +245,6 @@ class Bridge {
             return;
         }
 
-        // 灰度只给 VIO；亮度权重按 OpenCV COLOR_RGB2GRAY。
-        std::vector<uint8_t> gray(pixels);
-        for (size_t i = 0; i < pixels; ++i) {
-            gray[i] = static_cast<uint8_t>((rgb[i * 3 + 0] * 77U + rgb[i * 3 + 1] * 150U + rgb[i * 3 + 2] * 29U) >> 8);
-        }
-
         std::vector<uint16_t> depth_mm;
         int64_t depth_ns = 0;
         {
@@ -135,23 +258,6 @@ class Bridge {
         const uint64_t seq = ++seq_;
         const int64_t host_ns = pure_uav::camera::monotonicNs();
         const int64_t host_us = host_ns / 1000;
-
-        pure_uav::camera::FrameMeta vio_meta;
-        vio_meta.seq = seq;
-        vio_meta.host_ns = host_ns;
-        vio_meta.device_us = host_us;
-        vio_meta.sys_us = host_us;
-        vio_meta.depth_device_us = depth_mm.empty() ? 0 : host_us;  // 仿真同一帧集：深度按发布时刻对齐彩色
-        vio_meta.gray_bytes = static_cast<uint32_t>(gray.size());
-        vio_meta.width = static_cast<uint32_t>(width);
-        vio_meta.height = static_cast<uint32_t>(height);
-        if (!depth_mm.empty()) {
-            vio_meta.depth_bytes = static_cast<uint32_t>(depth_mm.size() * sizeof(uint16_t));
-            vio_meta.flags = pure_uav::camera::kFrameHasDepth;
-        }
-        if (!vio_.publish(vio_meta, gray.data(), depth_mm.empty() ? nullptr : reinterpret_cast<const uint8_t*>(depth_mm.data()), nullptr)) {
-            ++dropped_;
-        }
 
         pure_uav::camera::FrameMeta color_meta;
         color_meta.seq = seq;
@@ -210,9 +316,19 @@ class Bridge {
         ++dumped_;
     }
 
+    // 左目缓存：右目到达时与左目成对发布，保证两路 seq 完全一致。
+    struct PendingLeft {
+        std::mutex mutex;
+        std::vector<uint8_t> gray;
+        int64_t host_ns = 0;
+        bool valid = false;
+    };
+
     Options options_;
     pure_uav::camera::ShmChannelWriter& vio_;
+    pure_uav::camera::ShmChannelWriter& vio_right_;
     pure_uav::camera::ShmChannelWriter& color_;
+    PendingLeft left_;
     LatestDepth depth_;
     std::atomic<uint64_t> seq_{0};
     std::atomic<uint64_t> published_{0};
@@ -264,7 +380,8 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         if (arg == "-h" || arg == "--help") {
             std::printf(
-                "用法: %s [--color-topic T] [--depth-topic T] [--vio-channel N] [--color-channel N]\n"
+                "用法: %s [--color-topic T] [--depth-topic T] [--left-topic T] [--right-topic T]\n"
+                "          [--vio-channel N] [--vio-right-channel N] [--color-channel N]\n"
                 "          [--width N] [--height N] [--fps N] [--dump-dir DIR --dump-frames N]\n",
                 argv[0]);
             return 0;
@@ -278,8 +395,14 @@ int main(int argc, char** argv) {
             options.color_topic = value;
         } else if (arg == "--depth-topic") {
             options.depth_topic = value;
+        } else if (arg == "--left-topic") {
+            options.left_topic = value;
+        } else if (arg == "--right-topic") {
+            options.right_topic = value;
         } else if (arg == "--vio-channel") {
             options.vio_channel = value;
+        } else if (arg == "--vio-right-channel") {
+            options.vio_right_channel = value;
         } else if (arg == "--color-channel") {
             options.color_channel = value;
         } else if (arg == "--width") {
@@ -309,6 +432,7 @@ int main(int argc, char** argv) {
     fillStreamMeta(options, meta);
 
     pure_uav::camera::ShmChannelWriter vio;
+    pure_uav::camera::ShmChannelWriter vio_right;
     pure_uav::camera::ShmChannelWriter color;
     std::string error;
     const size_t vio_payload = static_cast<size_t>(options.width) * options.height * 3U;
@@ -317,17 +441,25 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "创建 VIO 通道失败: %s\n", error.c_str());
         return 1;
     }
-    if (!color.create(options.color_channel, pure_uav::camera::ChannelType::color, meta, color_payload, static_cast<size_t>(options.slots), &error)) {
-        std::fprintf(stderr, "创建彩色通道失败: %s\n", error.c_str());
+    if (!vio_right.create(options.vio_right_channel, pure_uav::camera::ChannelType::vio, meta, vio_payload, static_cast<size_t>(options.slots), &error)) {
+        std::fprintf(stderr, "创建右目 VIO 通道失败: %s\n", error.c_str());
         vio.close();
         return 1;
     }
+    if (!color.create(options.color_channel, pure_uav::camera::ChannelType::color, meta, color_payload, static_cast<size_t>(options.slots), &error)) {
+        std::fprintf(stderr, "创建彩色通道失败: %s\n", error.c_str());
+        vio.close();
+        vio_right.close();
+        return 1;
+    }
     vio.setSession(1, 0);
+    vio_right.setSession(1, 0);
     color.setSession(1, 0);
     vio.markReady();
+    vio_right.markReady();
     color.markReady();
 
-    Bridge bridge(options, vio, color);
+    Bridge bridge(options, vio, vio_right, color);
     gz::transport::Node node;
     if (!node.Subscribe<gz::msgs::Image>(options.color_topic, [&bridge](const gz::msgs::Image& message) { bridge.onColor(message); })) {
         std::fprintf(stderr, "订阅彩色话题失败: %s\n", options.color_topic.c_str());
@@ -337,7 +469,16 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "订阅深度话题失败: %s\n", options.depth_topic.c_str());
         return 1;
     }
-    std::fprintf(stderr, "[sim_camera] 已就绪: %dx%d@%d, color=%s depth=%s, shm=%s/%s\n", options.width, options.height, options.fps, options.color_topic.c_str(), options.depth_topic.c_str(), options.vio_channel.c_str(), options.color_channel.c_str());
+    if (!node.Subscribe<gz::msgs::Image>(options.left_topic, [&bridge](const gz::msgs::Image& message) { bridge.onLeft(message); })) {
+        std::fprintf(stderr, "订阅左目话题失败: %s\n", options.left_topic.c_str());
+        return 1;
+    }
+    if (!node.Subscribe<gz::msgs::Image>(options.right_topic, [&bridge](const gz::msgs::Image& message) { bridge.onRight(message); })) {
+        std::fprintf(stderr, "订阅右目话题失败: %s\n", options.right_topic.c_str());
+        return 1;
+    }
+    std::fprintf(stderr, "[sim_camera] 已就绪: %dx%d@%d, color=%s depth=%s stereo=%s+%s, shm=%s/%s/%s\n", options.width, options.height, options.fps, options.color_topic.c_str(), options.depth_topic.c_str(), options.left_topic.c_str(),
+                 options.right_topic.c_str(), options.vio_channel.c_str(), options.vio_right_channel.c_str(), options.color_channel.c_str());
 
     auto last = std::chrono::steady_clock::now();
     while (!interrupted.load(std::memory_order_relaxed)) {
@@ -351,8 +492,10 @@ int main(int argc, char** argv) {
     }
 
     vio.markClosing();
+    vio_right.markClosing();
     color.markClosing();
     vio.close();
+    vio_right.close();
     color.close();
     std::fprintf(stderr, "[sim_camera] 已停止，共享内存通道已清理\n");
     return 0;

@@ -14,6 +14,7 @@ class ShmCameraSource final : public VioFrameSource {
   public:
     struct Config {
         std::string channel = camera::kVioChannel;
+        std::string right_channel;  // 非空 = 双目：右目通道，按 seq 与左目配对
         int timeout_ms = 5000;
         int width = 1920, height = 1080, fps = 30;  // width/height 都为 0 时读取标定
         bool use_depth = false;
@@ -36,10 +37,16 @@ class ShmCameraSource final : public VioFrameSource {
   private:
     bool aliveLocked() const;
     void failLocked(const std::string& error) const;
+    // 按 seq 取右目；取不到返回 false（调用方丢帧，不降级成单目）。
+    bool readRightLocked(const camera::FrameMeta& left, cv::Mat& gray_right);
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     camera::ShmChannelReader reader_;
+    camera::ShmChannelReader right_reader_;
     std::vector<uint8_t> payload_;
+    std::vector<uint8_t> right_payload_;
+    bool stereo_ = false;
+    uint64_t stereo_missed_ = 0;
     Config config_;
     VioDepthInfo depth_info_;
     mutable bool accepting_ = false;

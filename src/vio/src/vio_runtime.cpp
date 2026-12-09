@@ -266,7 +266,7 @@ void VioRuntime::Impl::run() noexcept {
                             ++st.depth_frames_rejected;
                         const int64_t image_host_ns = pending->host_ns;
                         const auto feed_t0 = std::chrono::steady_clock::now();
-                        const bool fed = estimator.feedImage(pending->gray, image_unix_us);
+                        const bool fed = estimator.feedStereo(pending->gray, pending->gray_right, image_unix_us);
                         const auto feed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - feed_t0).count();
                         static const bool time_debug = std::getenv("PURE_VIO_TIME") != nullptr;
                         if (time_debug) {
@@ -278,6 +278,44 @@ void VioRuntime::Impl::run() noexcept {
                         else
                             ++st.frames_dropped;
                         if (!estimator.ok()) throw std::runtime_error(estimator.error());
+                        // 【2026-12-06】2 s 一次的状态诊断：区分"视觉没更新"和"速度自己飞了"。
+                        // 只在真机/仿真排查时看，开销可忽略（2 s 一行）。
+                        {
+                            static int64_t dbg_last_ns = -1;
+                            static long long p_calls = 0, p_feat = 0, p_chi2 = 0, p_upd = 0, p_rows = 0, p_clean = 0, p_tri = 0;
+                            const int64_t now = nowNs();
+                            if (dbg_last_ns < 0 || now - dbg_last_ns > 2000000000LL) {
+                                const bool first = dbg_last_ns < 0;
+                                dbg_last_ns = now;
+                                long long calls = 0, feat = 0, chi2 = 0, upd = 0, rows = 0, clean = 0, tri = 0;
+                                estimator.msckfStats(calls, feat, chi2, upd, rows, clean, tri);
+                                VioEstimator::RawState raw;
+                                const bool has_raw = estimator.getLatestRawState(raw);
+                                const auto report = estimator.healthReport();
+                                const double vx = has_raw ? raw.v_IinG.x() : 0.0;
+                                const double vy = has_raw ? raw.v_IinG.y() : 0.0;
+                                const double vz = has_raw ? raw.v_IinG.z() : 0.0;
+                                const double bax = has_raw ? raw.bias_a.x() : 0.0;
+                                const double bay = has_raw ? raw.bias_a.y() : 0.0;
+                                const double baz = has_raw ? raw.bias_a.z() : 0.0;
+                                const double bgx = has_raw ? raw.bias_g.x() : 0.0;
+                                const double bgy = has_raw ? raw.bias_g.y() : 0.0;
+                                const double bgz = has_raw ? raw.bias_g.z() : 0.0;
+                                std::fprintf(stderr,
+                                             "[VIO-DBG] init=%d h=%d v=(%.2f,%.2f,%.2f) ba=(%.3f,%.3f,%.3f) bg=(%.3f,%.3f,%.3f) calls=%lld feat_in=%lld chi2=%lld upd=%lld rows=%lld clean=%lld tri=%lld\n",
+                                             estimator.initialized() ? 1 : 0, static_cast<int>(report.state), vx, vy, vz, bax, bay, baz, bgx, bgy, bgz,
+                                             first ? calls : calls - p_calls, first ? feat : feat - p_feat, first ? chi2 : chi2 - p_chi2,
+                                             first ? upd : upd - p_upd, first ? rows : rows - p_rows, first ? clean : clean - p_clean,
+                                             first ? tri : tri - p_tri);
+                                p_calls = calls;
+                                p_feat = feat;
+                                p_chi2 = chi2;
+                                p_upd = upd;
+                                p_rows = rows;
+                                p_clean = clean;
+                                p_tri = tri;
+                            }
+                        }
                         if (clock.valid() && estimator.initialized()) recovering = false;
                         VisionPose pose;
                         const auto health = estimator.healthReport();

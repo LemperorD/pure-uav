@@ -34,8 +34,8 @@ struct HealthConfig {
     bool enabled = true;
 
     // 特征数阈值（跟踪器里还在跟的特征）
-    int min_features = 60;          // 低于这个算"特征不足"
-    int min_features_recover = 90;  // 恢复要求更高，形成滞回
+    int min_features = 40;          // 低于这个算"特征不足"（640x360 实测 55~80，原 60 会长期误判）
+    int min_features_recover = 50;  // 恢复要求更高，形成滞回（原 90 高于该分辨率特征上限，永不恢复）
 
     // 更新率阈值（滑窗）：这一窗口内真正产生 MSCKF 更新的帧占比。
     // 这是比"距上次更新多久"更靠谱的判据 —— session29 的 10~11 s 秒级只有 1 次更新，
@@ -63,7 +63,7 @@ struct HealthConfig {
     //   - 位姿出现 NaN/Inf      → 立即判 LOST（绝不外发）
     //   - |v| > max_speed_mps 持续 max_speed_hold_s → 判 LOST
     // 手持/室内无人机正常速度都远低于 3 m/s；真高速飞行时把这个值调大即可。
-    double max_speed_mps = 3.0;
+    double max_speed_mps = 8.0;  // 本机型实测前飞 6 m/s、仿真限速后 2.5 m/s；原 3.0 会把正常飞行判成发散
     double max_speed_hold_s = 0.5;
 
     // 【2026-10-25】重力泄漏门限（只在准静止时刻可测，见 VioEstimator::tiltCheck）。

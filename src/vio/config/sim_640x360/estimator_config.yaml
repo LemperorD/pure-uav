@@ -4,8 +4,8 @@
 verbosity: INFO
 use_fej: true
 integration: rk4
-use_stereo: false
-max_cameras: 1
+use_stereo: true
+max_cameras: 2
 calib_cam_extrinsics: true
 calib_cam_intrinsics: false
 calib_cam_timeoffset: false
@@ -41,7 +41,7 @@ init_dyn_mle_max_iter: 50
 init_dyn_mle_max_time: 0.05
 init_dyn_mle_max_threads: 2
 init_dyn_num_pose: 6
-init_dyn_min_deg: 10.0
+init_dyn_min_deg: 4.0
 init_dyn_inflation_ori: 5
 init_dyn_inflation_vel: 25
 init_dyn_inflation_bg: 10
@@ -57,7 +57,7 @@ filepath_std: /tmp/ov_estimate_std.txt
 filepath_gt: /tmp/ov_groundtruth.txt
 use_klt: true
 num_pts: 300
-fast_threshold: 20
+fast_threshold: 15
 grid_x: 6
 grid_y: 5
 min_px_dist: 10

@@ -12,6 +12,7 @@ namespace pure_uav {
 
 struct VioFrame {
     cv::Mat gray;
+    cv::Mat gray_right;  // 双目右目；单目时为空
     cv::Mat depth_mm;
     int64_t host_ns = 0;
     int64_t device_us = 0;

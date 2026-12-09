@@ -40,7 +40,9 @@ bool loadRangeColorCalibration(const std::string& path, int width, int height, R
     try {
         cv::FileStorage file(path, cv::FileStorage::READ);
         if (!file.isOpened()) return fail("彩色标定文件无法读取: " + path);
-        const auto cam = file["cam0"];
+        // 双目标定里 cam0 是 VIO 左目，不再等于彩色相机；有 color 段时优先用它描述彩色流。
+        const auto color_node = file["color"];
+        const auto cam = color_node.empty() ? file["cam0"] : color_node;
         if (cam.empty()) return fail("彩色标定缺少 cam0");
         std::string camera_model, distortion_model;
         cam["camera_model"] >> camera_model;
