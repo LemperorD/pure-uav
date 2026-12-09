@@ -55,6 +55,13 @@ enum class FlightRequest : std::uint8_t { kNone, kOffboard, kArm, kLand };
 // 静态且位姿已知的目标（例如基地中央倾斜装甲板），不等待检测，到已知进场点后直接压入。
 enum class TargetMode : std::uint8_t { kVisual, kKnownPose };
 
+// 末端撞击方式。
+//   kStandoff：原流程，沿板法向退到 standoff 点 → 视觉对正（1 s 超时兜底）→ 法向压入。
+//   kLowVisual：低空视觉直接撞击。巡航即在板心高度、机头用绝对角指向板心；
+//               检测到板且置信度达标就从当前位置水平撞向板面；撞后水平后撤到复检点，
+//               重新检测到板再撞下一轮。不设对正冻结，视觉横向修正全程有效。
+enum class EngageMode : std::uint8_t { kStandoff, kLowVisual };
+
 struct MissionConfig {
     double takeoff_height_m = 1.5;  // 相对起飞点的正高度；NED 目标 z = home.z - height。
     double position_tolerance_m = 0.20;
@@ -92,6 +99,33 @@ struct MissionConfig {
     double strike_altitude_m = 0.0;
     // 目标确认方式；默认保持视觉搜索，基地中央倾斜板用 kKnownPose。
     TargetMode target_mode = TargetMode::kVisual;
+    // 末端撞击方式；kLowVisual 是“低空视觉直接撞击 + 撞后复检再撞”的新分支。
+    EngageMode engage_mode = EngageMode::kStandoff;
+    // kLowVisual：只在目标距离小于该值时才允许起撞，避免从 5 m 外以 0.3 m/s 慢慢蹭过去。
+    double visual_engage_range_m = 3.0;
+    // kLowVisual：撞点取“板心向后退 front_offset_m”的机体中心位置。机体前表面在
+    // 重心前方约 0.177 m，0.20 让前表面压进板面约 2 cm。
+    double visual_front_offset_m = 0.20;
+    // kLowVisual：撞点相对板心的高度偏置（NED 向上为正）。机体滑橇在重心下方，
+    // 水平撞 27.5° 斜面时接触点偏下，需要把瞄准点抬高一点才能落在板心。
+    double visual_contact_height_bias_m = 0.04;
+    // kLowVisual：撞点在水平方向再压进板面的深度（m）；只影响位置目标，不加速度前馈。
+    double visual_press_depth_m = 0.02;
+    // kLowVisual：远段接近速度（>0.60 m）与近段撞击速度（<=0.60 m）。
+    double visual_approach_speed_mps = 0.80;
+    double visual_strike_speed_mps = 0.30;
+    // kLowVisual：撞后水平后撤到“板心正前方该距离”的复检点，在那里重新跑目标检测。
+    // 0.90 与历史搜索点（板前 0.85 m、板心高度）同量级，是相机能稳定看到板的位置。
+    double visual_recheck_backoff_m = 0.90;
+    // 复检点到位后，等待检测连续可用的时间；超时未检测到就回搜索点重捕。
+    double visual_recheck_timeout_s = 1.20;
+    // 复检点最多等多久到位（超时后即使没完全到位也允许起下一轮）。
+    double visual_recheck_arrive_timeout_s = 2.50;
+    // 撞后脱离板面的纯上升时长（接触 token 有约 0.3 s 延迟，先拔出来再水平后撤）。
+    double visual_detach_hold_s = 0.30;
+    double visual_detach_climb_mps = 0.60;
+    // kLowVisual：复检点重新捕获到目标后，连续多少帧才算确认（避免单帧误检起撞）。
+    unsigned visual_recheck_confirm_frames = 2;
 
     // 机体/相机几何：用于把“板框在画面中的位置”换算成机体高度修正。
     // x500 占位值；换成真机模型后按实际相机光心到机体装甲面的高度改。

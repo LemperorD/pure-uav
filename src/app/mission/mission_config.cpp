@@ -49,6 +49,17 @@ bool loadRuntimeConfig(const std::string& path, RuntimeConfig& out, std::string&
     {"strike_lateral_gain_m_per_px", &m.strike_lateral_gain_m_per_px},
     {"strike_lateral_trim_limit_m", &m.strike_lateral_trim_limit_m},
     {"strike_lateral_bias_m", &m.strike_lateral_bias_m},
+                                                           {"visual_engage_range_m", &m.visual_engage_range_m},
+                                                           {"visual_front_offset_m", &m.visual_front_offset_m},
+                                                           {"visual_contact_height_bias_m", &m.visual_contact_height_bias_m},
+                                                           {"visual_press_depth_m", &m.visual_press_depth_m},
+                                                           {"visual_approach_speed_mps", &m.visual_approach_speed_mps},
+                                                           {"visual_strike_speed_mps", &m.visual_strike_speed_mps},
+                                                           {"visual_recheck_backoff_m", &m.visual_recheck_backoff_m},
+                                                           {"visual_recheck_timeout_s", &m.visual_recheck_timeout_s},
+                                                           {"visual_recheck_arrive_timeout_s", &m.visual_recheck_arrive_timeout_s},
+                                                           {"visual_detach_hold_s", &m.visual_detach_hold_s},
+                                                           {"visual_detach_climb_mps", &m.visual_detach_climb_mps},
                                                            {"strike_timeout_s", &m.strike_timeout_s},
                                                            {"return_timeout_s", &m.return_timeout_s},
                                                            {"landing_timeout_s", &m.landing_timeout_s},
@@ -106,6 +117,25 @@ bool loadRuntimeConfig(const std::string& path, RuntimeConfig& out, std::string&
                 } else {
                     throw std::invalid_argument("target_mode must be visual or known_pose");
                 }
+                known = true;
+            }
+            if (key == "engage_mode") {
+                const auto mode = entry.second.as<std::string>();
+                if (mode == "standoff") {
+                    m.engage_mode = EngageMode::kStandoff;
+                } else if (mode == "low_visual") {
+                    m.engage_mode = EngageMode::kLowVisual;
+                } else {
+                    throw std::invalid_argument("engage_mode must be standoff or low_visual");
+                }
+                known = true;
+            }
+            if (key == "visual_recheck_confirm_frames") {
+                const int frames = entry.second.as<int>();
+                if (frames < 1 || frames > 20) {
+                    throw std::invalid_argument("visual_recheck_confirm_frames must be in 1..20");
+                }
+                m.visual_recheck_confirm_frames = static_cast<unsigned>(frames);
                 known = true;
             }
             if (key == "search_north_m") {

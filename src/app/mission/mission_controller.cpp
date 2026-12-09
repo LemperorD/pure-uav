@@ -188,6 +188,17 @@ MissionController::MissionController(MissionConfig config) : config_(config) {
         (config.target_confirm_window_s > 0.0 && config.target_confirm_frames > 16) || config.takeoff_height_m <= config.position_tolerance_m || config.takeoff_height_m > std::numeric_limits<float>::max() / 4.0) {
         throw std::invalid_argument("mission: invalid target selection or takeoff tolerance");
     }
+    const double positive_low_visual[] = {config.visual_engage_range_m, config.visual_front_offset_m, config.visual_approach_speed_mps, config.visual_strike_speed_mps, config.visual_recheck_backoff_m,
+                                          config.visual_recheck_timeout_s, config.visual_recheck_arrive_timeout_s, config.visual_detach_climb_mps};
+    for (double value : positive_low_visual) {
+        if (!std::isfinite(value) || value <= 0.0) {
+            throw std::invalid_argument("mission: low_visual speeds/distances must be finite and positive");
+        }
+    }
+    if (!std::isfinite(config.visual_press_depth_m) || config.visual_press_depth_m < 0.0 || config.visual_press_depth_m > config.visual_front_offset_m || !std::isfinite(config.visual_contact_height_bias_m) ||
+        std::abs(config.visual_contact_height_bias_m) > 0.15 || !std::isfinite(config.visual_detach_hold_s) || config.visual_detach_hold_s < 0.0 || config.visual_recheck_confirm_frames == 0) {
+        throw std::invalid_argument("mission: invalid low_visual offset/detach parameters");
+    }
     std::printf("[MISSION] cfg search=(%.3f,%.3f,alt=%.3f) takeoff=%.3f camera_h=%.3f u_off=%.2f v_gain=%.6f trim=%.3f roi=%.0fpx\n", config_.search_north_m, config_.search_east_m, config_.search_altitude_m, config_.takeoff_height_m, config_.camera_height_above_body_m, config_.strike_align_u_offset_px,
                 config_.strike_vertical_gain_m_per_px, config_.strike_altitude_trim_limit_m, config_.roi_size_px);
 }
@@ -211,15 +222,27 @@ void MissionController::enter(MissionState state, double now_s) {
     holding_after_loss_ = false;
     if (state == MissionState::kStrike) {
         strike_attempted_ = true;
-        // known_pose 直接按已知三维目标点进场，不再等待视觉对中。
-        // 连续撞击的复撞轮（rehit_direct_push_）跳过 standoff 对正：机头在上一轮
-        // 已对准、后撤点本身就在板面法向线上，直接压入可把单轮节奏压到 2 s 以内。
+        // kLowVisual 只跳过“等机头对正”的冻结门，不跳过 standoff：板面是 27.5° 斜面、
+        // 板心下方 0.5 m 就是基地底座，板高横向直撞会先撞底座（20261209_202531 实测
+        // roll 171°、armor episodes=0）。末端仍沿已验证的法向线压入。
         const bool direct_rehit = rehit_direct_push_;
-        strike_aligned_ = config_.target_mode == TargetMode::kKnownPose || direct_rehit;
+        const bool direct_low_visual = lowVisual();
+        strike_aligned_ = config_.target_mode == TargetMode::kKnownPose || direct_rehit || direct_low_visual;
         strike_align_since_s_ = -1.0;
         strike_approach_latched_ = direct_rehit;
         rehit_direct_push_ = false;
         strike_stall_since_s_ = -1.0;
+        visual_recheck_arrived_s_ = -1.0;
+        visual_recheck_detect_s_ = -1.0;
+        confirm_hit_count_ = 0;
+    }
+    if (state == MissionState::kRecoil) {
+        // 低空复检：每轮后撤开始都重新计时，到位后才认“重新检测到目标”。
+        visual_recheck_arrived_s_ = -1.0;
+        visual_recheck_detect_s_ = -1.0;
+        confirm_hit_count_ = 0;
+        last_target_boot_us_ = 0;
+        last_target_s_ = -1.0;
     }
     if (state == MissionState::kPress) {
         // 第一次合格接触建立顶压 session；接触丢失后的重新压入不重置累计接触时间。
@@ -397,6 +420,138 @@ Vec3 MissionController::recoilTargetNed() const {
                 strike_ned_.z - back_dir.z * config_.rehit_backoff_m};
 }
 
+bool MissionController::lowVisual() const {
+    return config_.engage_mode == EngageMode::kLowVisual;
+}
+
+bool MissionController::engageTargetUsable(const MissionInput& input) const {
+    if (!targetUsable(input)) {
+        return false;
+    }
+    // 只认 EKF 到板心的几何距离。20261209_203058 在 y=4.63（离板 6.8 m）被一个
+    // range=2.95 的假框骗起撞：min(dp, range) 只要有一个小就放行，深度一错就提前
+    // 触发。几何距离与检测深度相互独立，这里以几何为准；深度只用于 targetUsable
+    // 里的 5 m 合理性门。
+    const double dp_board = norm(Vec3{input.ins.p.x - strike_ned_.x, input.ins.p.y - strike_ned_.y, input.ins.p.z - strike_ned_.z});
+    return dp_board <= config_.visual_engage_range_m;
+}
+
+bool MissionController::updateEngageConfirm(const MissionInput& input) {
+    // 低空分支的视觉确认：只要求“框可用 + 置信度达标 + 距离进门限”，
+    // 不要求飞机停在搜索点，也不要求 u 落在 search_yaw_deadband 内（那是旧搜索段的门槛）。
+    const bool usable = engageTargetUsable(input);
+    const double window_s = std::max(config_.target_confirm_window_s, 0.5);
+    if (usable) {
+        if (input.target.boot_us < last_target_boot_us_ || input.target_time_s < last_target_s_) {
+            confirm_hit_count_ = 0;
+            last_target_boot_us_ = 0;
+            last_target_s_ = -1.0;
+        }
+        if (input.target.boot_us > last_target_boot_us_ && input.target_time_s >= last_target_s_) {
+            last_target_boot_us_ = input.target.boot_us;
+            last_target_s_ = input.target_time_s;
+            if (visual_recheck_detect_s_ < 0.0) {
+                visual_recheck_detect_s_ = input.now_s;
+            }
+            if (confirm_hit_count_ < kConfirmHitCapacity) {
+                confirm_hit_times_s_[confirm_hit_count_++] = input.now_s;
+            } else {
+                for (unsigned index = 1; index < kConfirmHitCapacity; ++index) {
+                    confirm_hit_times_s_[index - 1] = confirm_hit_times_s_[index];
+                }
+                confirm_hit_times_s_[kConfirmHitCapacity - 1] = input.now_s;
+            }
+        }
+    } else if (last_target_s_ < 0.0 || input.now_s - last_target_s_ > config_.target_lost_timeout_s) {
+        confirm_hit_count_ = 0;
+    }
+    unsigned keep = 0;
+    for (unsigned index = 0; index < confirm_hit_count_; ++index) {
+        if (input.now_s - confirm_hit_times_s_[index] <= window_s) {
+            confirm_hit_times_s_[keep++] = confirm_hit_times_s_[index];
+        }
+    }
+    confirm_hit_count_ = keep;
+    return confirm_hit_count_ >= config_.visual_recheck_confirm_frames;
+}
+
+Vec3 MissionController::horizontalStrikeDir() const {
+    Vec3 dir{strike_dir_ned_.x, strike_dir_ned_.y, 0.0};
+    const double n = norm(dir);
+    if (n > 1e-6) {
+        return dir / n;
+    }
+    Vec3 fallback{strike_ned_.x - search_ned_.x, strike_ned_.y - search_ned_.y, 0.0};
+    const double fn = norm(fallback);
+    return fn > 1e-6 ? fallback / fn : Vec3{1.0, 0.0, 0.0};
+}
+
+Vec3 MissionController::visualPushNed() const {
+    const Vec3 dir = horizontalStrikeDir();
+    // 机体前表面在重心前方约 0.177 m：把重心目标放在板心前方
+    // visual_front_offset_m，再往板面压 visual_press_depth_m。
+    const double back = std::max(0.05, config_.visual_front_offset_m - config_.visual_press_depth_m);
+    return Vec3{strike_ned_.x - dir.x * back, strike_ned_.y - dir.y * back, strike_ned_.z - config_.visual_contact_height_bias_m};
+}
+
+bool MissionController::visualCenteringVelocity(const MissionInput& input, Vec3& out) const {
+    out = Vec3{};
+    if (!lowVisual()) {
+        return false;
+    }
+    const double age = input.now_s - input.target_time_s;
+    if (!(age >= 0.0 && age <= 0.30)) {
+        return false;
+    }
+    const auto& t = input.target;
+    if (!t.present || !std::isfinite(t.u_px) || !std::isfinite(t.v_px) || !std::isfinite(t.range_m) ||
+        !std::isfinite(t.conf) || t.conf < config_.min_target_confidence || t.conf > 1.0) {
+        return false;
+    }
+    if (config_.target_class >= 0 && t.class_id != config_.target_class) {
+        return false;
+    }
+    if (!targetGeometryOk(t)) {
+        return false;
+    }
+    const double u_err = t.u_px - config_.search_yaw_center_u_px;
+    const double v_err = t.v_px - kTargetImageCenterVPx;
+    // u>0：目标在画面右侧，机体应向右（机体系 +y）平移。机体系 +y 在 NED
+    // 里是 (-sin yaw, +cos yaw)，yaw=90°(朝东) 时即朝南，正是“画面右侧”。
+    const double vy = std::clamp(0.003 * u_err, -0.15, 0.15);
+    const double yaw = input.ins.has_attitude ? yawFromQuat(input.ins.q) : 0.0;
+    out.x = -vy * std::sin(yaw);
+    out.y = vy * std::cos(yaw);
+    // v>180：目标在画面下方，机体在上方，应该下降（NED +z）。
+    out.z = std::clamp(0.012 * v_err, -0.20, 0.20);
+    return true;
+}
+
+void MissionController::seedVisualAlignmentFromTrigger(const MissionInput& input) {
+    const auto& t = input.target;
+    if (!t.present || !t.has_range || !std::isfinite(t.range_m) || t.range_m < 0.30 || t.range_m > 2.5 ||
+        !std::isfinite(t.u_px) || !std::isfinite(t.v_px)) {
+        return;
+    }
+    // 起撞帧的 v 只用来做横向；高度不用 v 绝对标定（相机俯仰随机体姿态变，
+    // 实测同一板高在 run1 v=187、run8 v=288，直接换算会把机体压到板下）。
+    // 高度交给压入段的下视测距 hold（见 output 的 laser hold）。
+    visual_altitude_trim_m_ = 0.0;
+    // u 同理换成横向：u>320 板在画面右侧，机体系 +y 向右；当前撞线以 x(北) 为正，
+    // yaw≈90° 时机体系右=南=-x，所以取负号。
+    const double lat_off = -(t.u_px - config_.search_yaw_center_u_px) * t.range_m / 465.741;
+    visual_lateral_trim_m_ = std::clamp(lat_off, -config_.strike_lateral_trim_limit_m, config_.strike_lateral_trim_limit_m);
+    std::printf("[MISSION] low_visual seed align dv=%.0fpx rng=%.2f -> z_trim=%+.3f lat=%+.3f\n",
+                t.v_px - kTargetImageCenterVPx, t.range_m, visual_altitude_trim_m_, visual_lateral_trim_m_);
+}
+
+Vec3 MissionController::visualRecheckNed() const {
+    const Vec3 dir = horizontalStrikeDir();
+    // 复检点固定在板心高度、板前 visual_recheck_backoff_m；不跟法向抬升，
+    // 否则相机被抬到板顶上方，复检必然 target=off（旧 recoil 的实测教训）。
+    return Vec3{strike_ned_.x - dir.x * config_.visual_recheck_backoff_m, strike_ned_.y - dir.y * config_.visual_recheck_backoff_m, strike_ned_.z};
+}
+
 MissionOutput MissionController::tick(const MissionInput& input) {
     const auto previous = state_;
     if (terminal(state_)) {
@@ -552,8 +707,14 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                 strike_yaw_valid_ = dir_horizontal_m > 1e-3;
                 strike_yaw_ref_rad_ = strike_yaw_valid_ ? std::atan2(strike_dir_ned_.y, strike_dir_ned_.x) : 0.0;
                 // 先在同一点位爬高巡航，再垂直下降到搜索高度，避免低空斜穿场地。
+                // kLowVisual 反过来：巡航点本身就是板心高度的进场点，起飞后一边前飞
+                // 一边下降到板高，不经过 4.4 m 高空再垂直下落。
                 cruise_ned_ = search_ned_;
-                cruise_ned_.z = takeoff_ned_.z;
+                if (!lowVisual()) {
+                    cruise_ned_.z = takeoff_ned_.z;
+                } else {
+                    std::printf("[MISSION] low_visual: cruise -> approach (%.2f,%.2f,%.2f) takeoff_z=%.2f\n", cruise_ned_.x, cruise_ned_.y, cruise_ned_.z, takeoff_ned_.z);
+                }
                 return_ned_ = takeoff_ned_;
                 std::printf("[MISSION] home=(%.2f,%.2f,%.2f) takeoff_z=%.2f search_z=%.2f\n", home_ned_.x, home_ned_.y, home_ned_.z, takeoff_ned_.z, search_ned_.z);
                 have_home_ = true;
@@ -588,13 +749,57 @@ MissionOutput MissionController::tick(const MissionInput& input) {
             }
             break;
         case MissionState::kCruise:
-            if (settled(input, cruise_ned_)) {
+            // kLowVisual：不等到点、不等机头居中，只要框可用且置信度/距离达标就起撞。
+            // 这是“看到就打”的核心入口；巡航点本身就是板心高度的进场点。
+            if (lowVisual() && input.guidance_ready && updateEngageConfirm(input)) {
+                std::printf("[MISSION] low_visual trigger in cruise p=(%.2f,%.2f,%.2f) u=%.0f v=%.0f conf=%.2f rng=%.2f t=%.2f\n",
+                            input.ins.p.x, input.ins.p.y, input.ins.p.z, input.target.u_px, input.target.v_px,
+                            input.target.conf, input.target.range_m, input.now_s - started_s_);
+                seedVisualAlignmentFromTrigger(input);
+                enter(MissionState::kStrike, input.now_s);
+            } else if (settled(input, cruise_ned_)) {
                 enter(MissionState::kSearch, input.now_s);
             } else if (elapsed_s >= config_.cruise_timeout_s) {
                 returnHome(MissionReason::kStageTimeout, input);
             }
             break;
         case MissionState::kSearch: {
+            if (lowVisual()) {
+                // 低空分支的搜索只做“重捕”：不再原地开环扫掠，也不再要求停在搜索点才确认。
+                // 机头由 output() 用绝对角指向板心，视觉一恢复就起撞。
+                yaw_scan_active_ = false;
+                yaw_rate_cmd_rps_ = 0.0;
+                const double low_window_left_s = config_.multi_hit_window_s > 0.0 && first_hit_s_ >= 0.0
+                                                     ? config_.multi_hit_window_s - (input.now_s - first_hit_s_)
+                                                     : -1.0;
+                if (config_.multi_hit_window_s > 0.0 && first_hit_s_ >= 0.0 && low_window_left_s < kMultiHitLastCycleMarginS) {
+                    finishMultiHit(input);
+                    break;
+                }
+                {
+                    static double low_search_diag_s = -1.0;
+                    if (input.now_s - low_search_diag_s >= 1.0) {
+                        low_search_diag_s = input.now_s;
+                        const Vec3 dp = input.ins.p - search_ned_;
+                        const double yaw_now_deg = input.ins.has_attitude ? yawFromQuat(input.ins.q) * 57.29577951308232 : 0.0;
+                        const Vec3 to_target{strike_ned_.x - input.ins.p.x, strike_ned_.y - input.ins.p.y, 0.0};
+                        const double yaw_err_deg = input.ins.has_attitude ? wrapPi(std::atan2(to_target.y, to_target.x) - yawFromQuat(input.ins.q)) * 57.29577951308232 : 0.0;
+                        std::printf("[SEARCH] low dp=%.2f seen=%d usable=%d u=%.0f v=%.0f conf=%.2f rng=%.2f yaw=%+.1f yaw_err=%+.0f t=%.2f\n",
+                                    norm(dp), input.target.present ? 1 : 0, engageTargetUsable(input) ? 1 : 0, input.target.u_px, input.target.v_px,
+                                    input.target.conf, input.target.range_m, yaw_now_deg, yaw_err_deg, input.now_s - started_s_);
+                    }
+                }
+                if (input.guidance_ready && updateEngageConfirm(input)) {
+                    std::printf("[MISSION] low_visual trigger in search p=(%.2f,%.2f,%.2f) u=%.0f v=%.0f conf=%.2f rng=%.2f t=%.2f\n",
+                                input.ins.p.x, input.ins.p.y, input.ins.p.z, input.target.u_px, input.target.v_px,
+                                input.target.conf, input.target.range_m, input.now_s - started_s_);
+                    seedVisualAlignmentFromTrigger(input);
+                    enter(MissionState::kStrike, input.now_s);
+                } else if (elapsed_s >= config_.search_timeout_s) {
+                    returnHome(MissionReason::kSearchTimeout, input);
+                }
+                break;
+            }
             // 目标在高空巡航段就可能被看到；必须先降到进场点并稳定，才允许确认撞板，
             // 否则会从巡航高度直接切 Strike，飞过前哨站顶部后才下沉。
             const double arrival_tolerance = std::max(config_.position_tolerance_m, 0.35);
@@ -763,6 +968,25 @@ MissionOutput MissionController::tick(const MissionInput& input) {
             break;
         }
         case MissionState::kStrike:
+            if (lowVisual() && targetUsable(input)) {
+                // 低空分支的横向修正只在复检点做一次性测量（见 kRecoil），
+                // 压入全程保持纯几何：近板时框中心/深度都会被斜面遮挡带偏，
+                // v 误差在 0.5 m 处就能积到 47 mm（20261209_202531 实测 alt=+0.047），
+                // 正好把撞点压到板心以下。这里只留诊断，不再改 trim。
+                const double u_error_px = input.target.u_px - (config_.search_yaw_center_u_px + config_.strike_align_u_offset_px);
+                const double range_for_v = input.target.has_range && std::isfinite(input.target.range_m) && input.target.range_m > 0.1 ? input.target.range_m : last_target_range_m_;
+                const double v_error_px = input.target.v_px - targetVCenterPx(range_for_v, config_.camera_height_above_body_m);
+                const double yaw_err_rad = (strike_yaw_valid_ && input.ins.has_attitude) ? std::abs(wrapPi(strike_yaw_ref_rad_ - yawFromQuat(input.ins.q))) : 0.0;
+                if (input.now_s - ram_diag_last_s_ >= 0.4) {
+                    ram_diag_last_s_ = input.now_s;
+                    const Vec3 dir = horizontalStrikeDir();
+                    const double along_board = (input.ins.p.x - strike_ned_.x) * dir.x + (input.ins.p.y - strike_ned_.y) * dir.y;
+                    std::printf("[RAM-G] p=(%+.2f,%+.2f,%+.2f) along=%+.3f u_err=%+.0f v_err=%+.0f yaw_err=%+.1f lat=%+.3f alt=%+.3f conf=%.2f rng=%.2f\n",
+                                input.ins.p.x, input.ins.p.y, input.ins.p.z, along_board, u_error_px, v_error_px,
+                                yaw_err_rad * 57.29577951308232, visual_lateral_trim_m_, visual_altitude_trim_m_,
+                                input.target.conf, input.target.range_m);
+                }
+            }
             if (input.strike_confirmed) {
                 // 同一段接触会连续多拍拉高，只在屏蔽窗之外计一次命中。
                 const bool duplicate_hit = last_hit_s_ >= 0.0 && input.now_s - last_hit_s_ < config_.rehit_confirm_guard_s;
@@ -826,7 +1050,9 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                 const double window_left_s = config_.multi_hit_window_s > 0.0 && first_hit_s_ >= 0.0
                                                  ? config_.multi_hit_window_s - (input.now_s - first_hit_s_)
                                                  : -1.0;
-                const bool retry_allowed = window_left_s > kMultiHitRetryMarginS && strike_miss_count_ < kMultiHitMaxMiss;
+                const bool retry_allowed = lowVisual()
+                    ? (first_hit_s_ < 0.0 ? strike_miss_count_ < 3 : (window_left_s > kMultiHitRetryMarginS && strike_miss_count_ < kMultiHitMaxMiss))
+                    : (window_left_s > kMultiHitRetryMarginS && strike_miss_count_ < kMultiHitMaxMiss);
                 if (retry_allowed) {
                     ++strike_miss_count_;
                     std::printf("[MISSION] strike miss #%d window_left=%.1f retry\n", strike_miss_count_, window_left_s);
@@ -838,6 +1064,25 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                     returnHome(MissionReason::kStrikeTimeout, input);
                 }
             } else {
+                if (lowVisual()) {
+                    // 水平撞空判据：机体中心已经越过板面中心 0.18 m，说明这一下从板侧
+                    // 或板下穿过去了，继续压只会撞基地结构。直接进复检，等检测到再撞。
+                    const Vec3 dir = horizontalStrikeDir();
+                    const double along_board = (input.ins.p.x - strike_ned_.x) * dir.x + (input.ins.p.y - strike_ned_.y) * dir.y;
+                    if (along_board > 0.18) {
+                        const double window_left_s = config_.multi_hit_window_s > 0.0 && first_hit_s_ >= 0.0
+                                                         ? config_.multi_hit_window_s - (input.now_s - first_hit_s_)
+                                                         : -1.0;
+                        std::printf("[MISSION] low_visual overshoot along=%+.2f window_left=%.1f -> recoil\n", along_board, window_left_s);
+                        if (config_.multi_hit_window_s > 0.0 && first_hit_s_ >= 0.0 && window_left_s < kMultiHitLastCycleMarginS) {
+                            finishMultiHit(input);
+                        } else {
+                            ++consecutive_miss_;
+                            enter(MissionState::kRecoil, input.now_s);
+                        }
+                        break;
+                    }
+                }
                 if (targetUsable(input) && input.target.boot_us > last_target_boot_us_ && input.target_time_s >= last_target_s_) {
                     last_target_boot_us_ = input.target.boot_us;
                     last_target_s_ = input.target_time_s;
@@ -944,6 +1189,62 @@ MissionOutput MissionController::tick(const MissionInput& input) {
             // 板心 0.515，差 0.55 m），拿三维距离判"是否还贴着板"会把正常停在
             // 后撤点（水平 0.21 m）也判成卡死，一命中就 finishMultiHit 返航，
             // 多次撞击永远起不来第二下。
+            if (lowVisual()) {
+                const Vec3 recheck_ned = visualRecheckNed();
+                const double window_left_s = config_.multi_hit_window_s > 0.0 && first_hit_s_ >= 0.0
+                                                 ? config_.multi_hit_window_s - (input.now_s - first_hit_s_)
+                                                 : -1.0;
+                if (config_.multi_hit_window_s > 0.0 && first_hit_s_ >= 0.0 && window_left_s < kMultiHitLastCycleMarginS) {
+                    finishMultiHit(input);
+                    break;
+                }
+                const Vec3 dp_check = input.ins.p - recheck_ned;
+                const bool arrived = norm(dp_check) <= 0.12 && norm(input.ins.v) <= 0.40;
+                const bool at_check = arrived || elapsed_s >= config_.visual_recheck_arrive_timeout_s;
+                if (at_check && visual_recheck_arrived_s_ < 0.0) {
+                    visual_recheck_arrived_s_ = input.now_s;
+                    std::printf("[MISSION] low_visual recheck at p=(%.2f,%.2f,%.2f) dp=%.2f v=%.2f t=%.2f\n",
+                                input.ins.p.x, input.ins.p.y, input.ins.p.z, norm(dp_check), norm(input.ins.v), elapsed_s);
+                }
+                if (at_check) {
+                    const bool detected = updateEngageConfirm(input);
+                    if (detected) {
+                        // 复检点的一次性横向修正：机头已用绝对角压在板心方位，
+                        // 这里 u 误差只剩“EKF 横向漂了多少”。直接覆盖（不累加），
+                        // 下一轮 standoff/push 沿修正后的法向线进场。
+                        const double u_error_px = input.target.u_px - (config_.search_yaw_center_u_px + config_.strike_align_u_offset_px);
+                        const double yaw_err_rad = input.ins.has_attitude ? std::abs(wrapPi(strike_yaw_ref_rad_ - yawFromQuat(input.ins.q))) : 0.0;
+                        if (std::abs(u_error_px) > kStrikeAlignDeadbandPx && yaw_err_rad < 0.12) {
+                            visual_lateral_trim_m_ = std::clamp(-config_.strike_lateral_gain_m_per_px * u_error_px,
+                                                               -config_.strike_lateral_trim_limit_m,
+                                                               config_.strike_lateral_trim_limit_m);
+                        } else {
+                            visual_lateral_trim_m_ = 0.0;
+                        }
+                        const double range_v = input.target.has_range && std::isfinite(input.target.range_m) && input.target.range_m > 0.10
+                                                   ? input.target.range_m
+                                                   : last_target_range_m_;
+                        visual_altitude_trim_m_ = std::clamp((input.target.v_px - kTargetImageCenterVPx) * range_v / kVerticalFyPx, -0.30, 0.30);
+                    }
+                    if (detected && input.now_s - visual_recheck_arrived_s_ >= config_.rehit_settle_s) {
+                        // 复检点已经重新看到板：不走 standoff 对正冻结，但保留法向 standoff
+                        // （板心下方就是底座，板高横向直撞会翻车），直接进下一轮压入。
+                        std::printf("[MISSION] low_visual recheck hit u=%.0f v=%.0f conf=%.2f rng=%.2f lat=%+.3f -> strike (hits=%d)\n",
+                                    input.target.u_px, input.target.v_px, input.target.conf, input.target.range_m, visual_lateral_trim_m_, hits_confirmed_);
+                        rehit_direct_push_ = false;
+                        strike_aligned_ = true;
+                        enter(MissionState::kStrike, input.now_s);
+                        break;
+                    }
+                    if (!detected && input.now_s - visual_recheck_arrived_s_ >= config_.visual_recheck_timeout_s) {
+                        // 到了复检点仍然看不到板：回搜索点重捕，不允许靠盲撞消耗窗口。
+                        std::printf("[MISSION] low_visual recheck timeout seen=0 u=%.0f conf=%.2f -> search\n", input.target.u_px, input.target.conf);
+                        enter(MissionState::kSearch, input.now_s);
+                        break;
+                    }
+                }
+                break;
+            }
             const Vec3 dp_stuck{input.ins.p.x - strike_ned_.x, input.ins.p.y - strike_ned_.y, 0.0};
             if (elapsed_s >= config_.recoil_stuck_timeout_s && norm(dp_stuck) < config_.recoil_stuck_radius_m) {
                 std::printf("[MISSION] recoil stuck horiz=%.2f t=%.2f -> return\n",
@@ -1181,6 +1482,8 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
     result.press_episode_count = press_episode_count_;
     result.press_recover_count = press_recover_count_;
     result.press_contact_active = input.armor_contact_active;
+    Vec3 visual_vel{};
+    const bool visual_ok = visualCenteringVelocity(input, visual_vel);
     switch (state_) {
         case MissionState::kOffboard:
             result.setpoint = positionCommand(home_ned_);
@@ -1365,18 +1668,24 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         // 20261207_142928 实测 t=40 起 pitch 就锁死在 -83.4°、油门 100%，
                         // 之后 50 s 全是机头戳在板上顶着。
                         // 这里只做"已经比 standoff 更低就不许再降"的单边保护，不做绝对闭环。
+                        // kLowVisual 不走这套：低空进场点本来就在板心高度（EKF z 与板心
+                        // 只差几厘米），再用下视测距去"夺回高度"会把 standoff 从板上方
+                        // 0.40 m 拉到板下（20261209_203058 实测 p.z 从 0.52 掉到 0.17），
+                        // 等于从板底穿过去。低空分支直接用几何 standoff 高度。
                         const bool range_on_board = range_est_valid_ && range_est_m_ < 0.80;
-                        if (range_on_board) {
-                            // 已经在板上方：绝不允许目标高度比当前更低，否则会压到板上沿。
-                            hold.z = std::min(hold.z, input.ins.p.z);
-                        } else if (range_est_valid_ && range_est_m_ > 0.60) {
-                            // 远场：机体还在板外（板只覆盖 east 12.49~12.62），激光量到地面，
-                            // range ≈ 机体离地高度（20261207_131003 标定 wz 1.226 ↔ range 1.261）。
-                            // 用它把 standoff 高度从 EKF 手里夺回来：EKF 低空偏低 0.30 时
-                            // 位置环会照着错误的目标多降一段，直接从板上沿切进去（135838）。
-                            // 限幅 ±0.25：万一打在塔身/立柱上，不能把飞机拉飞。
-                            const double z_corr = std::clamp(range_est_m_ - config_.strike_range_ground_m, -0.25, 0.25);
-                            hold.z = input.ins.p.z + z_corr;
+                        if (!lowVisual()) {
+                            if (range_on_board) {
+                                // 已经在板上方：绝不允许目标高度比当前更低，否则会压到板上沿。
+                                hold.z = std::min(hold.z, input.ins.p.z);
+                            } else if (range_est_valid_ && range_est_m_ > 0.60) {
+                                // 远场：机体还在板外（板只覆盖 east 12.49~12.62），激光量到地面，
+                                // range ≈ 机体离地高度（20261207_131003 标定 wz 1.226 ↔ range 1.261）。
+                                // 用它把 standoff 高度从 EKF 手里夺回来：EKF 低空偏低 0.30 时
+                                // 位置环会照着错误的目标多降一段，直接从板上沿切进去（135838）。
+                                // 限幅 ±0.25：万一打在塔身/立柱上，不能把飞机拉飞。
+                                const double z_corr = std::clamp(range_est_m_ - config_.strike_range_ground_m, -0.25, 0.25);
+                                hold.z = input.ins.p.z + z_corr;
+                            }
                         }
                         // 横向偏置同样叠到 standoff 点，保证压入线与板宽方向的修正一致。
                         hold.x += visual_lateral_trim_m_ + config_.strike_lateral_bias_m;
@@ -1392,6 +1701,17 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                             approach_vel.z = to_hold.z / dist_hold * speed;
                         }
                         result.setpoint = positionVelocityCommand(hold, approach_vel);
+                        if (lowVisual() && dist_hold > 0.15) {
+                            // 低空从板前 0.45 m 进 standoff：位置误差只有 0.4 m，但 PX4
+                            // 位置环比速度前馈强，实测会拉到 1.4~2.5 m/s 并冲过法向线。
+                            // 这段改用纯速度伺服，末段 0.15 m 再交回位置环。
+                            result.setpoint = velocityCommand(approach_vel);
+                        }
+                        if (lowVisual() && dist_hold <= 0.35 && visual_ok) {
+                            // 已在 standoff 附近：直接用检测框 u/v 居中，不再信 EKF 的
+                            // 低空高度（实测可偏 0.2~0.3 m），否则会停在板上方/板侧。
+                            result.setpoint = velocityCommand(visual_vel);
+                        }
                         strike_stall_since_s_ = -1.0;
                         // 到位判据按“板面内 / 法向”分解，不再用 0.18 m 的三维球：
                         // 法向误差只是压入距离长短，无害；板面内误差会原样带到板上，
@@ -1481,8 +1801,16 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         // 那一刻 range 稳定在 0.09~0.12，所以绝对目标取 strike_range_contact_m
                         // （0.11），比它小就是要往上抬，比它大就继续下降。
                         constexpr double kRangeOnBoardM = 0.80;
-                        const double z_ref = strike_ned_.z - kStrikeHeightBiasM;
-                        const bool range_push_loop = range_est_valid_ && range_est_m_ < kRangeOnBoardM;
+                        // 低空分支不用下视测距做高度基准：板是 27.5° 斜面，机体从板上方
+                        // 沿法向下降时，激光会先打到板顶边缘（20261209_203833 实测
+                        // p.z=0.41、rng=0.04，其实离板心还有 10 cm），range<0.11 直接把
+                        // 高度环往上拉，飞机停在板上方怎么也压不到。低空改用 EKF z
+                        // 闭环到板心上方 25 mm，并在最后 8 cm 把下降速度收到 0.12 m/s。
+                        const bool low_ekf_height = lowVisual();
+                        // 闭环到板心下方 15 mm：留 0.06 m/s 的下降速度，接触法向冲量
+                        // 才够 0.015 N·s；完全停在板心高度只剩水平分量 0.013 N·s，会判不合格。
+                        const double z_ref = low_ekf_height ? (strike_ned_.z + 0.015 + visual_altitude_trim_m_) : (strike_ned_.z - kStrikeHeightBiasM);
+                        const bool range_push_loop = !low_ekf_height && range_est_valid_ && range_est_m_ < kRangeOnBoardM;
                         const double range_target = config_.strike_range_contact_m;
                         const double z_floor = z_ref + 0.03;
                         // 上界的本意是"被弹高时别追不回来"，不是"锁死在板心上方 1 cm"。
@@ -1544,6 +1872,44 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         // 撞完一次被弹到板下 40 cm 再慢慢爬回，30 s 窗口里被吃掉 21 s。
                         // 撞板冲量改由横向分量提供：把 strike_speed_mps 从 0.75 提到 1.10。
                         stage_vel.z = std::clamp(-2.0 * z_err_vs_center, -vz_limit, vz_limit);
+                        if (lowVisual()) {
+                            if (range_est_valid_ && range_est_m_ < 0.80) {
+                                // 下视测距已经打在板面/近板结构上：用它做高度 hold。
+                                // 0.11 是历史接触标定（贴住瞬间 range 0.09~0.12）；
+                                // 比 0.11 大就下降，小就停/微抬，绝不再像旧逻辑那样
+                                // range<0.11 直接上拉（203353 就是这样停在板上方 10 cm）。
+                                const double range_err = range_est_m_ - 0.11;
+                                if (range_err > 0.03) {
+                                    stage_vel.z = std::clamp(3.0 * range_err, 0.0, 0.25);
+                                } else {
+                                    // 已经贴到/低于 0.11：保持高度，绝不上拉。
+                                    // 20261209_205819 实测 range 0.07 时旧逻辑 -0.08 上拉，
+                                    // 机体在板顶上方 12 cm 被抬走，随后 along 过冲 0.18 m 判 miss。
+                                    stage_vel.z = 0.0;
+                                }
+                            } else {
+                                // 测距还没打在板上：只能用 EKF 高度环，但把限幅收紧。
+                                const double dz = input.ins.p.z - z_ref;
+                                const double down_cap = std::abs(dz) < 0.08 ? 0.12 : 0.25;
+                                stage_vel.z = std::clamp(-2.0 * dz, -0.20, down_cap);
+                                if (dz > 0.05) {
+                                    stage_vel.z = -0.15;
+                                }
+                            }
+                        }
+                        if (visual_ok) {
+                            // 视觉在环：横向用 u 居中，垂向用 v 居中。EKF 低空高度实测
+                            // 可偏 0.2~0.3 m（20261209_204341 真值已到板高、EKF 还报低
+                            // 0.2 m，压入段一路“下降”其实在板顶上方飞过），不能再让
+                            // EKF 单独决定高度。目标在画面里消失后自动退回上面的 EKF 环。
+                            stage_vel.x += visual_vel.x;
+                            stage_vel.y += visual_vel.y;
+                            // 已经贴到近板结构（range<0.25）时，激光比相机 v 更可信，
+                            // 不再用视觉 v 覆盖高度。
+                            if (!(range_est_valid_ && range_est_m_ < 0.25)) {
+                                stage_vel.z = visual_vel.z;
+                            }
+                        }
                         // 末段只给速度：aim 只带 0.06 m 前视，位置环为了对正横向会把下行压回去，
                         // 20261209_195327 实测改成"全程 positionVelocityCommand"后 episodes=0。
                         if (dist_to_push <= 0.35) {
@@ -1661,6 +2027,26 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
             }
             break;
         case MissionState::kRecoil: {
+            if (lowVisual()) {
+                // 撞后先纯上升 detach_hold_s，把机体从斜面上拔出来；再水平后撤到
+                // 板前 visual_recheck_backoff_m（板心高度）的复检点。复检点不抬升，
+                // 相机保持水平前视，板一直在画面里。
+                if (input.now_s - started_s_ < config_.visual_detach_hold_s) {
+                    result.setpoint = velocityCommand(Vec3{0.0, 0.0, -config_.visual_detach_climb_mps});
+                } else {
+                    const Vec3 back = visualRecheckNed();
+                    const Vec3 to_back = back - input.ins.p;
+                    const double back_dist = norm(to_back);
+                    Vec3 back_vel{0.0, 0.0, 0.0};
+                    if (back_dist > 1e-3) {
+                        const double speed = std::min(config_.rehit_backoff_speed_mps, 1.4 * back_dist);
+                        back_vel = to_back / back_dist * speed;
+                    }
+                    result.setpoint = positionVelocityCommand(back, back_vel);
+                }
+                holding_after_loss_ = false;
+                break;
+            }
             // ---- 法向弹跳：多次撞击的核心循环 ----
             // 板是 27.5° 斜面，外法向 (east -0.462, up +0.887)，89% 是竖直的。压入
             // 沿这个法向完成，所以退出也必须沿反法向（向上 89%、向西 46%），而不是
@@ -1765,9 +2151,18 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
     // 只在没有 yaw_rate 控制的拍次挂 yaw：对正段用的是 yaw_rate（视觉 u 误差），
     // 两个航向环同时生效会互相打架。这里用绝对角而不是 yaw_rate，PX4 航向环自带
     // 积分，稳态无差，也不会因为接触力矩产生长期漂移。
-    if (result.setpoint && !result.yaw_rate && strike_yaw_valid_ && (state_ == MissionState::kStrike || state_ == MissionState::kRecoil)) {
-        result.setpoint->has_yaw = true;
-        result.setpoint->yaw = static_cast<float>(strike_yaw_ref_rad_);
+    if (result.setpoint && !result.yaw_rate) {
+        // 低空分支在巡航/搜索段就用绝对角指向板心：绝对角走 PX4 MC_YAW_P
+        // （实测 7.6°/s），比速率环（被压到 0.094 倍、实测 1.4°/s）快 5 倍。
+        // 这样 12 m 巡航结束时 40° 的初始航向已经转到 90°，进撞段不再剩 16° 偏置。
+        const bool low_nav_yaw = lowVisual() && (state_ == MissionState::kCruise || state_ == MissionState::kSearch) && strike_yaw_valid_;
+        if (strike_yaw_valid_ && (state_ == MissionState::kStrike || state_ == MissionState::kRecoil || low_nav_yaw)) {
+            const double yaw = low_nav_yaw
+                ? std::atan2(strike_ned_.y - input.ins.p.y, strike_ned_.x - input.ins.p.x)
+                : strike_yaw_ref_rad_;
+            result.setpoint->has_yaw = true;
+            result.setpoint->yaw = static_cast<float>(yaw);
+        }
     }
     return result;
 }

@@ -42,6 +42,17 @@ class MissionController {
     bool targetGeometryOk(const guidance::flight::GuidanceTargetSample& target) const;
     bool settled(const MissionInput& input, const Vec3& destination);
     bool requestDue(double now_s);
+    // kLowVisual 分支：低空/碰撞几何、视觉确认与复检点。
+    bool lowVisual() const;
+    bool engageTargetUsable(const MissionInput& input) const;
+    bool updateEngageConfirm(const MissionInput& input);
+    Vec3 horizontalStrikeDir() const;
+    Vec3 visualRecheckNed() const;
+    Vec3 visualPushNed() const;
+    // 末段视觉居中：用检测框 u/v 直接给机体系横向/垂向速度，绕开 EKF 漂移。
+    bool visualCenteringVelocity(const MissionInput& input, Vec3& out) const;
+    // 起撞瞬间用检测框 v/u 一次性标定高度/横向偏置（EKF 低空可偏 0.3 m）。
+    void seedVisualAlignmentFromTrigger(const MissionInput& input);
     // 复撞后撤点：以“实际水平距离”rehit_backoff_m 沿板法向的水平投影后退，
     // z 固定在板心高度（不跟着法向抬升，否则相机被抬到板顶以上）。
     Vec3 recoilTargetNed() const;
@@ -98,6 +109,7 @@ class MissionController {
     bool rehit_direct_push_ = false;
     double strike_diag_last_s_ = -1.0;
     double push_diag_last_s_ = -1.0;
+    double ram_diag_last_s_ = -1.0;
     double strike_align_since_s_ = -1.0;
     double visual_altitude_trim_m_ = 0.0;
     // 视觉横向偏置：u 像素误差算出的板宽方向修正，只叠到推进点/后撤点横向，不动法向速度。
@@ -105,6 +117,9 @@ class MissionController {
     // 打空后先退回搜索点做一次视觉复校再重新进场；成功后清掉，不拖慢正常快循环。
     bool rehit_recheck_ = false;
     double recheck_diag_last_s_ = -1.0;
+    // kLowVisual：复检点的到位时刻 / 首次重新检测到板的时刻。
+    double visual_recheck_arrived_s_ = -1.0;
+    double visual_recheck_detect_s_ = -1.0;
     // 连续打空轮数；只有连空两轮才值得花约 5 s 回搜索点做一次视觉复校。
     int consecutive_miss_ = 0;
     // 最近一次机头对正成功时的 u 像素值；复校时用 u - 该值判断板在画面里偏了多少，

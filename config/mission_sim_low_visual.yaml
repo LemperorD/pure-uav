@@ -1,0 +1,223 @@
+# 低空视觉直接撞击 + 撞后复检再撞（feat/low-alt-visual-rehit）。
+#
+# 与 mission_sim_base_visual.yaml 的区别：
+#   1. 起飞只到平台上方 1.0 m，巡航点直接设在板心高度的进场点：
+#      一边前飞一边下降到板高，不再爬到 4.4 m 再垂直下落。
+#   2. engage_mode=low_visual：巡航/搜索段看到板、置信度达标且距离 <3 m 就起撞，
+#      不要求停在搜索点、不要求 u 落在搜索死区、不等待 1 s 对正式对正（无冻结）。
+#   3. 撞点取板心前方 0.20 m、与板心同高（上偏 0.04 m），水平撞 27.5° 斜面；
+#      法向分量 0.46，足以触发合格接触。相机全程水平前视，板不会掉出画面。
+#   4. 撞后先垂直拔 0.30 s，再水平后撤到板前 0.90 m（板心高度）复检点；
+#      在那里重新跑 YOLO，检测到板才起下一轮，检测不到就回搜索点重捕。
+#
+# 坐标与 mission_sim_base_visual.yaml 完全一致（红方基地中板，起飞点为蓝方机库）：
+#   板前表面中心世界 (11.453253, -0.000040, 1.081143)，外法向 (-0.461749, 0, 0.887011)
+#   NED 换算 north=世界 Δy，east=世界 Δx，down=-世界 Δz
+mission:
+  # 相对起飞平台的高度：1.0 m。板心在平台下方 0.5149 m，所以板高 ≈ 平台下方 0.52 m。
+  takeoff_height_m: 1.0
+  position_tolerance_m: 0.20
+  settled_speed_mps: 0.20
+  settle_time_s: 0.50
+
+  pose_max_age_s: 2.00
+  target_max_age_s: 0.35
+  target_max_range_m: 5.0
+  target_lost_timeout_s: 2.00
+  # 基地板在仿真渲染里置信度偏低，阈值放到 0.20 保证远距离也能进框；
+  # 真正的误检过滤靠 ROI（只框板附近）+ target_class。
+  min_target_confidence: 0.20
+  target_class: 1
+  target_confirm_frames: 3
+  target_confirm_window_s: 2.000000
+  navigation_px4_fallback: true
+
+  target_mode: visual
+  # 低空视觉直接撞击分支；standoff 时保持旧行为。
+  engage_mode: low_visual
+
+  # 进场点：板前水平 0.85 m、板心高度附近（平台下方 0.48 m，比板心高 0.035 m）。
+  # 巡航点直接取这个三维点，起飞 1 m 后一边前飞一边下降到板高。
+  search_north_m: 1.099951
+  search_east_m: 11.703000
+  search_altitude_m: -0.480000
+
+  # 语义：strike_ned_ = home_ned_ + 本值（mission_controller.cpp:508-511），即“相对起飞点”。
+  # 板心在 EKF 局部系里是 (0.000, 11.453)，home_ned_ ≈ (-1.10, -1.09)，
+  # 所以相对值必须是 (1.100, 12.543)——也就是下面这两个数。
+  # 20261207_154934 用这组值命中，接触中心误差 14 mm。
+  # 22ca616 把它们改成了 2.209960/13.663253（两轴各 +1.110），
+  # 等于把撞点推到板心东北 1.57 m 的空处：
+  #   20261209_185116 实测飞机乖乖飞到 EKF (1.38,12.79) 真值 (2.48,13.89)，
+  #   离板 1.9 m，法向冲量 0，与 175412/174404 同样 episodes=0。
+  strike_north_m: 1.099960
+  strike_east_m: 12.553253
+  # 相对 home 的高度增量。板心真值 down = 1.596-1.081143 = 0.514857，
+  # 而 home.z 是 EKF 局部原点的偏置（各轮实测 0.00~0.12 漂），
+  # 目标点与 home 同源，所以这里必须写"相对该原点的板心值"= -0.514857。
+  # 原 -0.528857 会让瞄准点比板心低 14 mm，且随 home.z 漂移整段压入行程。
+  strike_altitude_m: -0.514857
+  # 压入速度。0.75 的问题不在"命中判据"（0.031 N·s 就够资格），而在"撞完出不来"：
+  # 接触 token 要攒满 impact_hold_s(0.3) 才置位，这 0.3 s 里仍按 0.5~1.2 m/s 压，
+  # 实测压进去 0.22 m、累积 1.08 N·s，等效 5.7 m/s —— 撞完直接弹到 1.3 m 高、
+  # roll 129° 翻掉（20261209_191638，复撞段 tilt abort）。降到 0.45、boost 收到 0.2
+  # 后末段 0.54 m/s，压入深度约减半，仍远高于合格门限。
+  # 2. 20261209_194345 再次确认：合格只需要 Jn=0.036 N·s（第二段 0.179 N·s 就够），
+  # 但 0.45+boost0.2（末段 0.54 m/s）那一轮收尾 pitch 69° / roll 134° 翻掉。
+  # 压入不需要猛，只需要"贴到板面"。降到 0.30、boost 0.05（末段 0.315 m/s），
+  # 撞击力仍远超 watcher 门限，但接触力矩小一个量级。
+  strike_speed_mps: 0.30
+  # 末段 0.25 m 内的压入加速：0.45*(1+boost*t)。A/B 实测 boost=2.0 五轮
+  # 1/1/4/6/5（均值 3.4）低于 boost=0.6 的 4.4：末段过猛会把机体弹飞、偏航也变大。
+  strike_press_boost: 0.05
+
+  # ---- 低空视觉直接撞击（engage_mode=low_visual）----
+  # 只在距离板 <3 m 时允许起撞；从 5 m 外用 0.3 m/s 蹭过去会吃光单轮超时。
+  visual_engage_range_m: 1.6
+  # 撞点 = 板心向西 0.20 m、与板心同高再上抬 0.04 m；水平再压进板面 0.02 m。
+  # 机体前表面在重心前方约 0.177 m，所以 0.20 - 0.02 = 0.18 让前表面压入约 3 mm。
+  visual_front_offset_m: 0.20
+  visual_press_depth_m: 0.02
+  # 滑橇/机臂在重心下方，水平撞 27.5° 斜面时接触点天然偏下，抬高 40 mm 补回来。
+  # 若实测接触中心误差恒为 -40 mm 左右，说明这个偏置没生效/符号反了。
+  visual_contact_height_bias_m: 0.04
+  # 远段（>0.60 m）接近速度与近段撞击速度。0.30 m/s 的水平速度在板面法向
+  # 只剩 0.46×0.30 = 0.138 m/s；0.2 kg 机体 Jn≈0.028 N·s，仍高于 0.015 门限。
+  visual_approach_speed_mps: 0.80
+  visual_strike_speed_mps: 0.30
+  # 撞后水平后撤到板前 0.90 m（板心高度）复检；这个距离与搜索点同量级，
+  # 是相机能稳定看到 0.135 m 小板的位置（195817 实测 u 可见）。
+  visual_recheck_backoff_m: 0.90
+  visual_recheck_timeout_s: 1.20
+  visual_recheck_arrive_timeout_s: 2.50
+  # 接触 token 有约 0.3 s 延迟：先垂直拔 0.30 s 再水平后撤，避免沿斜面蹭。
+  visual_detach_hold_s: 0.30
+  visual_detach_climb_mps: 0.60
+  # 复检点连续 2 帧可用才起撞，避免单帧误检。
+  visual_recheck_confirm_frames: 2
+
+  strike_normal_north_m: 0.000011
+  strike_normal_east_m: 0.461749
+  strike_normal_down_m: 0.887011
+  strike_standoff_m: 0.450000
+  # 低空高度基准切到下视测距（MAVLink DISTANCE_SENSOR 原始值，不经 EKF）。
+  # 低空时旋翼下洗把气压计抬高，EKF 的 z 比真值低约 0.30 m：位置环据此多降
+  # 0.30 m，从板上沿 1.141 m 切进去把机体掀翻（实测 pitch -86°、油门 100% 卡死）。
+  # standoff 处目标 0.40 m（板上 0.40）；压到板心时用实测接触值 0.26 m。
+  # 之前按"激光装在下表面"取 0.06，等于多压 0.2 m 穿进板里：实测 20261207_141148
+  # 接触 57.76 s、冲量 160 N·s、机体卡在板上直到 stage_timeout。
+  strike_range_standoff_m: 0.400000
+  strike_range_center_m: 0.260000
+  # 压入段实际用相对量：从 latch 实测离板距离再往板面压 0.14 m。
+  # 绝对目标（center）只作参考，因为激光读数是"正下方最近反射面"，
+  # 板外会量到地面（1.2 m）、机上会随姿态改变，只有相对压入量是确定的。
+  strike_range_descent_m: 0.140000
+  strike_range_contact_m: 0.110000
+  strike_range_ground_m: 1.480000
+
+  camera_height_above_body_m: 0.0792
+  camera_forward_offset_m: 0.0413
+  camera_lateral_offset_m: 0.0
+  # ROI 边长：板在 0.8 m 处约占 80 px，200 px 窗口留够投影误差与机身姿态抖动的余量。
+  roi_size_px: 0.0
+  roi_max_range_m: 6.0
+  # 注意：strike 段的 u 误差是 u - (search_yaw_center_u_px + strike_align_u_offset_px)，
+  # 两者是相加关系。中心已由下面 search_yaw_center_u_px 收回到真实主点 320，这里必须归零。
+  # 历史教训：曾经把 135 px 的偏置从本项“搬”到 search_yaw_center_u_px（写成 455），
+  # 两项相加，搬到哪里都没消掉，结果机头常值差 16.2°，进撞板段时 yaw_err 一直 17~19°。
+  strike_align_u_offset_px: 0.0
+  strike_vertical_gain_m_per_px: 0.000140
+  strike_altitude_trim_limit_m: 0.012
+  # 低空分支的 u 误差只含横向位置差：机头由绝对角锁在板心方位，不再像旧流程
+  # 那样混入 16° 航向偏置。因此这里打开小增益横向修正（0.8 mm/px，限幅 0.08 m）。
+  strike_lateral_gain_m_per_px: 0.000800
+  # 开环横向偏置（m，NED 北向为正）：抵消滑橇/机臂的结构偏置。
+  # 实测 u 稳定偏 +16~+21 mm 而机体 north 无偏移，故应往南挪。
+  # 待定：-0.020 只跑了 1 轮（011205，u=+18.1），没能判定符号，先归零避免污染基线。
+  # 下次先跑 2 轮 0 作对照，再跑 2 轮 -0.020；u 到 ~0 为符号对，翻到 -40 则为反。
+  strike_lateral_bias_m: 0.0
+  strike_lateral_trim_limit_m: 0.08
+
+  search_yaw_rate_rps: 0.25
+  search_yaw_gain_rps_per_px: 0.0012
+  search_yaw_deadband_px: 40.0
+  # 画面光轴对应的 u。内参主点 cx=320.0（kalibr_imucam_chain.yaml:10，
+  # intrinsics [465.741, 465.741, 320.0, 180.0]），机身无横向安装偏置
+  # （camera_lateral_offset_m: 0.0），所以必须取 320。
+  # 原值 455 等于把“目标居中”定义成“目标在光轴右侧 135 px”，
+  # fx=465.7 下即 16.2°；三轮实测进撞板段时 yaw_err 正好是 +17.6/+19.6/+18.7。
+  search_yaw_center_u_px: 320.0
+  search_yaw_sweep_rad: 0.90
+  search_yaw_candidate_hold_s: 0.50
+  search_yaw_candidate_rate_rps: 0.12
+
+  impact_hold_s: 0.300000
+  retreat_distance_m: 2.5
+  retreat_speed_mps: 1.0
+
+  # 连续撞击：从首次合格命中开始计时，窗口内反复撞，到时返航。
+  # multi_hit_count 只作为硬上限（0 = 不限，完全由时间窗收尾）。
+  # multi_hit_window_s 就是“撞多久”，想改持续时间只改这一个数。
+  # 这两个值必须同时生效才叫“多次撞击”：window_s=0 时 window_enabled=false，
+  # 命中后 count_done 立刻成立 → finishMultiHit → 直接返航（旧配置就是这样，
+  # 一次就走）。窗口 >0 还顺带打开 rehit 的 direct_push，复撞跳过 standoff 对正。
+  multi_hit_count: 0
+  multi_hit_window_s: 30.0
+
+  # 单轮节奏：法向弹跳。沿反法向退 rehit_backoff_m（三维，法向 89% 是竖直的），
+  # 由 kRecoil 输出的激光闭环实际执行：退到 rng≈0.30 就停，立刻压回去。
+  # 正常命中不经过这里的几何点（撞板段 EKF 偏 0.3~0.55 m，几何点在 EKF 里对不上）。
+  # 这个值只在"激光不在板上"的兜底路径里用。
+  rehit_backoff_m: 0.22
+  rehit_backoff_speed_mps: 0.70
+  rehit_settle_s: 0.10
+  # 兜底超时：正常弹跳由 range_back_ok（rng≥0.28）立刻放行，约 0.6 s 一轮；
+  # 这个 1.2 s 只是防止兜底路径卡住。
+  rehit_backoff_timeout_s: 1.20
+  # 撞后卡死保护（代码默认 2.0 s / 0.30 m）。0.30 m 大于后撤距离 0.21 m，
+  # 意味着"正常到位"也会被判卡死 → 一次命中就返航。改成只判水平距离 0.13 m：
+  # 真正骑在板上（水平 0.0~0.10 m）仍会触发，正常后撤到位（0.21 m）不会。
+  recoil_stuck_timeout_s: 3.0
+  recoil_stuck_radius_m: 0.13
+  # 去重窗只需覆盖“同一个 token 被重复投递”，不需要覆盖一整段物理接触：
+  # watcher 每段只写一次 token（episode.qualified_written 锁存），poll 又用
+  # token <= last_token 保证只消费一次。原来 0.40 s 会把 0.34 s 间隔的两段
+  # 独立接触并成一次（实测 222453 轮 4 段合格只记 1 次），这里收紧到 0.10 s。
+  rehit_confirm_guard_s: 0.10
+
+  # 多轮模式下不走持续顶压，命中即进入 Recoil。
+  press_duration_s: 0.000000
+  press_depth_m: 0.020000
+  press_forward_speed_mps: 0.12
+  press_altitude_offset_m: -0.03
+  press_contact_loss_timeout_s: 0.35
+  press_wall_timeout_s: 0.0
+  press_recover_backoff_m: 0.40
+  press_recover_timeout_s: 3.000000
+  press_reapply_timeout_s: 5.00
+  press_exit_backoff_m: 1.500000
+  press_exit_climb_m: 0.550000
+  # 脱离段只爬升不后撤，直到高度到板心上方 press_exit_climb_m。
+  # 实测有效爬升速度约 0.3 m/s（指令 1.2 m/s 被姿态拖住），0.55 m 需约 2 s；
+  # 再加 1.5 m 水平后撤，4.0 s 边界太紧会走超时兜底，放宽到 8.0 s。
+  # 注意：这个超时只在真卡死时才会命中，正常路径靠高度判据退出。
+  press_exit_timeout_s: 8.000000
+  press_exit_climb_speed_mps: 1.200000
+  press_max_recover_count: 0
+  press_max_episodes: 0
+
+  preflight_timeout_s: 10.0
+  setup_timeout_s: 10.0
+  takeoff_timeout_s: 20.0
+  cruise_timeout_s: 30.0
+  search_timeout_s: 12.000000
+  # 低空水平撞一轮：0.9 m 复检点 → 0.18 m 撞点，远段 0.8 m/s、近段 0.3 m/s，
+  # 约 2.5 s；5 s 足够覆盖一次打空 + 失焦。
+  strike_timeout_s: 6.0
+  return_timeout_s: 40.0
+  landing_timeout_s: 45.0
+  mission_timeout_s: 170.0
+
+  request_retry_s: 1.0
+  prestream_s: 1.5
+  max_setpoint_gap_s: 0.20
