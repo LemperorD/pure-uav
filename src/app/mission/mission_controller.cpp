@@ -382,23 +382,19 @@ bool MissionController::requestDue(double now_s) {
 }
 
 Vec3 MissionController::recoilTargetNed() const {
-    Vec3 back_dir{strike_dir_ned_.x, strike_dir_ned_.y, 0.0};
-    const double horizontal = norm(back_dir);
-    if (horizontal > 1e-6) {
-        back_dir = back_dir / horizontal;
+    // 沿反法向（三维）退 rehit_backoff_m。板法向 (east -0.462, up +0.887) 89% 是竖直的，
+    // 所以正确退出方向是"向上为主、稍向西"，不是水平拖 —— 水平拖等于把机臂沿
+    // 27.5° 斜面蹭，实测 20261207_192100/191638 两轮 roll 121°/129° 直接翻掉。
+    // 注意：这条只是"激光不在板上"时的兜底路径；正常弹跳由 kRecoil 输出里的
+    // 激光闭环（rng → 0.30）负责，不看这里的几何点，因为撞板段 EKF z 偏 0.3~0.55 m。
+    Vec3 back_dir = strike_dir_ned_;
+    const double n = norm(back_dir);
+    if (n > 1e-6) {
+        back_dir = back_dir / n;
     }
-    // 只退水平分量：按法向退 0.45 m 里约 0.40 m 是竖直抬升，相机被抬到板顶以上，
-    // 真实水平间距只剩 0.208 m，复撞既没有加速距离，视觉也回不到 340 px 以内。
-    // 先抬起来再退。命中瞬间机体是被顶进板面的：接触 token 有 ~0.45 s 延迟，
-    // 这段时间仍在按 0.5 m/s 压，实测压进去约 0.22 m、冲量 1.08 N·s（等效 5.7 m/s）。
-    // 只退水平等于在板面里横向拖，拖不动还激起翻转
-    // （20261209_191638：复撞段 p_z 从 0.49 被弹到 1.30，roll=129° 触发 tilt abort）。
-    // 抬 0.14 m：高于机体半高（0.05）+ 板面，且远小于"三维后撤 0.45 m"那次的 0.40 m
-    // 抬升（那次相机直接出画、永久停在板上方）。0.14 m 处相机竖直半视场约 ±0.17 m，
-    // 板仍在画内。
-    constexpr double kRehitClimbM = 0.14;
     return Vec3{strike_ned_.x - back_dir.x * config_.rehit_backoff_m + config_.strike_lateral_bias_m,
-                strike_ned_.y - back_dir.y * config_.rehit_backoff_m, strike_ned_.z - kRehitClimbM};
+                strike_ned_.y - back_dir.y * config_.rehit_backoff_m,
+                strike_ned_.z - back_dir.z * config_.rehit_backoff_m};
 }
 
 MissionOutput MissionController::tick(const MissionInput& input) {
@@ -1012,7 +1008,16 @@ MissionOutput MissionController::tick(const MissionInput& input) {
             // 这里只是“等它收敛”，不再另起对正状态。硬超时多给 1 s 兜底，避免卡死。
             const double yaw_err_rad = (strike_yaw_valid_ && input.ins.has_attitude) ? std::abs(wrapPi(strike_yaw_ref_rad_ - yawFromQuat(input.ins.q))) : 0.0;
             const bool yaw_ok = yaw_err_rad <= 0.21 || elapsed_s >= config_.rehit_backoff_timeout_s + 3.5;
-            const bool ready = elapsed_s >= config_.rehit_settle_s && (arrived || timeout_ok) && yaw_ok;
+            // 法向弹跳的到位判据走激光：rng ≥ 0.28 就说明已经退出足够距离，
+            // 立刻压回。不能用 EKF 的 back_err —— 撞板段 EKF z 偏 0.30~0.55 m，
+            // 几何后撤点在 EKF 里永远"到不了"，只能等硬超时，每击白烧 2.5 s 以上，
+            // 30 s 窗口里根本撞不出几次。
+            const bool range_back_ok = range_est_valid_ && range_est_m_ >= 0.28 && range_est_m_ < 0.80;
+            // 激光放行时不再检查 yaw：压入是 NED 固定方向的纯速度指令，机头朝哪不影响
+            // "往板里压"这件事（视觉已经全程 target=off，也不需要机头对正）。
+            // 20261209_194345 实测 hit1 之后 target=on 那一拍 yaw=+76.1、yaw_err=+13.9，
+            // 被 12° 的 yaw_ok 门限卡住，白等到 timeout+3.5(4.7 s) 才放行。
+            const bool ready = elapsed_s >= config_.rehit_settle_s && (range_back_ok || ((arrived || timeout_ok) && yaw_ok));
             // 复校轮额外要求：检测真的可用，或已经等够硬超时兜底（3 帧/0.7 s 会吃光
             // 一轮节奏，这里只在打空后的补校用，正常命中不进这条分支）。
             const bool recheck_wait = rehit_recheck_ && !targetUsable(input) && elapsed_s < config_.rehit_backoff_timeout_s + 2.0;
@@ -1407,8 +1412,10 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         // 速度门限放宽到 0.50：等待 standoff 时垂直环一直在压（实测 |v|=0.42），
                         // 用 settled_speed 0.20 判"停稳"永远不成立，只能等满 6.0 s 硬超时
                         // （190324/190631/191638 三轮都在板上方空等 6 s，白烧窗口时间的 20%）。
-                        // along<=0.12 已经保证不会在半路上提前 latch，0.5 m/s 进入压入段也够。
-                        const bool at_standoff = ip_err <= 0.05 && along_hold <= 0.12 && norm(input.ins.v) <= 0.50;
+                        // 速度门限放宽到 0.90：0.50 仍被实测 |v|=0.56 卡住（192509 的
+                        // along=-0.180、ip_err=0.023 全满足，只差速度，仍等满 6.0 s）。
+                        // along<=0.12 已经保证不会在半路上提前 latch，进门速度高一点也无害。
+                        const bool at_standoff = ip_err <= 0.05 && along_hold <= 0.12 && norm(input.ins.v) <= 0.90;
                         const double standoff_elapsed = input.now_s - entered_s_;
                         const bool standoff_timeout = standoff_elapsed >= 6.0 && (ip_err <= 0.08 || standoff_elapsed >= 8.5);
                         if (at_standoff || standoff_timeout) {
@@ -1528,16 +1535,18 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                         // 0.64，而板底只有 0.6314——飞机整段贴在板下沿外，34 条 [PUSH] 里
                         // dist 一次都没进到 0.09，顶着空转 12 s 直到 strike_timeout。
                         // 1.2 增益在 7 cm 偏差下只给 0.085 m/s，拉不回来。
-                        const double vz_limit = (z_err_vs_center > 0.0) ? 0.40 : 0.30;
+                        // 20261209_194345：合格只需要 Jn=0.036 N·s，但压入段 vz 给到 +0.28、
+                        // 法向总速 0.54，接触瞬间 pitch 69° / roll 134° 直接翻掉。压入不需要
+                        // 那么猛，下降限幅从 0.40 收到 0.25，让激光在板面处自然止住。
+                        const double vz_limit = (z_err_vs_center > 0.0) ? 0.25 : 0.30;
                         // z 只用纯高度闭环：法向 z 前馈（0.67~0.90 m/s）会和 -2*z_err 的
                         // 高度环打架，实测在垂直方向激起 -0.13~0.64 的振荡（190830），
                         // 撞完一次被弹到板下 40 cm 再慢慢爬回，30 s 窗口里被吃掉 21 s。
                         // 撞板冲量改由横向分量提供：把 strike_speed_mps 从 0.75 提到 1.10。
                         stage_vel.z = std::clamp(-2.0 * z_err_vs_center, -vz_limit, vz_limit);
+                        // 末段只给速度：aim 只带 0.06 m 前视，位置环为了对正横向会把下行压回去，
+                        // 20261209_195327 实测改成"全程 positionVelocityCommand"后 episodes=0。
                         if (dist_to_push <= 0.35) {
-                            // 最后 0.35 m 只给速度：位置环在接近目标时会主动刹车，
-                            // 把 0.75 m/s 法向前馈抵消掉，实测接触冲量从 2 N·s 掉到 0.8 N·s，
-                            // 冲量不足就过不了 contact watcher 的中心门限。
                             result.setpoint = velocityCommand(stage_vel);
                         } else {
                             result.setpoint = positionVelocityCommand(aim, stage_vel);
@@ -1652,20 +1661,39 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
             }
             break;
         case MissionState::kRecoil: {
-            // 撞击逃逸第一段：前 0.40 s 只给纯上升速度，不做任何水平后撤。
-            // 命中时接触 token 有 impact_hold_s(0.3) 的延迟，这 0.3 s 里机体一直被
-            // 往板面里压（实测压入 0.1~0.2 m）且姿态低头；此时直接横向拖，等于拿机臂
-            // 在板面上蹭，蹭出滚转力矩 —— 20261209_192100 真值 down 从 +0.66 直接掉到
-            // +1.40（世界 z 0.94 → 0.20，落到基地上）并 roll=121° 触发 tilt abort。
-            // 0.90 m/s × 0.40 s = 0.36 m 的抬升，足以把机体抬离板面再走水平后撤。
-            // 只在进入 recoil 的头 0.40 s 生效，不会像"接触触发逃逸"那样被
-            // contact_active 的 0.3~0.5 s 尾巴反复触发（那条路历史实测是负收益）。
-            if (input.now_s - entered_s_ < 0.40) {
-                result.setpoint = velocityCommand(Vec3{0.0, 0.0, -0.90});
+            // ---- 法向弹跳：多次撞击的核心循环 ----
+            // 板是 27.5° 斜面，外法向 (east -0.462, up +0.887)，89% 是竖直的。压入
+            // 沿这个法向完成，所以退出也必须沿反法向（向上 89%、向西 46%），而不是
+            // 水平拖 0.21 m —— 后者等于把机臂沿板面蹭，实测两轮 roll 121°/129° 翻掉
+            // （192100 真值 down +0.66 → +1.40，落到基地上）。
+            //
+            // 退出距离同样不能用 EKF 的 z：撞板段 EKF 偏 0.30~0.55 m
+            // （190324 接触瞬间 p.z=-0.04，板心 0.515），拿它算"退到 0.22 m 外"永远退不准。
+            // 下视激光才是现成标尺：贴板 rng 0.09~0.12、离板 0.30 时 rng≈0.30、
+            // 离开板面就跳到 1.1（量到地面）。所以这里直接闭合在 rng 上：
+            //   rng < 0.30 → 沿反法向退；rng ≥ 0.30 → 停住（状态机立刻压回去）。
+            // 一个周期 = 检测 0.3 s + 退 0.2 m + 压 0.2 m ≈ 1.2 s，
+            // 横向位移只有 ±0.09 m，始终在板正上方，因此不需要重新对正。
+            constexpr double kRehitOutRangeM = 0.30;
+            const bool range_on_plate = range_est_valid_ && range_est_m_ > 0.02 && range_est_m_ < 0.80;
+            if (range_on_plate && !rehit_recheck_) {
+                const double need_out = kRehitOutRangeM - range_est_m_;
+                Vec3 v{0.0, 0.0, 0.0};
+                if (need_out > 0.01) {
+                    const double speed = std::min(0.45, 1.5 * need_out + 0.10);
+                    v.x = -strike_dir_ned_.x * speed;
+                    v.y = -strike_dir_ned_.y * speed;
+                    v.z = -strike_dir_ned_.z * speed;
+                }
+                // 横向同时保持回板心线（z 传当前值 = 对位置环声明竖直方向无误差，
+                // 竖直只走上面这条激光速度），否则接触冲量把机体沿 +东 推出去就回不来：
+                // 20261209_194909 一路漂到 p.y=7.79（板心 11.45），整轮只打中一次。
+                const Vec3 hold{strike_ned_.x, strike_ned_.y, input.ins.p.z};
+                result.setpoint = positionVelocityCommand(hold, v);
                 holding_after_loss_ = false;
                 break;
             }
-            // 与状态机共用 recoilTargetNed()：rehit_backoff_m 是水平间距，z 固定在板心高度。
+            // 激光不在板上（还没贴过板，或已经被撞离到 1.1 m 量级）：退回几何后撤点。
             Vec3 back_target = recoilTargetNed();
             // 复校轮与状态机一致：目标是搜索点，否则飞机在搜索点却被位置环拉回板下。
             if (rehit_recheck_) {
