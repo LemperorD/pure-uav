@@ -12,7 +12,7 @@
 #   ./scripts/run_vio_live.sh --out DIR        指定输出目录（默认 out/live_<时间戳>；相对路径以仓库根目录为基准）
 #   ./scripts/run_vio_live.sh --debug          调试：同步录制数据集 out/rec_<时间戳> + 保存全量参数/配置快照（可与 --demo 等叠加）
 #   ./scripts/run_vio_live.sh --no-pin         关闭自动分簇绑核与 CPU 定频
-#   默认相机配置为 640x480；1920x1080 用 -- --camera-config config/camera_1920x1080.yaml
+#   默认相机配置为 config/camera.yaml（AR0234 1920x1200@30 双目 + 内置 IMU）
 #   ./scripts/run_vio_live.sh -- --no-send     "--" 之后的参数原样传给 vio_live
 #
 # 每次都会记录：pose.csv（位姿+零偏）、traj.tum（全部估计位姿）、
@@ -164,7 +164,7 @@ if [[ -f "$CONFIG_YAML" ]]; then
   esac
   VIO_CFG_DIR="$(locate_config "$VIO_CFG_RAW")"
 fi
-VIO_CFG_DIR_DISP="src/vio/config/gemini_640x480"
+VIO_CFG_DIR_DISP="src/vio/config/ar0234_stereo"
 if [[ -d "$VIO_CFG_DIR" ]]; then
   VIO_CFG_DIR="$(realpath -e -- "$VIO_CFG_DIR")"
   VIO_CFG_DIR_DISP="${VIO_CFG_DIR#"$REPO_ROOT/"}"
@@ -334,7 +334,7 @@ if [[ "$DEBUG" == "1" ]]; then
   [[ -z "$REC_DIR" ]] || echo "[run] 录制数据集到 $REC_DIR_DISP"
 fi
 
-echo "[run] 默认自动启停 camera_server（复用外部服务请加 -- --external-camera）；曝光、增益、测光和深度流由 config/camera.yaml 管理"
+echo "[run] 默认自动启停 camera_server（复用外部服务请加 -- --external-camera）；相机与双目/内置 IMU 配置由 config/camera.yaml 管理"
 echo "[run] 输出目录: $OUTDIR_DISP"
 
 # -----------------------------------------------------------------------------

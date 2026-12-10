@@ -22,8 +22,6 @@ target_link_libraries(
   OrbbecSDK
 )
 
-message(${CMAKE_CURRENT_SOURCE_DIR})
-
 add_executable(test_math test_common/test_math.cpp)
 # 2026-10-20：删掉了指向 ${CMAKE_CURRENT_SOURCE_DIR}/common_libs/include 的**死路径**
 # （src/test/ 下并没有 common_libs 目录）；include 目录由 pure_math_tools 的 PUBLIC include
@@ -159,13 +157,48 @@ set_tests_properties(
 add_executable(test_camera_shm test_app/test_camera_shm.cpp)
 target_include_directories(test_camera_shm PRIVATE ${OpenCV_INCLUDE_DIRS})
 # 用例里起 std::thread；glibc < 2.34 必须显式链 pthread（2.34+ 已并入 libc）。
-target_link_libraries(test_camera_shm PRIVATE pure_camera_ipc ${OpenCV_LIBS}
-                                                 Threads::Threads)
+target_link_libraries(
+  test_camera_shm PRIVATE pure_camera_ipc ${OpenCV_LIBS} Threads::Threads
+)
 set_target_properties(
   test_camera_shm PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${TEST_OUTPUT_DIR}
 )
 add_test(NAME camera_shm COMMAND test_camera_shm)
 set_tests_properties(camera_shm PROPERTIES TIMEOUT 15)
+
+if(TARGET uvc_camera)
+  add_executable(test_uvc_camera test_driver/test_uvc_camera.cpp)
+  target_link_libraries(
+    test_uvc_camera PRIVATE uvc_camera pure_camera_ipc ${OpenCV_LIBS}
+  )
+  set_target_properties(
+    test_uvc_camera PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${TEST_OUTPUT_DIR}
+  )
+  add_test(NAME uvc_camera COMMAND test_uvc_camera)
+  set_tests_properties(uvc_camera PROPERTIES TIMEOUT 15)
+endif()
+
+if(TARGET realsense_camera)
+  add_executable(test_realsense_camera test_driver/test_realsense_camera.cpp)
+  target_link_libraries(
+    test_realsense_camera PRIVATE realsense_camera pure_camera_config
+                                  pure_camera_ipc ${OpenCV_LIBS}
+  )
+  set_target_properties(
+    test_realsense_camera PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${TEST_OUTPUT_DIR}
+  )
+  if(PURE_REALSENSE_RPATH)
+    set_target_properties(
+      test_realsense_camera
+      PROPERTIES BUILD_RPATH "${PURE_REALSENSE_RPATH}"
+                 INSTALL_RPATH "${PURE_REALSENSE_RPATH}"
+    )
+  endif()
+  add_test(NAME realsense_camera COMMAND test_realsense_camera)
+  set_tests_properties(
+    realsense_camera PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 15
+  )
+endif()
 
 # 检测配置：字段解析、严格白名单、范围校验与模型路径解析（无硬件）。
 find_package(yaml-cpp REQUIRED)

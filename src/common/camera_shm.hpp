@@ -30,9 +30,9 @@ class ShmChannelWriter {
     /// 独占创建通道。已残留的同名对象会先被删除，保证只有一个写者。
     bool create(const std::string& name, ChannelType type, const StreamMeta& stream, size_t payload_bytes, int slot_count, std::string* error);
 
-    /// 发布一帧。gray/depth/color 三段按该顺序拼接写入同一个槽，长度取自 meta。
+    /// 发布一帧。按 gray | right | imu | depth | color 顺序拼接写入同一个槽，长度取自 meta。
     /// 只在采集回调内调用：O(payload) 一次 memcpy，无堆分配、无日志、无阻塞。
-    bool publish(const FrameMeta& meta, const uint8_t* gray, const uint8_t* depth, const uint8_t* color) noexcept;
+    bool publish(const FrameMeta& meta, const uint8_t* gray, const uint8_t* right, const uint8_t* imu, const uint8_t* depth, const uint8_t* color) noexcept;
 
     /// 只能在 markReady 之前调用：补齐启动时才拿到的静态元数据（深度内参/外参）。
     void setStreamMeta(const StreamMeta& meta) noexcept;
@@ -75,8 +75,11 @@ class ShmChannelReader {
     bool open(const std::string& name, ChannelType expected, int timeout_ms, std::string* error);
 
     /// 取最新一帧；没有比上次返回更新的帧时返回 false。
-    /// payload 内为 gray|depth|color 三段，按 meta 的 length 切分。
+    /// payload 内为 gray | right | imu | depth | color，按 meta 的 length 切分。
     bool readLatest(FrameMeta& meta, std::vector<uint8_t>& payload, uint64_t& session, uint64_t& generation) noexcept;
+
+    /// 按序号顺序取下一帧（最旧的未读帧），用于携带内嵌 IMU 的通道，避免跳帧丢 IMU。
+    bool readNext(FrameMeta& meta, std::vector<uint8_t>& payload, uint64_t& session, uint64_t& generation) noexcept;
 
     [[nodiscard]] const StreamMeta& streamMeta() const noexcept;
     [[nodiscard]] bool writerAlive(uint64_t timeout_ns = kHeartbeatTimeoutNs) const noexcept;

@@ -40,6 +40,15 @@ struct UpdaterOptions {
   /// Covariance for our raw pixel measurements
   double sigma_pix_sq = 1;
 
+  /// Accepted RGB-D lookup range for feature initialization and diagnostics.
+  double depth_max_m = 4.5;
+
+  /// MSCKF depth standard deviation as a fraction of measured depth (0 disables fusion).
+  double depth_relative_sigma = 0.0;
+
+  /// Median reprojection gate for adding depth to a triangulated MSCKF track, in reference pixels.
+  double depth_reprojection_gate = 2.0;
+
   /// Nice print function of what parameters we have loaded
   void print() {
     PRINT_DEBUG("    - chi2_multipler: %.1f\n", chi2_multipler);

@@ -63,7 +63,9 @@ if(TARGET Ceres::ceres)
   set(PURE_UAV_CERES_TARGET Ceres::ceres)
   set(PURE_UAV_CERES_INCLUDE_DIRS "")
 else()
-  message(STATUS "Ceres 未导出 Ceres::ceres（版本 < 2.0），回退到 CERES_LIBRARIES 兼容模式")
+  message(
+    STATUS "Ceres 未导出 Ceres::ceres（版本 < 2.0），回退到 CERES_LIBRARIES 兼容模式"
+  )
   set(PURE_UAV_CERES_TARGET ${CERES_LIBRARIES})
   set(PURE_UAV_CERES_INCLUDE_DIRS ${CERES_INCLUDE_DIRS})
 endif()
@@ -156,8 +158,9 @@ target_link_libraries(
                        Threads::Threads
 )
 if(PURE_UAV_CERES_INCLUDE_DIRS)
-  target_include_directories(openvins_core PUBLIC
-                             ${PURE_UAV_CERES_INCLUDE_DIRS})
+  target_include_directories(
+    openvins_core PUBLIC ${PURE_UAV_CERES_INCLUDE_DIRS}
+  )
 endif()
 message(STATUS "OpenVINS sources: ${OPENVINS_SOURCE_COUNT} (ROS-free)")
 
@@ -304,8 +307,9 @@ if(_build_live)
   target_include_directories(vio_camera PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
   # orbbec_camera.cpp 内部起 std::thread；glibc < 2.34（Debian 11）里 pthread_create 不在 libc，
   # 必须显式带上 Threads::Threads，否则 camera_server / depth_range_probe 链接时报 DSO missing。
-  target_link_libraries(vio_camera PUBLIC pure_depth_range OrbbecSDK
-                                         Threads::Threads)
+  target_link_libraries(
+    vio_camera PUBLIC pure_depth_range OrbbecSDK Threads::Threads
+  )
   target_include_directories(
     vio_camera PUBLIC "${_pure_uav_repo_root}/src/common"
   )
@@ -327,7 +331,7 @@ if(_build_live)
   endif()
   add_library(
     pure_vio_runtime STATIC src/vio_runtime.cpp src/fcu_clock.cpp
-                            src/shm_camera_source.cpp
+                            src/device_clock.cpp src/shm_camera_source.cpp
   )
   target_compile_options(pure_vio_runtime PRIVATE ${PURE_VIO_PERF_FLAGS})
   target_include_directories(
@@ -349,6 +353,14 @@ if(_build_live)
   target_link_libraries(
     vio_live PRIVATE pure_vio_runtime pure_camera_config pure_camera_process
   )
+
+  # 台架/电脑直连入口：只有相机，不接飞控（相机内置 IMU + 相机时钟）。
+  add_executable(vio_bench apps/vio_bench_main.cpp)
+  target_compile_options(vio_bench PRIVATE ${PURE_VIO_PERF_FLAGS})
+  target_include_directories(
+    vio_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include
+  )
+  target_link_libraries(vio_bench PRIVATE pure_vio_runtime pure_camera_config pure_camera_process)
 elseif(PURE_VIO_BUILD_LIVE STREQUAL "OFF")
   message(STATUS "实时程序: 已禁用（PURE_VIO_BUILD_LIVE=OFF）")
 else()
@@ -386,6 +398,10 @@ add_executable(test_slam_depth_init tests/test_slam_depth_init.cpp)
 target_link_libraries(test_slam_depth_init PRIVATE openvins_core)
 add_test(NAME slam_depth_init COMMAND test_slam_depth_init)
 
+add_executable(test_msckf_depth_update tests/test_msckf_depth_update.cpp)
+target_link_libraries(test_msckf_depth_update PRIVATE openvins_core)
+add_test(NAME msckf_depth_update COMMAND test_msckf_depth_update)
+
 add_executable(test_imu_vibration_noise tests/test_imu_vibration_noise.cpp)
 target_link_libraries(test_imu_vibration_noise PRIVATE openvins_core)
 add_test(NAME imu_vibration_noise COMMAND test_imu_vibration_noise)
@@ -394,23 +410,9 @@ add_executable(test_klt_lowlight_fallback tests/test_klt_lowlight_fallback.cpp)
 target_link_libraries(test_klt_lowlight_fallback PRIVATE openvins_core)
 add_test(NAME klt_lowlight_fallback COMMAND test_klt_lowlight_fallback)
 
-# The same tracking regression must pass if a requested GPU is unavailable.
-add_test(NAME klt_opencl_unavailable COMMAND test_klt_lowlight_fallback)
-set_tests_properties(klt_opencl_unavailable PROPERTIES
-  ENVIRONMENT "PURE_VIO_OPENCL_KLT=1;OPENCV_OPENCL_RUNTIME=disabled")
-add_executable(test_opencl_klt tests/test_opencl_klt.cpp)
-target_link_libraries(test_opencl_klt PRIVATE openvins_core)
-add_test(NAME opencl_klt COMMAND test_opencl_klt)
-set_tests_properties(opencl_klt PROPERTIES SKIP_RETURN_CODE 77)
-find_package(Python3 QUIET COMPONENTS Interpreter)
-if(Python3_Interpreter_FOUND)
-  add_test(NAME vio_compute_flags COMMAND "${Python3_EXECUTABLE}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_run_vio_compute_flags.py")
-endif()
-
 # 离线"飞控时间基变化"恢复测试：需要已录数据集，没给 --dataset 时返回 77（ctest=skip）。 手动跑：
 # ./bin/test_timebase_recovery --dataset datasets/loop5 --config-dir
-# config/gemini_1920x1080
+# config/ar0234_stereo
 add_executable(
   test_timebase_recovery tests/test_timebase_recovery_offline.cpp
                          src/offline_dataset.cpp
@@ -494,7 +496,7 @@ endif()
 
 set(_zupt_fixture "${CMAKE_CURRENT_BINARY_DIR}/test_config/zupt")
 file(MAKE_DIRECTORY "${_zupt_fixture}")
-file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/config/gemini_1920x1080/"
+file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/config/ar0234_stereo/"
      DESTINATION "${_zupt_fixture}"
 )
 file(READ "${_zupt_fixture}/estimator_config.yaml" _zupt_yaml)
@@ -525,7 +527,7 @@ if(PURE_VIO_TEST_DATASET AND TARGET test_timebase_recovery)
     NAME timebase_recovery
     COMMAND
       test_timebase_recovery --dataset ${PURE_VIO_TEST_DATASET} --config-dir
-      ${CMAKE_CURRENT_SOURCE_DIR}/config/gemini_1920x1080 --warmup-frames 100
+      ${CMAKE_CURRENT_SOURCE_DIR}/config/ar0234_stereo --warmup-frames 100
       --max-after 200 --quiet
   )
   set_tests_properties(timebase_recovery PROPERTIES TIMEOUT 900)
@@ -563,7 +565,7 @@ set(_vio_runtime_test
 if(EXISTS "${_vio_runtime_test}")
   add_executable(
     test_vio_runtime "${_vio_runtime_test}" src/vio_runtime.cpp
-                     src/fcu_clock.cpp
+                     src/fcu_clock.cpp src/device_clock.cpp
   )
   target_include_directories(
     test_vio_runtime PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src

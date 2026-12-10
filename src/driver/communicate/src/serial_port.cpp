@@ -49,7 +49,7 @@ bool SerialPort::open(const std::string& device, int baud) { //打开串口
         case 921600:
             speed = B921600;
             break;
-        case 1500000:
+        case 1500000:  // 24MHz/16 = 1.5Mbps、分频 N=1、误差 0
             speed = B1500000;
             break;
         default:

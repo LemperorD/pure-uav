@@ -64,9 +64,10 @@ VIO 发布门控、计数和状态日志移到 `runtime/vio_pose_publisher.cpp`�
 再关闭 VIO 与串口。用户 Ctrl-C 按停止流程退出；`main` 同时回收自己启动的相机服务，不关闭外部服务。
 
 `main` 与 `vio_live` 是替代入口，不可同时占用同一飞控串口。
-相机默认 1920×1080@30，必须匹配 VIO 标定；采集、曝光和增益在 `config/camera.yaml` 中设置。
+生产相机默认 1920×1080@30，必须匹配 VIO 标定；采集、曝光和增益在 `config/camera.yaml` 中设置。
 `main` 通过 `config/vio.yaml` 决定是否使用深度，当前启用深度初始化。
-完整协议、尺寸/深度校验和时间戳约定见 [camera-ipc.md](camera-ipc.md)。
+`config/camera-uvc.yaml` 是新增 UVC 相机的纯采集配置，仅验证图像通道；完成新标定并更新 `vio.yaml` 前，
+不要用它启动 `main` 或 `vio_live`。完整协议、尺寸/深度校验和时间戳约定见 [camera-ipc.md](camera-ipc.md)。
 
 ## VIO 配置
 

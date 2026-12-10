@@ -29,6 +29,7 @@ target_include_directories(
           ${CMAKE_SOURCE_DIR}/src/guidance/flight
           ${CMAKE_SOURCE_DIR}/src/guidance/guidance_libs/include
           ${CMAKE_SOURCE_DIR}/src/common/common_libs/include
+          ${CMAKE_SOURCE_DIR}/src/vio/estimator/include
           ${OpenCV_INCLUDE_DIRS}
 )
 target_compile_definitions(det_tooling PRIVATE PURE_DETECTION_BACKEND_CPU=1)

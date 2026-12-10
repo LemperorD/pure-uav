@@ -1,35 +1,51 @@
-# 相机服务、在线 VIO 和制导共用。默认使用 640x480；分辨率须匹配所选标定。
+# 相机服务、在线 VIO 和检测共用默认配置（intel 分支）：
+# Intel RealSense D435i 双目红外（IR1/IR2 全局快门）+ RGB 彩色 + 内置 BMI085 IMU。
+# 原 AR0234 配置保留在 config/camera-ar0234.yaml。
 camera:
-  width: 640
+  backend: realsense
+  # 留空自动打开首个 RealSense 设备；多相机时可填序列号（如 "244222071697"）。
+  serial_number: ""
+  # ir_stereo: 双目红外（VIO 用）+ 可选 RGB（按 color_max_hz 限频）+ 可选深度 + 内置 IMU
+  # ir_left:   单目红外左目；color: 单目 RGB 彩色
+  output: ir_stereo
+  # USB 3.2 甜点档：848x480@30 全视场（HFOV 89.74°，fx=425.90 px），RGB 原生支持同分辨率。
+  # 若临时接 USB 2.1 线，可回退到 640x480@30 并同步更新标定。
+  width: 848
   height: 480
   fps: 30
-  use_depth: true
-  # 彩色标定由该目录的 estimator_config.yaml → relative_config_imucam 指定。
-  # 如需 1920x1080，请使用 config/camera_1920x1080.yaml。
-  vio_config_dir: src/vio/config/gemini_640x480
-  aggregate_mode: 0
-  auto_exposure: false
-  exposure: 100
-  gain: 30
-  white_balance: 4600
-  warmup_frames: 15
-  auto_tune_exposure: true
-  retune_interval_s: 2.0  # 运行中曝光/增益调整的最短间隔（秒）
-  tune_expected_rate_dps: 100
-  tune_blur_budget_px: 3.0
-  tune_max_exposure_ms: 15.0
-  tune_max_gain: 64
-  tune_allow_dark: false
+  # VIO 标定配置目录（由实机 D435i 848x480 工厂标定导出）。
+  vio_config_dir: src/vio/config/realsense_d435i
+  # 独立 RGB 彩色标定（D435i 的双目红外与 RGB 不是同一镜头；供制导反投影与 RGB-D 测距共用，保证与 camera_server 严格一致）。
+  range_color_calibration_path: src/vio/config/realsense_d435i/color_calibration.yaml
+  # 双目红外 VIO 靠视差不依赖深度图；需要 RGB-D 测距时可改为 true。
+  use_depth: false
+  # 红外散斑投射器：双目红外 VIO 必须关闭（false），防止散斑干扰特征点跟踪。
+  emitter_enabled: false
+  # 独立 RGB 帧率：0 表示按 color_max_hz 自动选不低于目标限频的最小档位（如 15 Hz）。
+  color_fps: 0
+  # 内置 BMI085 IMU（400 Hz 陀螺/加计线性插值同步写入 V3 共享内存通道）。
+  enable_imu: true
+  gyro_fps: 400
+  accel_fps: 400
+  # 开启 librealsense2 全局时钟域，保证 IR/RGB/Depth/IMU 共享同一微秒时基。
+  global_time_enabled: true
+  # 自动曝光并限制曝光/增益上限（8.5 ms / 160）：
+  # 兼顾室内暗光纹理亮度，同时避免无上限 AE 拉到 33 ms 造成严重运动模糊与曝光中点漂移。
+  auto_exposure: true
+  auto_exposure_limit_us: 8500
+  auto_gain_limit: 160
+  warmup_frames: 5
 
-# 两条独立的 POSIX 共享内存通道。VIO 为 gray+depth，检测为 depth+MJPG 且限频。
 channels:
   vio_name: /pure_uav_camera_vio
   color_name: /pure_uav_camera_color
-  slots: 3
-  vio_slot_bytes: 8388608    # 8 MiB：为 640x480 和 1920x1080 配置保留统一容量
-  color_slot_bytes: 8388608  # 8 MiB：原生深度 + 单帧 MJPG
+  slots: 6
+  vio_slot_bytes: 2097152
+  # 848x480 BGR (1.22 MB) + 可选 848x480 Z16 深度 (0.81 MB) ≈ 2.04 MB，预留 3 MB 槽位。
+  color_slot_bytes: 3145728
+  # 10 Hz RGB 供目标检测；纯 VIO 不需要 RGB 时可设为 0（不打开 RGB 传感器，更省带宽与 CPU）。
   color_max_hz: 10
-  ready_timeout_ms: 15000
+  ready_timeout_ms: 5000
 
 runtime:
   status_period_s: 1.0

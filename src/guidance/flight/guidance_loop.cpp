@@ -195,7 +195,9 @@ bool pixel_to_world_los(const GuidanceCameraModel& cam, const GuidanceTargetSamp
     }
 
     Vec3 d_cam;
-    if (!cam.ray(t.u_px, t.v_px, d_cam)) return false;
+    if (!cam.ray(t.u_px, t.v_px, d_cam)) {
+        return false;
+    }
     const Vec3 d_body = mat3_mul(cam.R_body_cam, d_cam);
     const Vec3 d_world = quat_rotate_vec(q_frd_world, d_body);
 

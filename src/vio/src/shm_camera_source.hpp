@@ -29,6 +29,7 @@ class ShmCameraSource final : public VioFrameSource {
     VioDepthInfo depthInfo() const override;
     camera::StreamMeta streamMeta() const;
     void discardBefore(int64_t host_ns) override;
+    bool cameraImu() const override;
     bool running() const;
     uint64_t dropped() const;
     int64_t lastFrameHostNs() const;

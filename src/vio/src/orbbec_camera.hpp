@@ -93,26 +93,8 @@ class OrbbecCamera {
     /// depth_mm：原生深度相机坐标系的深度图（CV_16UC1，单位毫米）。没开深度流时是空 Mat。
     using FrameCallback = std::function<void(const cv::Mat& gray, const cv::Mat& depth_mm, int64_t host_ns, int64_t device_us, int64_t depth_device_us)>;
 
-    // 完整帧集：一次采集同时交付灰度、深度与**相机原始编码字节**。
-    // CameraFrames 只在回调期间有效：color_encoded 零拷贝包裹 SDK 帧缓冲，
-    // 需要留存时必须自行 clone（共享内存发布是在回调内同步 memcpy，无需 clone）。
-    // device_us  = SDK timeStampUs()，时基不同，只能当相对量；
-    // sys_us     = SDK systemTimeStampUs()，主机时基（旧 FrameCallback 第 4 参数语义）；
-    // host_ns    = CLOCK_MONOTONIC，跨进程可比。
-    struct CameraFrames {
-        cv::Mat gray;           // CV_8UC1
-        cv::Mat depth_mm;       // CV_16UC1，无深度流时为空
-        cv::Mat color_encoded;  // CV_8UC1，MJPG / RGB / YUYV 原始字节
-        ColorEncoding encoding = ColorEncoding::jpeg;
-        int width = 0;
-        int height = 0;
-        uint64_t seq = 0;  // 从 1 起单调递增，两个共享内存通道共用同一编号
-        int64_t host_ns = 0;
-        int64_t device_us = 0;
-        int64_t sys_us = 0;
-        int64_t depth_device_us = 0;
-        bool has_depth = false;
-    };
+    // 保留旧类型名；字段与生命周期由后端无关的 pure_uav::CameraFrames 定义。
+    using CameraFrames = pure_uav::CameraFrames;
     using FramesCallback = std::function<void(const CameraFrames&)>;
 
     OrbbecCamera();

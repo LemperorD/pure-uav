@@ -5,6 +5,9 @@
 #include <mutex>
 #include <opencv2/core.hpp>
 #include <string>
+#include <vector>
+
+#include "color_frame.hpp"
 
 #include "pure_uav/vio_estimator.hpp"
 
@@ -12,12 +15,14 @@ namespace pure_uav {
 
 struct VioFrame {
     cv::Mat gray;
-    cv::Mat gray_right;  // 双目右目；单目时为空
+    cv::Mat gray_right;  // 双目右目；相机只出单目时为空
+    std::vector<CameraImuSample> imu;  // 相机内置 IMU（V3 通道携带）；空表示走外部 IMU 源
     cv::Mat depth_mm;
     int64_t host_ns = 0;
     int64_t device_us = 0;
     int64_t depth_device_us = 0;
     int64_t system_us = 0;  // SDK systemTimeStampUs，供 vio_live 保持既有相机平滑时基
+    int64_t exposure_mid_us = 0;  // 曝光中点（相机内置 IMU 的硬件时钟）
 };
 
 // Depth is in the native depth camera coordinates, not aligned RGB coordinates.
@@ -37,6 +42,10 @@ class VioFrameSource {
         return {};
     }
     virtual void discardBefore(int64_t /*host_ns*/) {
+    }
+    // 相机自带 IMU（随帧携带）时返回 true：估计器输入改用它，飞控 IMU 只用于时基与解锁状态。
+    virtual bool cameraImu() const {
+        return false;
     }
 };
 
