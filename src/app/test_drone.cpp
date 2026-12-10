@@ -133,11 +133,6 @@ struct TestDroneConfig {
     int system_time_max_age_ms = 2000;
     // 【2026-12-11】EKF 收敛标志（ESTIMATOR_STATUS）最大允许年龄。超过即视为没有可信的位置结论。
     int estimator_max_age_ms = 1000;
-    // 是否把"PX4 有全局位置"作为起飞前置条件。默认 true：
-    // 没有全局位置时，PX4 的 failsafe_flags.global_position_invalid 会让解锁必然被拒
-    // （仿真已实测：无 GPS/原点时 Arming denied: Resolve system health failures first）。
-    // 若某版飞控确实允许无全局位置解锁，可设 false 关掉这一条。
-    bool require_global_position = true;
 
     int ack_timeout_ms = 2000;
     int arm_timeout_s = 5;
@@ -212,19 +207,6 @@ bool readDouble(const YAML::Node& node, const char* key, double& out, std::strin
         out = node[key].as<double>();
     } catch (const YAML::Exception&) {
         error = std::string("键 ") + key + " 不是数字";
-        return false;
-    }
-    return true;
-}
-
-bool readBool(const YAML::Node& node, const char* key, bool& out, std::string& error) {
-    if (!node || !node[key]) {
-        return true;
-    }
-    try {
-        out = node[key].as<bool>();
-    } catch (const YAML::Exception&) {
-        error = std::string("键 ") + key + " 不是布尔值（true/false）";
         return false;
     }
     return true;
@@ -352,11 +334,11 @@ bool loadConfig(const std::string& path, TestDroneConfig& cfg, std::string& erro
     }
 
     const YAML::Node link = root["link"];
-    if (!checkKeys(link, {"timeout_s", "heartbeat_max_age_ms", "attitude_max_age_ms", "local_position_max_age_ms", "system_time_max_age_ms", "estimator_max_age_ms", "require_global_position"}, "link", error)) {
+    if (!checkKeys(link, {"timeout_s", "heartbeat_max_age_ms", "attitude_max_age_ms", "local_position_max_age_ms", "system_time_max_age_ms", "estimator_max_age_ms"}, "link", error)) {
         return false;
     }
     if (!readInt(link, "timeout_s", cfg.link_timeout_s, error) || !readInt(link, "heartbeat_max_age_ms", cfg.heartbeat_max_age_ms, error) || !readInt(link, "attitude_max_age_ms", cfg.attitude_max_age_ms, error) || !readInt(link, "local_position_max_age_ms", cfg.local_position_max_age_ms, error) ||
-        !readInt(link, "system_time_max_age_ms", cfg.system_time_max_age_ms, error) || !readInt(link, "estimator_max_age_ms", cfg.estimator_max_age_ms, error) || !readBool(link, "require_global_position", cfg.require_global_position, error)) {
+        !readInt(link, "system_time_max_age_ms", cfg.system_time_max_age_ms, error) || !readInt(link, "estimator_max_age_ms", cfg.estimator_max_age_ms, error)) {
         return false;
     }
 
@@ -682,9 +664,17 @@ bool runPreflight(TestContext& ctx) {
     GlobalPosition global_pos;
     const bool global_ok = ctx.comm.getGlobalPosition(global_pos, ctx.cfg.estimator_max_age_ms);
     const bool global_valid = global_ok && global_pos.valid();
-    const bool position_valid = estimator_converged && (!ctx.cfg.require_global_position || global_valid);
 
+    // 全局位置只在"当前模式需要它"时才是硬条件——这是照着 PX4 自己的模式要求表来的
+    // （ModeUtil/mode_requirements.cpp，多旋翼）：AUTO_MISSION / AUTO_LOITER / AUTO_RTL
+    // 挂 mode_req_global_position；POSCTL / ALTCTL / OFFBOARD 不挂，POSCTL 只要求
+    // "遥控在线 + 局部位置"。
+    // 为什么不能一律要求：真机室内 VIO-only 时，带遥控在 POSCTL 下手动解锁是合法的，
+    // 硬要求 GLOBAL_POSITION_INT 会把这种正常流程挡在门外。
     const std::uint32_t mode = ctx.comm.getCustomMode();
+    const bool mode_requires_global = mode == px4_mode::AUTO_MISSION || mode == px4_mode::AUTO_LOITER || mode == px4_mode::AUTO_RTL;
+    const bool position_valid = estimator_converged && (!mode_requires_global || global_valid);
+
     const bool mode_safe = mode != 0 && mode != px4_mode::OFFBOARD && mode != px4_mode::AUTO_TAKEOFF && mode != px4_mode::AUTO_LAND && mode != px4_mode::AUTO_MISSION && mode != px4_mode::AUTO_RTL;
 
     PreflightChecks checks{};
@@ -715,15 +705,20 @@ bool runPreflight(TestContext& ctx) {
             if ((estimator.flags & kEstimatorAttitude) == 0) reason += " 缺 attitude";
             if ((estimator.flags & kEstimatorPosHorizAbs) == 0) reason += " 缺 pos_horiz_abs";
             if ((estimator.flags & kEstimatorPosVertAbs) == 0) reason += " 缺 pos_vert_abs";
-        } else if (!global_ok) {
-            reason = "GLOBAL_POSITION_INT 未收到: PX4 没有全局位置，解锁必被 failsafe 拒（globalPositionAgeMs=" + std::to_string(ctx.comm.globalPositionAgeMs()) + "）";
-        } else {
-            reason = "全球位置为 0: lat=" + std::to_string(global_pos.lat) + " lon=" + std::to_string(global_pos.lon);
+        } else if (mode_requires_global && !global_ok) {
+            reason = "当前模式需要全局位置，但 GLOBAL_POSITION_INT 未收到（PX4 会拒解锁；或先用 MAV_CMD_SET_GPS_GLOBAL_ORIGIN 设原点）";
+        } else if (mode_requires_global && !global_valid) {
+            reason = "当前模式需要全局位置，但 lat/lon 为 0: lat=" + std::to_string(global_pos.lat) + " lon=" + std::to_string(global_pos.lon);
         }
         setCheck(checks, 17, "position_valid", position_valid, reason);
     }
 
     const bool pass = std::all_of(checks.begin(), checks.end(), [](const CheckItem& item) { return item.ok == 1; });
+    if (estimator_converged && !global_valid && !mode_requires_global) {
+        // 不拦，但要提示：这种组合在真机上有遥控 + COM_ARM_WO_GPS=1 才能解锁，
+        // 仿真里没有遥控，POSCTL 会因缺"手动控制"被 PX4 拒。
+        ctx.log.warn(Phase::kPreflight, "PX4 无全局位置，当前模式不要求；解锁还需遥控在线且 COM_ARM_WO_GPS=1");
+    }
     for (const auto& item : checks) {
         if (item.ok == 0) {
             ctx.log.error(Phase::kPreflight, std::string(item.name) + ": " + item.reason);
@@ -758,9 +753,11 @@ bool captureGroundReference(TestContext& ctx) {
             ctx.log.error(Phase::kGroundReference, "拒绝锁定地面参考: EKF 未收敛 flags=" + std::to_string(estimator.flags) + "（要求 " + std::to_string(static_cast<int>(kRequired)) + "）");
             return false;
         }
+        const std::uint32_t mode = ctx.comm.getCustomMode();
+        const bool mode_requires_global = mode == px4_mode::AUTO_MISSION || mode == px4_mode::AUTO_LOITER || mode == px4_mode::AUTO_RTL;
         GlobalPosition global_pos;
-        if (ctx.cfg.require_global_position && !(ctx.comm.getGlobalPosition(global_pos, ctx.cfg.estimator_max_age_ms) && global_pos.valid())) {
-            ctx.log.error(Phase::kGroundReference, "拒绝锁定地面参考: PX4 无全局位置（解锁也会被拒）");
+        if (mode_requires_global && !(ctx.comm.getGlobalPosition(global_pos, ctx.cfg.estimator_max_age_ms) && global_pos.valid())) {
+            ctx.log.error(Phase::kGroundReference, "拒绝锁定地面参考: 当前模式需要全局位置，而 PX4 没有（这种状态下解锁也会被拒）");
             return false;
         }
     }

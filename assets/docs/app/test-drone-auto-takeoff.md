@@ -263,12 +263,24 @@ cd ~/test_drone_run
 | 15 | `local_position_finite` | 位置/速度有限 |
 | 16 | `vertical_speed_small` | `|vz| ≤ 0.2 m/s` |
 | 17 | `reconnect_stable` | 重连计数未变 |
-| 18 | `position_valid` | EKF `ESTIMATOR_STATUS.flags` 含 attitude/pos_horiz_abs/pos_vert_abs，且（`link.require_global_position: true` 时）收得到 `GLOBAL_POSITION_INT` 且 lat/lon 非零 |
+| 18 | `position_valid` | EKF `ESTIMATOR_STATUS.flags` 含 attitude/pos_horiz_abs/pos_vert_abs；若当前模式是 AUTO_MISSION / AUTO_LOITER / AUTO_RTL，还要求 `GLOBAL_POSITION_INT` 已收到且 lat/lon 非零 |
 
-第 18 项是**位置可信度**判据，专门补一个坑：`LOCAL_POSITION_NED` 只给数值、不给你"这数可不可信"。EKF 只融合到局部位置（VIO 在跑、但没有 GPS 或原点）时，位置消息照样 20~50 Hz 更新、数值平滑、方差极小，前 17 项全能过，最后被 PX4 用一句 `Arming denied: Resolve system health failures first` 拒掉。加了这一项之后，报错点前移到本程序日志：
+第 18 项是**位置可信度**判据，专门补一个坑：`LOCAL_POSITION_NED` 只给数值、不给你"这数可不可信"。EKF 只融合到局部位置（VIO 在跑、但没有 GPS 或原点）时，位置消息照样 20~50 Hz 更新、数值平滑、方差极小，前 17 项全能过，最后被 PX4 用一句 `Arming denied: Resolve system health failures first` 拒掉。
+
+**全局位置为什么是"按模式要求"，而不是一律要求**（照抄 PX4 `ModeUtil/mode_requirements.cpp`，多旋翼）：
+
+| 模式 | `mode_req_global_position` | 说明 |
+| --- | --- | --- |
+| AUTO_MISSION / AUTO_LOITER / AUTO_RTL | 需要 | `failsafe_flags.global_position_invalid` 为真时，`modeCheck` 直接判解锁失败 |
+| POSCTL / POSITION_SLOW | 不需要（多旋翼） | 只要求遥控在线 + 局部位置；室内 VIO-only 带遥控可正常解锁 |
+
+另外 `systemCheck` 里那条 "Global position required"（`Preflight Fail: Global position required`）可以被 `COM_ARM_WO_GPS=1` 绕过，但 `modeCheck` 那条**不受这个参数影响**。所以：
+
+- 室内 VIO-only、有遥控、在 **POSCTL** 解锁：`COM_ARM_WO_GPS=1` 即可，本项不拦；
+- 在 **AUTO_LOITER** 里解锁（仿真没有遥控时 PX4 会自动进这个模式）：必须有全局位置（GPS 融合或 `MAV_CMD_SET_GPS_GLOBAL_ORIGIN` 设原点），本项拦下并点名原因。
 
 ```text
-[PREFLIGHT][ERROR] position_valid: GLOBAL_POSITION_INT 未收到: PX4 没有全局位置，解锁必被 failsafe 拒（globalPositionAgeMs=-1）
+[PREFLIGHT][ERROR] position_valid: 当前模式需要全局位置，但 GLOBAL_POSITION_INT 未收到（PX4 会拒解锁；或先用 MAV_CMD_SET_GPS_GLOBAL_ORIGIN 设原点）
 [PREFLIGHT][ERROR] 自检失败，禁止解锁
 ```
 
@@ -337,8 +349,9 @@ cd ~/test_drone_run
 | `not_armed: isArmed=1` | 手动先解锁了 | 上锁后重跑 |
 | `mode_safe: mode=OFFBOARD` | 遥控器切到 OFFBOARD | 拨回 POSCTL |
 | `local_position_fresh: ...` | VIO 没喂 / `EKF2_EV_CTRL` 没开 | 查 VIO 与参数 |
-| `position_valid: GLOBAL_POSITION_INT 未收到` | EKF 只有局部位置，没有全局位置（无 GPS、也没设原点）；PX4 会以 `global_position_invalid` 拒绝解锁 | 开 GPS 融合，或用 `MAV_CMD_SET_GPS_GLOBAL_ORIGIN` 设原点；确认可用后也可 `require_global_position: false` 关掉该项 |
+| `position_valid: 当前模式需要全局位置...` | EKF 只有局部位置、没有全局位置，而当前模式是 AUTO_MISSION/AUTO_LOITER/AUTO_RTL | 开 GPS 融合，或用 `MAV_CMD_SET_GPS_GLOBAL_ORIGIN` 设原点；室内 VIO-only 请带遥控在 POSCTL 下解锁 |
 | `position_valid: EKF flags=... 缺 pos_horiz_abs` | EKF 水平位置未收敛（VIO 刚起 / 丢帧） | 等 VIO 收敛或检查视觉链路 |
+| `解锁被拒绝` 但预检全过 | 模式不要求全局位置，但 `COM_ARM_WO_GPS=0`，或当前模式要求遥控而仿真没有 RC | 设 `COM_ARM_WO_GPS=1`；接遥控器 |
 | `battery_level_ok: remaining=0% < 30%` | 电池未校准或电量低 | QGC 校准 / 换电池 |
 | `解锁被拒绝: result=... text=...` | EKF 未 ready、无 GPS 未放行、电池告警 | 看 QGC STATUSTEXT |
 | `切换 AUTO_TAKEOFF 被拒绝` | 固件对 AUTO_TAKEOFF 处理不同 | 改用 `--self-takeoff` |
@@ -353,4 +366,4 @@ cd ~/test_drone_run
 | 日期 | 变更 |
 | --- | --- |
 | 2026-12-11 | 新增 `takeoff.climb_max_mps`（0.4）与 `takeoff.climb_accel_mps2`（0.4）；`selfTakeoff` 改为加速度受限的速度斜坡，垂速不再阶跃；`CLIMB` 日志打印 `cmd` 与限幅 |
-| 2026-12-11 | 新增预检第 18 项 `position_valid`（EKF 收敛标志 + 全局位置）与 `link.require_global_position`；`captureGroundReference` 入口复用同一判据，位置不可信时拒绝锁定 `ground_z` |
+| 2026-12-11 | 新增预检第 18 项 `position_valid`（EKF 收敛标志 + 按模式要求的全局位置）；`captureGroundReference` 入口复用同一判据，位置不可信时拒绝锁定 `ground_z` |
