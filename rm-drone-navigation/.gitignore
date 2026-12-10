@@ -1,0 +1,12 @@
+/build*/
+/rmuc2025-depth.csv
+/logs/
+/CMakeFiles/
+/CMakeCache.txt
+/cmake_install.cmake
+/compile_commands.json
+/Makefile
+*.o
+*.a
+*.so
+__pycache__/
