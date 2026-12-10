@@ -1,0 +1,343 @@
+# test_drone 自动起飞：真机全流程
+
+> 代码：`src/app/test_drone.cpp`（目标 `test_drone`，产物 `bin/test_drone`）
+> 配置：`config/test_drone.yaml`（流程参数）+ `config/driver.yaml`（串口链路）
+> 除特别说明，命令均从**仓库根目录**执行。
+
+`test_drone` 是一个独立的 MAVLink 串口客户端：**自检 → 地面参考 → 解锁 → 起飞 → OFFBOARD 悬停 → 降落 → 上锁**。
+它不跑 VIO、不跑检测、不参与制导，只负责验证"飞控链路 + 起飞降落流程"这条最小闭环。
+
+---
+
+## 1 控制权三段交接
+
+上位机对飞机的控制分三层，`test_drone` 三层都用，用在不同阶段：
+
+| 层 | 手段 | 谁在闭环 | 用在哪 |
+| --- | --- | --- | --- |
+| 指令层 | `COMMAND_LONG`：arm / takeoff / land / set_mode | 无（一次性动作） | 解锁、发起飞、发降落 |
+| 模式层 | `SET_MODE`：AUTO_TAKEOFF / AUTO_LAND | **PX4** | 起飞爬升、自动降落 |
+| 流层 | 20 Hz setpoint（`SET_POSITION_TARGET_LOCAL_NED`） | **上位机** | 悬停、自起飞爬升 |
+
+所以"只有 OFFBOARD 才是上位机控制"只对**流层**成立；起飞那一段上位机是"下命令"，PX4 负责把飞机稳稳拉起来。
+
+### 1.1 为什么不在 OFFBOARD / Stabilized 里启动
+
+**不在 OFFBOARD 启动：**
+
+1. OFFBOARD 是"必须持续喂 setpoint"的模式。PX4 一旦发现断流超过 `COM_OF_LOSS_T` 就 failsafe，而程序从启动到真正推流之间还有 `WAIT_LINK`（≤10 s）+ `PREFLIGHT` + `GROUND_REF`（20×50 ms），这段空窗期飞机无人接管。
+2. 预检的 `not_armed` + `mode_safe` 两项，本质是确认"启动瞬间没有任何一方在控制飞机"。若启动时已在 OFFBOARD，说明还有另一路在发流，两个主人会打架。
+3. PX4 在 OFFBOARD 下解锁要求 setpoint 流已活跃；程序顺序是「arm（POSCTL）→ 切 AUTO_TAKEOFF → 到点 → 切 OFFBOARD」，每步都等 ACK + 等模式真正生效。
+4. 失败路径要安全：预检不过会走 `safeAbort`，此时若停在 OFFBOARD 且没人发流，飞机就悬在一个随时 failsafe 的状态。
+
+**不是 Stabilized：**
+
+- Stabilized 不需要位置估计，松杆只保姿态，飞机照样会漂；POSCTL 松杆是定点，预检那 2~3 s 飞机被钉在原地。
+- 能进 POSCTL 说明位置估计有效，等于免费做了一次 VIO→EKF 链路自检。
+- 人工接管最省事：拨过去松杆就停住。
+
+一句话：**POSCTL 人托管、AUTO_TAKEOFF 由 PX4 托管爬升、OFFBOARD 由程序托管闭环**，三段交接，任何时刻都有明确的主人。
+
+---
+
+## 2 链路与串口
+
+### 2.1 串口是独占的
+
+通信层只有串口（`serial_port.cpp` 用 `::open`），UDP 仅用于下视测距。同一个 `/dev/tty*` 不能同时被两个进程打开，所以 VIO 和 `test_drone` 必须分开：
+
+| 用途 | 设备 | PX4 侧 |
+| --- | --- | --- |
+| VIO 位姿（`vio_live` 或 `main`） | `/dev/ttyS2`（TELEM2） | `MAV_1_CONFIG=TELEM2`、`MAV_1_MODE=Onboard`、`MAV_1_BAUD=1500000` |
+| `test_drone` | `/dev/ttyS4`（TELEM3） | `MAV_2_CONFIG=TELEM3`、`MAV_2_MODE=Onboard`、`MAV_2_BAUD=1500000` |
+
+### 2.2 配置查找规则
+
+`findConfigFile()`：**先查当前工作目录，再从可执行文件往上找 6 层**。
+因此给 `test_drone` 单独准备一个运行目录，比改仓库里的 `config/driver.yaml` 更干净：
+
+```bash
+mkdir -p ~/test_drone_run/config
+cp ~/pure-uav/config/driver.yaml ~/test_drone_run/config/driver.yaml
+sed -i 's#/dev/ttyS2#/dev/ttyS4#' ~/test_drone_run/config/driver.yaml
+```
+
+之后 `cd ~/test_drone_run` 再运行，就会用这份 `driver.yaml`；日志也会落在该目录的 `Log/`。
+
+---
+
+## 3 飞控前置
+
+室内无 GPS，起飞的三件前提是：**有本地位姿、允许无 GPS 解锁、offboard 丢流有兜底**。
+
+| 参数 | 建议值 | 说明 |
+| --- | --- | --- |
+| `EKF2_EV_CTRL` | 水平位置 + 垂直位置（有偏航源一并开） | 外部视觉进 EKF |
+| `EKF2_HGT_REF` | `Vision`（或用下视激光则 `Range`） | 高度源 |
+| `COM_ARM_WO_GPS` | `1` | 无 GPS 允许解锁 |
+| `COM_OF_LOSS_T` | `1~2 s` | OFFBOARD 丢流多久 failsafe |
+| `COM_OBL_RC_ACT` | `Land` | failsafe 动作 |
+| `COM_RC_IN_MODE` | 按是否接遥控器设 | 无 RC 时需放行 |
+| `BAT1_N_CELLS` | 按电池 | 否则电量/电压自检不过 |
+| `MPC_TKO_SPEED` | `0.4` | 见 §6，仅影响默认起飞路径 |
+| `MPC_ACC_UP_MAX` | `0.4` | 同上 |
+
+> 参数名以所用 PX4 版本为准；改完建议重启飞控再飞。
+
+---
+
+## 4 编译
+
+```bash
+cd ~/pure-uav
+./scripts/autoBuild.sh          # 或 cmake -S . -B build-wsl -DCMAKE_BUILD_TYPE=Release && cmake --build build-wsl -j8
+ls -l bin/test_drone
+./bin/test_drone --help
+```
+
+`--help` 能打出来即说明二进制正常。
+
+---
+
+## 5 配置
+
+`config/test_drone.yaml` 当前含义：
+
+| 段 | 键 | 含义 |
+| --- | --- | --- |
+| `test_drone` | `takeoff_altitude_m` | 起飞目标高度（相对起飞点），范围 `[0.3, 3.0]` |
+| | `hover_s` | OFFBOARD 悬停时长，范围 `[1, 60]` |
+| `link` | `timeout_s` | 等心跳超时 |
+| | `heartbeat/attitude/local_position/system_time_max_age_ms` | 各类消息新鲜度 |
+| `command` | `ack_timeout_ms` / `arm_timeout_s` / `mode_timeout_s` | 指令与模式切换超时 |
+| `preflight` | `min_battery_percent` / `max_tilt_deg` / `max_vertical_speed_mps` | 自检门限 |
+| `takeoff` | `timeout_s` / `height_tolerance_m` / `height_stable_s` | 爬升到位判据 |
+| | **`climb_max_mps`** | **自起飞垂速上限**（默认 0.4） |
+| | **`climb_accel_mps2`** | **自起飞加速度上限**（默认 0.4，程序端斜坡） |
+| `offboard` | `rate_hz` / `prestream_s` / `hover_altitude_tolerance_m` | 推流频率、预推流时长、悬停高度容差 |
+| `land` | `timeout_s` | 降落超时 |
+
+校验范围：`climb_max_mps ∈ [0.1, 1.5]`、`climb_accel_mps2 ∈ [0.1, 3.0]`；未知键会直接报错退出。
+
+---
+
+## 6 起飞速度与加速度：两条路径，两个地方
+
+| 路径 | 谁给速度 | 速度上限 | 加速度上限 |
+| --- | --- | --- | --- |
+| 默认 `NAV_TAKEOFF` | PX4 位置环 | `MPC_TKO_SPEED`（再受 `MPC_Z_VEL_MAX_UP` 约束） | `MPC_ACC_UP_MAX` |
+| `--self-takeoff` | 程序以 20 Hz 发速度 setpoint | `takeoff.climb_max_mps` | `takeoff.climb_accel_mps2`（程序斜坡）+ PX4 `MPC_ACC_UP_MAX`（硬上限） |
+
+### 6.1 自起飞（程序闭环）
+
+`selfTakeoff()` 每个周期（`kMainLoopPeriodMs = 50 ms`）算一次目标垂速：
+
+```text
+speed_err = |target_alt - alt|
+v_target  = clamp(speed_err * 0.8, 0.15, climb_max_mps)   # NED: 上升为负
+v_cmd    += clamp(v_target - v_cmd, -climb_accel*0.05, +climb_accel*0.05)
+```
+
+- `0.8`：误差→速度的比例（每 1 m 误差给 0.8 m/s）
+- `0.15`：最小速度，避免贴地蠕动
+- `climb_max_mps = 0.4`：**最大爬升速度 0.4 m/s**
+- `climb_accel_mps2 = 0.4`：每周期垂速变化 ≤ `0.4 × 0.05 = 0.02 m/s`，即 **0.4 m/s²**
+- 到位后目标速度归零，同样按 0.4 m/s² 斜坡收速，不会阶跃
+
+> 程序给的只是"请求"。PX4 侧 `MPC_Z_VEL_MAX_UP` / `MPC_ACC_UP_MAX` 仍是硬上限：程序要 0.4，但 `MPC_Z_VEL_MAX_UP=0.2` 时实际就是 0.2。
+
+### 6.2 默认 `NAV_TAKEOFF`（PX4 闭环）
+
+程序只发目标高度，速度曲线由 PX4 决定，必须在 QGC 里改：
+
+```text
+MPC_TKO_SPEED   = 0.4    # 起飞爬升率
+MPC_ACC_UP_MAX  = 0.4    # 垂直最大加速度
+MPC_TKO_RAMP_T  = 2.0    # 推力斜坡时间常数（可选，让起步更软）
+MPC_Z_VEL_MAX_UP         # 保持 ≥ MPC_TKO_SPEED，否则以它为准
+```
+
+⚠ 不要开大：到位判据是 `|高度误差| ≤ 0.15 m` 且 `|vz| ≤ 0.2 m/s` 保持 1 s。爬升率上到 1 m/s 会明显过冲，PX4 回拉时又冲出去，稳定窗口反复被打破，最后 30 s 超时。
+
+---
+
+## 7 上电与静置
+
+EKF 收敛不是某个模式名，而是"协方差降下来、位置不再跳"。不收敛会直接毁掉两件事：
+
+1. `GROUND_REF` 采 20 帧 × 50 ms 求 `ground_z`，标准差必须 ≤ 0.05 m，否则要么不过、要么记了个错的基准，之后所有相对高度都偏；
+2. PX4 在位置无效时不允许进 OFFBOARD。
+
+三档判据，从粗到细：
+
+| 档 | 看哪里 | 通过标志 |
+| --- | --- | --- |
+| 粗 | QGC 模式栏 | 能稳定停在 Position，不自动掉回 Manual |
+| 中 | QGC 本地位置 | 静止时数值不跳、高度不单向爬 |
+| 细 | `listener vehicle_local_position` | `eph` / `epv` < 0.1 m，`xy_valid` / `z_valid` 为 true |
+
+上电后**静置 10 s** 再启动 `test_drone`。
+
+---
+
+## 8 运行步骤
+
+### 终端 1：起 VIO
+
+```bash
+cd ~/pure-uav
+./scripts/run_vio_live.sh
+```
+
+等日志出现 `health=OK`，且 `capture_age_ms` 在几十毫秒量级，再继续。
+
+### 终端 2：跑 test_drone
+
+默认路径（PX4 自己控高）：
+
+```bash
+cd ~/test_drone_run
+~/pure-uav/bin/test_drone --config ~/pure-uav/config/test_drone.yaml 2>&1 | tee console_$(date +%H%M%S).log
+```
+
+自起飞（OFFBOARD 速度爬升，适合机库 0.59 m 平台）：
+
+```bash
+cd ~/test_drone_run
+~/pure-uav/bin/test_drone --config ~/pure-uav/config/test_drone.yaml --self-takeoff --climb-out 0.2 0
+```
+
+`--climb-out VX VY` 是爬升时叠加的水平速度（m/s），用于边爬边让开机库立柱。
+
+### 8.1 你要做的动作
+
+| 时刻 | 动作 |
+| --- | --- |
+| 启动前 | 遥控器停在 **POSCTL**，确认**未解锁**，手离摇杆 |
+| `自检通过 17/17` | 什么都不做 |
+| `已解锁` | 不要碰杆（杆量会让 PX4 抢回 POSCTL） |
+| `模式已切换: AUTO_TAKEOFF` / `OFFBOARD` | 手放模式开关上待命 |
+| `已落地` / `完成` | 可以上前收拾 |
+
+> 遥控器**不要**切 OFFBOARD，也**不要**手动解锁：预检 `mode_safe` 会把 OFFBOARD 判为不安全，`not_armed` 会把你手动解锁判为失败。
+
+---
+
+## 9 状态机与判据
+
+| 阶段 | 判据 | 超时 | 失败行为 |
+| --- | --- | --- | --- |
+| `CONFIG` | YAML 合法 | — | 退出码 2 |
+| `WAIT_LINK` | 锁到 sysid=1/compid=1 心跳 | 10 s | 退出码 1 |
+| `PREFLIGHT` | 17 项全过（见 §9.1） | — | `safeAbort`，退出码 1 |
+| `GROUND_REF` | 20 帧 z 标准差 ≤ 0.05 m | — | 中止，不解锁 |
+| `ARM` | ACK accepted 且进入 armed | 5 s | 中止 |
+| `TAKEOFF_MODE` | 切 `AUTO_TAKEOFF` 生效 | 5 s | 中止 |
+| `TAKEOFF_CMD` | `NAV_TAKEOFF` ACK accepted | 2 s | 中止 |
+| `CLIMB` | `|alt-target| ≤ 0.15 m` 且 `|vz| ≤ 0.2 m/s` 保持 1 s | 30 s | 中止 → 降落 |
+| `OFFBOARD` | 预推流 1 s，`sent>0`、`failed=0`，模式生效 | 5 s | 中止 |
+| `HOVER` | 高度偏差 ≤ 0.3 m、电量 ≥ 20%、模式不丢 | 10 s | 中止 → 降落 |
+| `LAND` | `NAV_LAND`（失败退 `AUTO_LAND`），`alt ≤ 0.10 m` 且 `|vz| ≤ 0.10 m/s` 保持 1 s | 30 s | 报错 |
+| `DISARM` | 发 disarm 且 `!isArmed`（500 ms 重试） | — | 报错 |
+
+硬上限写死在源码：起飞 ≤ 3.0 m、悬停 ≤ 60 s、OFFBOARD 10~50 Hz、各类超时 ≤ 120 s。
+
+### 9.1 预检 17 项
+
+| # | 名称 | 判据 |
+| --- | --- | --- |
+| 1 | `link_connected` | `isConnected=1` |
+| 2 | `target_locked` | 心跳锁定 sysid=1/compid=1 |
+| 3 | `autopilot_px4` | `autopilot=PX4` |
+| 4 | `heartbeat_fresh` | ≤ 3000 ms |
+| 5 | `attitude_fresh` | ≤ 200 ms |
+| 6 | `local_position_fresh` | ≤ 200 ms |
+| 7 | `system_time_fresh` | ≤ 2000 ms |
+| 8 | `not_armed` | 上电时必须未解锁 |
+| 9 | `mode_safe` | 不在 OFFBOARD / AUTO_TAKEOFF / AUTO_LAND / AUTO_MISSION / AUTO_RTL |
+| 10 | `battery_received` | 收到电池消息 |
+| 11 | `battery_voltage_valid` | 电压有限且 > 0 |
+| 12 | `battery_level_ok` | 电量 ≥ 30% |
+| 13 | `attitude_finite` | 无 NaN/Inf，四元数模长 ±1e-3 |
+| 14 | `attitude_level` | `|roll|`、`|pitch|` ≤ 10° |
+| 15 | `local_position_finite` | 位置/速度有限 |
+| 16 | `vertical_speed_small` | `|vz| ≤ 0.2 m/s` |
+| 17 | `reconnect_stable` | 重连计数未变 |
+
+---
+
+## 10 日志
+
+格式：`[时:分:秒.毫秒][阶段][级别] 内容`，同时打屏并写入**当前工作目录**的 `Log/test_drone_YYYYMMDD_HHMMSS.log`。
+
+正常一轮：
+
+```text
+[..][CONFIG][INFO]       配置加载成功: .../config/test_drone.yaml
+[..][WAIT_LINK][INFO]    ...
+[..][PREFLIGHT][INFO]    自检通过 17/17
+[..][GROUND_REF][INFO]   ...
+[..][ARM][INFO]          已解锁: mode=POSCTL
+[..][TAKEOFF_MODE][INFO] 爬升由 PX4 闭环执行: 要 0.4 m/s 需在 QGC 设 MPC_TKO_SPEED=0.4、MPC_ACC_UP_MAX=0.4
+[..][TAKEOFF_MODE][INFO] 模式已切换: AUTO_TAKEOFF
+[..][TAKEOFF_CMD][INFO]  起飞命令已接受: target=0.40m
+[..][CLIMB][INFO]        ...
+[..][OFFBOARD][INFO]     模式已切换: OFFBOARD
+[..][HOVER][INFO]        alt=0.40m vz=0.01m/s mode=OFFBOARD
+[..][HOVER][INFO]        OFFBOARD 悬停完成: 10s
+[..][LAND][INFO]         已落地: alt=0.03m
+[..][DONE][INFO]         test_drone 完成
+```
+
+自起飞时 `CLIMB` 行会多打印限幅：
+
+```text
+[..][CLIMB][INFO] 自起飞 alt=0.22m vz=-0.40m/s cmd=-0.40m/s limit=0.40m/s a=0.40m/s2
+```
+
+---
+
+## 11 异常与人工接管
+
+| 情形 | 程序行为 |
+| --- | --- |
+| 任意阶段失败 | `safeAbort`：空中先 `NAV_LAND`（不认则 `AUTO_LAND`）、停推流、等 10 s 落地；**确认落地才上锁**，否则保持解锁并打印"交给飞控/操作员处理" |
+| `Ctrl-C` / `SIGTERM` | 置中断标志，当前阶段返回 false，进同一条 `safeAbort` |
+| 链路断 | 停推流，交给 PX4 的 `COM_OF_LOSS_T` failsafe |
+| 想纯手动接管 | 先拨 **POSCTL**，再立刻 `kill -9 $(pgrep -f bin/test_drone)`；否则程序会同时发 LAND 抢模式 |
+
+> 接管顺序很重要：程序一检测到模式丢失就会发降落指令，所以"拨 POSCTL + 杀进程"要连着做，之后想继续飞再拨回 POSCTL。
+
+---
+
+## 12 首飞检查清单
+
+1. **拆桨空跑**：确认 `自检通过 17/17` → `已解锁` → 模式切换 → OFFBOARD 预推流 → `NAV_LAND` → `降落并解除武装完成`，全程无 error；
+2. 装桨后先 `takeoff_altitude_m: 0.4~0.5`、`hover_s: 5`；
+3. 场地净空 ≥ 3 m，人员离桨平面 2 m 以上；
+4. 盯 `CLIMB` 的高度行：`alt` 应单调靠近目标，`vz` 不超过 `climb_max_mps`；
+5. 出现 `悬停高度偏差过大` 说明 EKF 高度源有问题，立即接管。
+
+---
+
+## 13 故障对照
+
+| 日志 | 原因 | 处理 |
+| --- | --- | --- |
+| `not_armed: isArmed=1` | 手动先解锁了 | 上锁后重跑 |
+| `mode_safe: mode=OFFBOARD` | 遥控器切到 OFFBOARD | 拨回 POSCTL |
+| `local_position_fresh: ...` | VIO 没喂 / `EKF2_EV_CTRL` 没开 | 查 VIO 与参数 |
+| `battery_level_ok: remaining=0% < 30%` | 电池未校准或电量低 | QGC 校准 / 换电池 |
+| `解锁被拒绝: result=... text=...` | EKF 未 ready、无 GPS 未放行、电池告警 | 看 QGC STATUSTEXT |
+| `切换 AUTO_TAKEOFF 被拒绝` | 固件对 AUTO_TAKEOFF 处理不同 | 改用 `--self-takeoff` |
+| `模式未生效: 期望=OFFBOARD` | 未解锁 / 位置无效 | 查 EKF |
+| `OFFBOARD 预推流失败 sent=0` | 串口名/波特率错，或被占用 | `lsof /dev/ttyS4`，核对 `MAV_x_BAUD` |
+| `自起飞超时` | 爬升太慢 / 高度源不涨 | 查 `climb_max_mps`、`MPC_Z_VEL_MAX_UP`、EKF 高度 |
+
+---
+
+## 14 变更记录
+
+| 日期 | 变更 |
+| --- | --- |
+| 2026-12-11 | 新增 `takeoff.climb_max_mps`（0.4）与 `takeoff.climb_accel_mps2`（0.4）；`selfTakeoff` 改为加速度受限的速度斜坡，垂速不再阶跃；`CLIMB` 日志打印 `cmd` 与限幅 |

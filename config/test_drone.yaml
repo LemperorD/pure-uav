@@ -25,6 +25,11 @@ takeoff:
   timeout_s: 30
   height_tolerance_m: 0.15
   height_stable_s: 1.0
+  # 仅对 --self-takeoff (OFFBOARD 速度爬升) 生效:
+  # climb_max_mps 为垂速上限, climb_accel_mps2 为程序端速度斜坡的加速度上限.
+  # 默认 NAV_TAKEOFF 路径由 PX4 参数 MPC_TKO_SPEED / MPC_ACC_UP_MAX 决定.
+  climb_max_mps: 0.4
+  climb_accel_mps2: 0.4
 
 offboard:
   rate_hz: 20

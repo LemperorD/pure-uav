@@ -143,6 +143,10 @@ struct TestDroneConfig {
     int takeoff_timeout_s = 30;
     double height_tolerance_m = 0.15;
     double height_stable_s = 1.0;
+    // 自起飞 (OFFBOARD 速度爬升) 的垂速上限与加速度上限.
+    // 默认 0.4 m/s / 0.4 m/s^2: 机库平台只有 0.59 m 见方, 慢爬比快冲安全.
+    double climb_max_mps = 0.4;
+    double climb_accel_mps2 = 0.4;
 
     int offboard_rate_hz = 20;
     double offboard_prestream_s = 1.0;
@@ -271,6 +275,12 @@ bool validateConfig(const TestDroneConfig& cfg, std::string& error) {
     if (cfg.height_stable_s < 0.2 || cfg.height_stable_s > 5.0) {
         return rangeError("takeoff.height_stable_s", cfg.height_stable_s, "[0.2, 5.0]", error);
     }
+    if (cfg.climb_max_mps < 0.1 || cfg.climb_max_mps > 1.5) {
+        return rangeError("takeoff.climb_max_mps", cfg.climb_max_mps, "[0.1, 1.5]", error);
+    }
+    if (cfg.climb_accel_mps2 < 0.1 || cfg.climb_accel_mps2 > 3.0) {
+        return rangeError("takeoff.climb_accel_mps2", cfg.climb_accel_mps2, "[0.1, 3.0]", error);
+    }
     if (cfg.offboard_rate_hz < kHardMinOffboardHz || cfg.offboard_rate_hz > kHardMaxOffboardHz) {
         return rangeError("offboard.rate_hz", cfg.offboard_rate_hz, "[10, 50]", error);
     }
@@ -344,10 +354,11 @@ bool loadConfig(const std::string& path, TestDroneConfig& cfg, std::string& erro
     }
 
     const YAML::Node takeoff = root["takeoff"];
-    if (!checkKeys(takeoff, {"timeout_s", "height_tolerance_m", "height_stable_s"}, "takeoff", error)) {
+    if (!checkKeys(takeoff, {"timeout_s", "height_tolerance_m", "height_stable_s", "climb_max_mps", "climb_accel_mps2"}, "takeoff", error)) {
         return false;
     }
-    if (!readInt(takeoff, "timeout_s", cfg.takeoff_timeout_s, error) || !readDouble(takeoff, "height_tolerance_m", cfg.height_tolerance_m, error) || !readDouble(takeoff, "height_stable_s", cfg.height_stable_s, error)) {
+    if (!readInt(takeoff, "timeout_s", cfg.takeoff_timeout_s, error) || !readDouble(takeoff, "height_tolerance_m", cfg.height_tolerance_m, error) || !readDouble(takeoff, "height_stable_s", cfg.height_stable_s, error) ||
+        !readDouble(takeoff, "climb_max_mps", cfg.climb_max_mps, error) || !readDouble(takeoff, "climb_accel_mps2", cfg.climb_accel_mps2, error)) {
         return false;
     }
 
@@ -829,6 +840,7 @@ bool switchMode(TestContext& ctx, std::uint32_t custom_mode, const char* name, P
 }
 
 bool takeoff(TestContext& ctx) {
+    ctx.log.info(Phase::kTakeoffMode, "爬升由 PX4 闭环执行: 要 0.4 m/s 需在 QGC 设 MPC_TKO_SPEED=0.4、MPC_ACC_UP_MAX=0.4");
     if (!switchMode(ctx, px4_mode::AUTO_TAKEOFF, "AUTO_TAKEOFF", Phase::kTakeoffMode)) {
         return false;
     }
@@ -1172,6 +1184,8 @@ bool selfTakeoff(TestContext& ctx, OffboardStreamer& streamer, float climb_out_x
     const auto deadline = Clock::now() + std::chrono::seconds(ctx.cfg.takeoff_timeout_s);
     auto next_log = Clock::now();
     std::optional<Clock::time_point> stable_since;
+    // 加速度受限斜坡的状态: 当前实际下发的垂速指令 (NED, 负=上升).
+    double vz_cmd = 0.0;
     // 切换 OFFBOARD 期间链路可能短暂掉心跳 (connected_ 瞬时为 false), 会累积若干次发送失败.
     // 判据改为"发送是否有进展": 只要 sent 在增长就继续, 连续 1.5 s 没有新 setpoint 才判死.
     std::uint64_t last_sent = streamer.sent();
@@ -1213,8 +1227,24 @@ bool selfTakeoff(TestContext& ctx, OffboardStreamer& streamer, float climb_out_x
         }
 
         const double error_m = static_cast<double>(ctx.cfg.takeoff_altitude_m) - altitude_m;
-        if (std::fabs(error_m) <= ctx.cfg.height_tolerance_m && std::fabs(climb_mps) <= ctx.cfg.max_vertical_speed_mps) {
-            streamer.setVelocity(0.0F, 0.0F, 0.0F);
+        const bool in_band = std::fabs(error_m) <= ctx.cfg.height_tolerance_m && std::fabs(climb_mps) <= ctx.cfg.max_vertical_speed_mps;
+
+        // 目标垂速: 带内为 0, 带外按误差比例给速度, 限幅 [0.15, climb_max_mps].
+        // NED: vz 为负表示向上；靠近目标时降速，避免过冲。
+        double target_vz = 0.0;
+        if (!in_band) {
+            const double speed = std::clamp(std::fabs(error_m) * 0.8, 0.15, ctx.cfg.climb_max_mps);
+            target_vz = (error_m > 0.0 ? -speed : speed);
+        }
+
+        // 加速度受限的斜坡: 每个控制周期垂速变化不超过 climb_accel_mps2 * dt,
+        // 这样 OFFBOARD 速度 setpoint 不会阶跃, PX4 速度环也不会突然给大加速度.
+        constexpr double kDt = static_cast<double>(kMainLoopPeriodMs) / 1000.0;
+        const double max_step = ctx.cfg.climb_accel_mps2 * kDt;
+        vz_cmd += std::clamp(target_vz - vz_cmd, -max_step, max_step);
+        streamer.setVelocity(climb_out_x, climb_out_y, static_cast<float>(vz_cmd));
+
+        if (in_band) {
             if (!stable_since) {
                 stable_since = Clock::now();
             }
@@ -1224,14 +1254,10 @@ bool selfTakeoff(TestContext& ctx, OffboardStreamer& streamer, float climb_out_x
             }
         } else {
             stable_since.reset();
-            // NED: vz 为负表示向上；靠近目标时降速，避免过冲。
-            const double speed = std::clamp(std::fabs(error_m) * 0.8, 0.15, 0.6);
-            const float vz = static_cast<float>(error_m > 0.0 ? -speed : speed);
-            streamer.setVelocity(climb_out_x, climb_out_y, vz);
         }
 
         if (Clock::now() >= next_log) {
-            ctx.log.info(Phase::kClimb, "自起飞 alt=" + fixed(altitude_m) + "m vz=" + fixed(climb_mps) + "m/s");
+            ctx.log.info(Phase::kClimb, "自起飞 alt=" + fixed(altitude_m) + "m vz=" + fixed(climb_mps) + "m/s cmd=" + fixed(vz_cmd) + "m/s limit=" + fixed(ctx.cfg.climb_max_mps) + "m/s a=" + fixed(ctx.cfg.climb_accel_mps2) + "m/s2");
             next_log += std::chrono::milliseconds(kStatusPeriodMs);
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(kMainLoopPeriodMs));
