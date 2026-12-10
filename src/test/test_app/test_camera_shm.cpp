@@ -98,11 +98,11 @@ int testChannelBasics(const std::string& vio_name, const std::string& color_name
     FrameMeta vio_meta = makeMeta(1, static_cast<uint32_t>(gray.size()));
     vio_meta.depth_bytes = static_cast<uint32_t>(depth.size());
     vio_meta.flags = kFrameHasDepth;
-    REQUIRE(vio_writer.publish(vio_meta, gray.data(), nullptr, nullptr, depth.data(), nullptr));
+    REQUIRE(vio_writer.publish(vio_meta, gray.data(), depth.data(), nullptr));
     FrameMeta color_meta = makeMeta(1, 0);
     color_meta.color_bytes = static_cast<uint32_t>(jpeg.size());
     color_meta.color_encoding = static_cast<uint32_t>(pure_uav::ColorEncoding::jpeg);
-    REQUIRE(color_writer.publish(color_meta, nullptr, nullptr, nullptr, nullptr, jpeg.data()));
+    REQUIRE(color_writer.publish(color_meta, nullptr, nullptr, jpeg.data()));
 
     REQUIRE(vio_reader.readLatest(meta, payload, session, generation));
     CHECK(meta.seq == 1);
@@ -124,14 +124,14 @@ int testChannelBasics(const std::string& vio_name, const std::string& color_name
 
     // 超长负载必须被拒绝并计数，不能越界写共享内存。
     FrameMeta too_big = makeMeta(2, 128U * 1024U);
-    CHECK(!vio_writer.publish(too_big, gray.data(), nullptr, nullptr, nullptr, nullptr));
+    CHECK(!vio_writer.publish(too_big, gray.data(), nullptr, nullptr));
     CHECK(vio_writer.dropped() == 1);
     CHECK(vio_reader.readLatest(meta, payload, session, generation) == false);
 
     // 会话切换使旧序号失效：新会话允许从 seq=1 重新接收。
     vio_writer.setSession(2, 1);
     FrameMeta restarted = makeMeta(1, 100);
-    REQUIRE(vio_writer.publish(restarted, gray.data(), nullptr, nullptr, nullptr, nullptr));
+    REQUIRE(vio_writer.publish(restarted, gray.data(), nullptr, nullptr));
     REQUIRE(vio_reader.readLatest(meta, payload, session, generation));
     CHECK(meta.seq == 1);
     CHECK(session == 2 && generation == 1);
@@ -195,7 +195,7 @@ int testConcurrentSeqlock(const std::string& name) {
         for (uint64_t seq = 1; seq <= kFrames; ++seq) {
             std::fill(buffer.begin(), buffer.end(), static_cast<uint8_t>(seq & 0xFFU));
             const FrameMeta meta = makeMeta(seq, kPayload);
-            writer.publish(meta, buffer.data(), nullptr, nullptr, nullptr, nullptr);
+            writer.publish(meta, buffer.data(), nullptr, nullptr);
             if ((seq & 0xFFU) == 0U) {
                 std::this_thread::yield();
             }
@@ -297,11 +297,11 @@ int testTwoConsumers(const std::string& vio_name, const std::string& color_name)
         std::fill(gray.begin(), gray.end(), tag);
         std::fill(jpeg.begin(), jpeg.end(), tag);
         const FrameMeta vio_meta = makeMeta(seq, static_cast<uint32_t>(kVioBytes));
-        vio_writer.publish(vio_meta, gray.data(), nullptr, nullptr, nullptr, nullptr);
+        vio_writer.publish(vio_meta, gray.data(), nullptr, nullptr);
         if (seq % 3 == 0) {  // 彩色通道按 1/3 限频，模拟服务端 max_hz 门限
             FrameMeta color_meta = makeMeta(seq, 0);
             color_meta.color_bytes = static_cast<uint32_t>(kColorBytes);
-            color_writer.publish(color_meta, nullptr, nullptr, nullptr, nullptr, jpeg.data());
+            color_writer.publish(color_meta, nullptr, nullptr, jpeg.data());
         }
         if ((seq & 0x3FU) == 0U) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));

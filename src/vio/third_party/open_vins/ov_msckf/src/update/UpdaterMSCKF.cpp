@@ -178,9 +178,7 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
     else ++diag_deperr_hist[5];
   };
 
-  const bool fuse_depth = _options.depth_relative_sigma > 0.0;
   struct TriSlot {
-    double observed_depth_m = 0.0;
     bool keep = false;
     bool depth_used = false;
     bool tri_ok = false;
@@ -199,7 +197,7 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
     // 【2026-11-23】优先使用多视图三角化 + 高斯牛顿精化（视差充足时线性化点最精确，
     // 不会因深度传感器 2~5% 噪声或前景/背景遮挡边缘外点引入虚假杠杆臂残差）。
     // 仅在多视图三角化失败（纯旋转/弱视差）时回退至深度初值，并施加严格一致性门控
-    // （>=3 帧观测、配置的深度范围、折算 640p 中位重投影误差 <= 2.0 px）。
+    // （>=3 帧观测、深度 [0.30, 4.5]m、折算 640p 中位重投影误差 <= 1.2 px）。
     //=================================================================================
     bool success_tri = true;
     if (initializer_feat->config().triangulate_1d) {
@@ -223,7 +221,7 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
         if (it_ts != feat_ptr->timestamps.end() && it_uv != feat_ptr->uvs.end() && !it_ts->second.empty() && !it_uv->second.empty()) {
           const double t_a = it_ts->second.back();
           const float z_meas = depth_fn(t_a, it_uv->second.back()(0), it_uv->second.back()(1));
-          if (z_meas >= 0.30f && z_meas <= static_cast<float>(_options.depth_max_m)) {
+          if (z_meas >= 0.30f && z_meas <= 4.5f) {
             auto it_cam = clones_cam.find(cid0);
             if (it_cam != clones_cam.end()) {
               auto it_clone = it_cam->second.find(t_a);
@@ -235,10 +233,6 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
                     it_clone->second.pos() + it_clone->second.Rot().transpose() * (b * static_cast<double>(z_meas));
                 size_t n_obs = 0;
                 slot.deperr_med = eval_depth_med_feat(feat_ptr, p_depth, n_obs);
-                if (fuse_depth && n_obs >= 3 && t_a == feat_ptr->anchor_clone_timestamp &&
-                    slot.deperr_med >= 0.0 && slot.deperr_med <= _options.depth_reprojection_gate) {
-                  slot.observed_depth_m = z_meas;
-                }
               }
             }
           }
@@ -259,7 +253,7 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
         const float u0 = uv_list.back()(0);
         const float v0 = uv_list.back()(1);
         const float z_meas = depth_fn(t_anchor, u0, v0);
-        if (z_meas >= 0.30f && z_meas <= static_cast<float>(_options.depth_max_m)) {
+        if (z_meas >= 0.30f && z_meas <= 4.5f) {
           auto it_cam = clones_cam.find(cam_id0);
           if (it_cam != clones_cam.end()) {
             auto it_clone = it_cam->second.find(t_anchor);
@@ -291,9 +285,6 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
               const double med = eval_depth_med_feat(feat_ptr, feat_ptr->p_FinG, n_obs);
               slot.deperr_med = med;
               if (n_obs >= 3 && med >= 0.0 && med <= 2.0) {
-                if (fuse_depth) {
-                  slot.observed_depth_m = z_meas;
-                }
                 slot.depth_used = true;
                 slot.tri_ok = true;
                 slot.keep = true;
@@ -323,10 +314,6 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
     }
   }
 
-  std::vector<double> observed_depths_m;
-  if (fuse_depth) {
-    observed_depths_m.reserve(n_tri);
-  }
   size_t write_tri = 0;
   for (size_t i = 0; i < n_tri; ++i) {
     const TriSlot &slot = tri_slots[i];
@@ -334,9 +321,6 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
       record_deperr(slot.deperr_med);
     }
     if (slot.keep) {
-      if (fuse_depth) {
-        observed_depths_m.push_back(slot.observed_depth_m);
-      }
       if (slot.depth_used) ++diag_depth_used;
       if (slot.tri_ok) ++diag_tri_ok;
       if (write_tri != i) {
@@ -360,10 +344,6 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
     for (const auto &pair : feature_vec.at(i)->timestamps) {
       max_meas_size += 2 * feature_vec.at(i)->timestamps[pair.first].size();
     }
-  }
-
-  if (fuse_depth) {
-    max_meas_size += feature_vec.size();
   }
 
   // Calculate max possible state size (i.e. the size of our covariance)
@@ -449,10 +429,6 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
       feat.feat_representation = LandmarkRepresentation::Representation::ANCHORED_MSCKF_INVERSE_DEPTH;
     }
 
-    const double depth_m = fuse_depth ? observed_depths_m[idx] : 0.0;
-    if (depth_m > 0.0) {
-      feat.feat_representation = LandmarkRepresentation::Representation::ANCHORED_MSCKF_INVERSE_DEPTH;
-    }
     if (LandmarkRepresentation::is_relative_representation(feat.feat_representation)) {
       feat.anchor_cam_id = src_feat->anchor_cam_id;
       feat.anchor_clone_timestamp = src_feat->anchor_clone_timestamp;
@@ -469,20 +445,6 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
       slot.res_raw = slot.res;
     }
 
-    if (depth_m > 0.0 && feat.p_FinA.z() > 0.1) {
-      // Anchor inverse depth is the third landmark parameter. Add the observation before
-      // projecting out landmark motion so the metric constraint survives on the clone poses.
-      // Scale it to the common pixel noise used by chi-square gating and measurement compression.
-      const double sigma_depth = std::max(0.03, _options.depth_relative_sigma * depth_m);
-      const double sigma_inverse_depth = sigma_depth / (depth_m * depth_m);
-      const double weight = std::sqrt(_options.sigma_pix_sq) / sigma_inverse_depth;
-      const Eigen::Index row = slot.res.rows();
-      slot.H_x.conservativeResizeLike(Eigen::MatrixXd::Zero(row + 1, slot.H_x.cols()));
-      H_f.conservativeResizeLike(Eigen::MatrixXd::Zero(row + 1, H_f.cols()));
-      slot.res.conservativeResize(row + 1);
-      H_f(row, 2) = weight;
-      slot.res(row) = weight * (1.0 / depth_m - 1.0 / feat.p_FinA.z());
-    }
     UpdaterHelper::nullspace_project_inplace(H_f, slot.H_x, slot.res);
 
     Eigen::MatrixXd P_marg = StateHelper::get_marginal_covariance(state, slot.Hx_order);

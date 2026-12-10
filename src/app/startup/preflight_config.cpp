@@ -17,7 +17,7 @@ bool checkKeys(const YAML::Node& node, std::initializer_list<const char*> allowe
             error = "preflight 存在非字符串键";
             return false;
         }
-        const auto key = item.first.as<std::string>();
+        const std::string key = item.first.as<std::string>();
         bool known = false;
         for (const char* name : allowed) {
             if (key == name) {

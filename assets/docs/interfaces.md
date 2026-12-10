@@ -192,10 +192,6 @@ los_hat = normalize(d_world)
 `sys_us` 为 SDK `systemTimeStampUs()`（主机时基，VIO `--cam-ts device` 沿用），
 `depth_device_us` 与 `device_us` 同源。`seq` 从 1 起单调且跨两通道同源。
 
-UVC 后端没有 Orbbec SDK 时间和深度流：`device_us` 保留 V4L2 buffer 时间戳且只能当相对量，
-`sys_us`、`depth_device_us` 均为 0；VIO 后续接入时只能使用 `host_ns` 时基。
-左目/右目输出的彩色编码为连续 BGR，`stitched` 输出保留原始 MJPG。
-
 VIO 侧 `vio_live` 仍通过 `FcuClock` 把 `host_ns` 映射到飞控 IMU/boot 时钟；
 `imuCoversImage` / `cameraTimeOffsetSec` / `setDepthImage` 链路不变。
 检测侧 `DetectionRuntime` 把 `FrameResult.host_us` 置 0（单调时钟不能冒充 Unix/飞控时间），

@@ -23,8 +23,10 @@ bool TargetAdapter::make(const MissionTargetPacket& packet, std::uint64_t boot_u
 
     double u_px = packet.u_px;
     double v_px = packet.v_px;
-    if ((camera_.calibrated) && (!undistortPixel(camera_, u_px, v_px, u_px, v_px))) {
-        return false;
+    if (camera_.calibrated) {
+        if (!undistortPixel(camera_, u_px, v_px, u_px, v_px)) {
+            return false;
+        }
     }
 
     out.present = true;

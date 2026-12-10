@@ -34,11 +34,9 @@ sudo nmcli device wifi connect "name" password "pwd"
 ```
 
 ## 设置电脑代理
-
-```bash
-hostname -I
-export http_proxy="http://192.168.31.19:7897"
-export https_proxy="http://192.168.31.19:7897"
-export all_proxy="socks5://192.168.31.19:7897"
+```
+export http_proxy="http://172.20.10.2:7897"
+export https_proxy="http://172.20.10.2:7897"
+export all_proxy="socks5://172.20.10.2:7897"
 curl -I https://www.google.com
 ```

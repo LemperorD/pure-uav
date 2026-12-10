@@ -2,8 +2,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cmath>
-#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <iterator>
@@ -55,36 +53,6 @@ bool ShmCameraSource::start(const Config& config, std::string* error) {
                 resolved.height = resolution[1];
             }
             require(resolution.size() == 2 && resolution[0] == resolved.width && resolution[1] == resolved.height, "VIO width/height do not match calibrated cam0.resolution");
-            // 标定占位值保护：fx/fy 必须有限且 > 0。未填标定时直接拒绝启动，
-            // 避免拿全 0 内参跑出一条"看起来正常"的错误轨迹。
-            const auto checkIntrinsics = [&](const char* cam) {
-                const cv::FileNode node = calibration[cam]["intrinsics"];
-                if (node.empty()) {
-                    require(std::string(cam) != "cam0", "VIO calibration is missing cam0.intrinsics");
-                    return;
-                }
-                std::vector<double> k;
-                node >> k;
-                require(k.size() == 4U, std::string("VIO calibration ") + cam + ".intrinsics must have 4 values");
-                require(std::isfinite(k[0]) && std::isfinite(k[1]) && k[0] > 0.0 && k[1] > 0.0,
-                        std::string("VIO calibration ") + cam + " has non-positive focal length; fill '" + chain +
-                            "' from the stereo_imu calibration before running");
-            };
-            checkIntrinsics("cam0");
-            checkIntrinsics("cam1");
-            // IMU 标定同样不能是占位 0：噪声密度/随机游走为 0 会让滤波器的
-            // Q 矩阵失效（表现为"不收敛但也不报错"），所以一并拒绝启动。
-            std::string imu_chain;
-            estimator["relative_config_imu"] >> imu_chain;
-            require(!imu_chain.empty(), "Missing relative_config_imu in estimator configuration");
-            cv::FileStorage imu_calib((dir / imu_chain).string(), cv::FileStorage::READ);
-            require(imu_calib.isOpened(), "Cannot read VIO IMU calibration: " + imu_chain);
-            for (const char* key : {"gyroscope_noise_density", "accelerometer_noise_density", "gyroscope_random_walk", "accelerometer_random_walk"}) {
-                double value = 0.0;
-                imu_calib["imu0"][key] >> value;
-                require(std::isfinite(value) && value > 0.0,
-                        std::string("VIO IMU calibration imu0.") + key + " must be > 0; fill '" + imu_chain + "' from the Allan calibration before running");
-            }
         }
         require(resolved.width > 0 && resolved.height > 0 && resolved.fps > 0 && resolved.timeout_ms >= 0, "Invalid VIO camera dimensions, fps or timeout");
         std::string why;
@@ -177,10 +145,7 @@ bool ShmCameraSource::pop(VioFrame& out, int timeout_ms) {
         camera::FrameMeta meta;
         uint64_t session = 0;
         uint64_t generation = 0;
-        const bool has_embedded_imu = reader_.streamMeta().has_imu != 0U;
-        const bool got_frame = has_embedded_imu ? reader_.readNext(meta, payload_, session, generation)
-                                                : reader_.readLatest(meta, payload_, session, generation);
-        if (got_frame) {
+        if (reader_.readLatest(meta, payload_, session, generation)) {
             if (session != session_ || generation != generation_ || !aliveLocked()) {
                 failLocked("camera_server session/generation changed while reading a frame");
                 return false;
@@ -191,15 +156,9 @@ bool ShmCameraSource::pop(VioFrame& out, int timeout_ms) {
             last_seq_ = meta.seq;
             const uint64_t gray_bytes = static_cast<uint64_t>(config_.width) * config_.height;
             const uint64_t depth_bytes = static_cast<uint64_t>(depth_info_.width) * depth_info_.height * sizeof(uint16_t);
-            const uint64_t right_bytes = static_cast<uint64_t>(config_.width) * config_.height;
-            const uint64_t imu_bytes = meta.imu_bytes;
-            const bool has_stereo = (meta.flags & camera::kFrameHasStereo) != 0U;
-            const bool has_imu = (meta.flags & camera::kFrameHasImu) != 0U;
             if (meta.width != static_cast<uint32_t>(config_.width) || meta.height != static_cast<uint32_t>(config_.height) || meta.gray_bytes != gray_bytes || meta.color_bytes != 0 || meta.host_ns <= 0 ||
-                meta.right_bytes != (has_stereo ? right_bytes : 0U) || has_stereo != (reader_.streamMeta().has_stereo != 0U) || imu_bytes % sizeof(CameraImuSample) != 0U ||
-                imu_bytes > camera::kMaxImuSamplesPerFrame * sizeof(CameraImuSample) || has_imu != (imu_bytes != 0U) ||
                 (meta.depth_bytes != 0 && ((reader_.streamMeta().has_depth == 0u) || !depth_info_.valid() || meta.depth_bytes != depth_bytes || ((meta.flags & camera::kFrameHasDepth) == 0u)))) {
-                failLocked("Malformed camera_server VIO frame dimensions, lengths, stereo, IMU or depth metadata");
+                failLocked("Malformed camera_server VIO frame dimensions, lengths or depth metadata");
                 return false;
             }
             if (meta.host_ns < discard_before_ns_) {
@@ -207,22 +166,10 @@ bool ShmCameraSource::pop(VioFrame& out, int timeout_ms) {
             } else {
                 try {
                     VioFrame frame;
-                    uint8_t* cursor = payload_.data();
-                    frame.gray = cv::Mat(config_.height, config_.width, CV_8UC1, cursor).clone();
-                    cursor += meta.gray_bytes;
-                    if (has_stereo) {
-                        frame.gray_right = cv::Mat(config_.height, config_.width, CV_8UC1, cursor).clone();
-                        cursor += meta.right_bytes;
-                    }
-                    if (imu_bytes != 0) {
-                        frame.imu.resize(imu_bytes / sizeof(CameraImuSample));
-                        std::memcpy(frame.imu.data(), cursor, imu_bytes);
-                        cursor += imu_bytes;
-                    }
+                    frame.gray = cv::Mat(config_.height, config_.width, CV_8UC1, payload_.data()).clone();
                     if (config_.use_depth && meta.depth_bytes != 0) {
-                        frame.depth_mm = cv::Mat(depth_info_.height, depth_info_.width, CV_16UC1, cursor).clone();
+                        frame.depth_mm = cv::Mat(depth_info_.height, depth_info_.width, CV_16UC1, payload_.data() + meta.gray_bytes).clone();
                     }
-                    frame.exposure_mid_us = meta.exposure_mid_us;
                     frame.host_ns = meta.host_ns;
                     frame.device_us = meta.device_us;
                     frame.depth_device_us = meta.depth_device_us;
@@ -276,10 +223,6 @@ bool ShmCameraSource::readRightLocked(const camera::FrameMeta& left, cv::Mat& gr
         }
         std::this_thread::sleep_for(milliseconds(1));
     }
-}
-
-bool ShmCameraSource::cameraImu() const {
-    return streamMeta().has_imu != 0U;
 }
 
 void ShmCameraSource::discardBefore(int64_t stamp) {

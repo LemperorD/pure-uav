@@ -142,7 +142,7 @@ std::string guidance_log_csv_row(const GuidanceOutput& out, const GuidanceLogDer
                   "%.9g,%llu",
                   u64(seq), u64(frame), u64(out.boot_us), static_cast<int>(out.mode), out.valid ? 1 : 0, out.sat ? 1 : 0, static_cast<int>(out.health), guidance_law_name(params.law), params.N, params.a_max, out.a_cmd_ned.x, out.a_cmd_ned.y, out.a_cmd_ned.z, out.a_cmd_norm, out.t_go, out.Vc, out.R,
                   out.los_hat_ned.x, out.los_hat_ned.y, out.los_hat_ned.z, d.dlos.x, d.dlos.y, d.dlos.z, d.omega.x, d.omega.y, d.omega.z, d.w_raw, d.dt_s * 1e3, out.lam_dot, u64(stats.law_fallback));
-    return {buf};
+    return std::string(buf);
 }
 
 GuidanceFlightLog::GuidanceFlightLog(const GuidanceLogConfig& config) : config_(config) {

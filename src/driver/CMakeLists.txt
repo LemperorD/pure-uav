@@ -1,16 +1,3 @@
 add_subdirectory(communicate)
 
 add_subdirectory(orbbec)
-
-find_package(PkgConfig QUIET)
-find_package(JPEG QUIET)
-if(PkgConfig_FOUND AND JPEG_FOUND)
-  pkg_check_modules(_PURE_GST QUIET gstreamer-1.0)
-  if(_PURE_GST_FOUND)
-    add_subdirectory(rervision/gst_mppjpegdec)
-  else()
-    message(STATUS "gst_mppjpegdec: skipped (gstreamer-1.0 dev package not found)")
-  endif()
-else()
-  message(STATUS "gst_mppjpegdec: skipped (PkgConfig or JPEG dev package not found)")
-endif()

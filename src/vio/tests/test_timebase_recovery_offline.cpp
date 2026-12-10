@@ -12,7 +12,7 @@
 //
 // 用法：
 //   ./bin/test_timebase_recovery --dataset datasets/loop5 \
-//        --config-dir config/ar0234_stereo [--warmup-frames 150] [--max-after 500]
+//        --config-dir config/gemini_1920x1080 [--warmup-frames 150] [--max-after 500]
 //
 // 没有数据集时返回 77（ctest 视为 skip）。
 
@@ -52,7 +52,7 @@ void usage(const char* argv0) {
 
 int main(int argc, char** argv) {
     std::string dataset_dir;
-    std::string config_dir = "config/ar0234_stereo";
+    std::string config_dir = "config/gemini_1920x1080";
     int warmup_frames = 150;
     int max_after = 600;
     bool quiet = false;

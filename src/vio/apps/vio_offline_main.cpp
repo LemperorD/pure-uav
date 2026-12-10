@@ -2,7 +2,7 @@
 //
 // 用法示例：
 //   ./vio_offline --dataset ~/calib/datasets/run1 \
-//                 --config-dir src/vio/config/ar0234_stereo \
+//                 --config-dir src/vio/config/gemini_1920x1080 \
 //                 --csv-out src/vio/out/run1/pose.csv \
 //                 --tum-out src/vio/out/run1/traj.tum
 //
@@ -10,7 +10,6 @@
 // 坐标系转换；在线运行时同样是这套转换，只是时间戳换成飞控 boot 微秒。
 
 #include <Eigen/Geometry>
-#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -18,7 +17,6 @@
 #include <fstream>
 #include <iomanip>
 #include <opencv2/imgcodecs.hpp>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -56,8 +54,6 @@ void printUsage(const char* argv0) {
         "  --init-vel-zero          静止起步时把初始速度强制置 0（治本的关键）\n"
         "  --static-init            静态初始化（要求开头静止 2 秒；重力方向比动态准 5-10 倍）\n"
         "  --no-online-timeoffset   关闭在线 cam-IMU 时延估计（默认开，与实时一致）\n"
-        "  --zupt-off-window START END  在 [START, END) 秒关闭零速更新，模拟已解锁\n"
-        "                           时间相对数据集第一帧图像，可重复指定多个窗口\n"
         "  --init-threads N         动态初始化 MLE 线程数（默认用配置文件 6；\n"
         "                           **做 A/B 对照必须用 1**，否则多线程会让运行不可复现）\n"
         "  -h, --help\n",
@@ -86,7 +82,7 @@ Eigen::Matrix3d rpyDegToMatrix(double roll_deg, double pitch_deg, double yaw_deg
 
 int main(int argc, char** argv) {
     std::string dataset_dir;
-    std::string config_dir = "src/vio/config/ar0234_stereo";
+    std::string config_dir = "src/vio/config/gemini_1920x1080";
     std::string estimator = "estimator_config.yaml";
     std::string csv_out;
     std::string tum_out;
@@ -103,12 +99,7 @@ int main(int argc, char** argv) {
     bool use_depth_init = false;    // 用深度初始化特征（数据集里有 depth/ 才有效）
     bool static_init = false;       // 静态初始化（开头站着不动，重力方向更准）
     bool init_vel_zero = false;     // 静止起步：把初始速度强制置 0
-    struct ZuptOffWindow {
-        double start_sec;
-        double end_sec;
-    };
-    std::vector<ZuptOffWindow> zupt_off_windows;
-    int init_threads = 0;  // 0 = 用配置文件；A/B 对照用 1
+    int init_threads = 0;           // 0 = 用配置文件；A/B 对照用 1
     double itb_rpy[3] = {0.0, 0.0, 0.0};
     double itb_t[3] = {0.0, 0.0, 0.0};
 
@@ -165,27 +156,6 @@ int main(int argc, char** argv) {
             online_timeoffset = false;
         } else if (a == "--online-timeoffset") {
             online_timeoffset = true;
-        } else if (a == "--zupt-off-window") {
-            auto readTime = [&]() {
-                const auto value = need("--zupt-off-window");
-                size_t parsed = 0;
-                const double sec = std::stod(value, &parsed);
-                if (parsed != value.size() || !std::isfinite(sec) || sec < 0.0) {
-                    throw std::invalid_argument(value);
-                }
-                return sec;
-            };
-            try {
-                const double start = readTime();
-                const double end = readTime();
-                if (end <= start) {
-                    throw std::invalid_argument("END <= START");
-                }
-                zupt_off_windows.push_back({start, end});
-            } catch (const std::exception&) {
-                std::fprintf(stderr, "--zupt-off-window 要求 0 <= START < END，且时间值有限\n");
-                return 2;
-            }
         } else if (a == "--init-threads") {
             init_threads = std::stoi(need("--init-threads"));
         } else if (a == "--quiet") {
@@ -369,8 +339,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    const bool zupt_initially_enabled = est.zuptEnabled();
-    bool zupt_enabled = zupt_initially_enabled;
     for (size_t k = 0; k < images.size(); ++k) {
         const auto& img = images[k];
         if (img.timestamp_us < t_start) {
@@ -410,16 +378,6 @@ int main(int argc, char** argv) {
                     // 有记录旋转就用，没有（老录制）按单位阵
                     est.setDepthImage(depth_mm, img.timestamp_us, d_fx, d_fy, d_cx, d_cy, d_R_valid ? d_R : nullptr, t_m);
                 }
-            }
-        }
-
-        if (zupt_initially_enabled && !zupt_off_windows.empty()) {
-            const double elapsed_sec = static_cast<double>(img.timestamp_us - images.front().timestamp_us) * 1e-6;
-            const bool enable = std::none_of(zupt_off_windows.begin(), zupt_off_windows.end(), [&](const ZuptOffWindow& window) { return window.start_sec <= elapsed_sec && elapsed_sec < window.end_sec; });
-            if (enable != zupt_enabled) {
-                est.setZuptEnabled(enable);
-                zupt_enabled = enable;
-                std::printf("[回放] t=%.3f s 零速更新%s\n", elapsed_sec, enable ? "开启" : "关闭");
             }
         }
 

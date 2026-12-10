@@ -8,9 +8,7 @@
 namespace pure_uav::camera {
 // IPC 保存 C2D（VIO 口径），测距使用 D2C；只在完整标定有效时交付。
 inline DepthRangeCalibration rangeCalibration(const StreamMeta& stream) {
-    if (stream.range_calibration_valid != 1 || stream.has_depth != 1) {
-        return {};
-    }
+    if (stream.range_calibration_valid != 1 || stream.has_depth != 1) return {};
     DepthRangeCalibration c;
     c.depth.width = static_cast<int>(stream.depth_width);
     c.depth.height = static_cast<int>(stream.depth_height);

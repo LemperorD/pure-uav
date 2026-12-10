@@ -69,6 +69,13 @@ target_include_directories(
 )
 target_link_libraries(guidance_state_adapter pure_vec3 mavlink_units)
 
+install(
+  TARGETS guidance_state_adapter
+  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+)
+
 # ------------------------------------------------------------
 # guidance_shell：飞行外壳（主循环 + 内存黑匣子） 只依赖 core + guidance_state_adapter；由
 # guidance_flight 聚合给机载使用。 ⚠ 不含仿真；test_state_adapter 仍只链 core + adapter。

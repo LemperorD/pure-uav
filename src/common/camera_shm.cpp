@@ -126,17 +126,16 @@ bool ShmChannelWriter::create(const std::string& name, ChannelType type, const S
     return true;
 }
 
-bool ShmChannelWriter::publish(const FrameMeta& meta, const uint8_t* gray, const uint8_t* right, const uint8_t* imu, const uint8_t* depth, const uint8_t* color) noexcept {
+bool ShmChannelWriter::publish(const FrameMeta& meta, const uint8_t* gray, const uint8_t* depth, const uint8_t* color) noexcept {
     if (header_ == nullptr || slots_ == nullptr) {
         return false;
     }
-    const uint64_t total = static_cast<uint64_t>(meta.gray_bytes) + meta.right_bytes + meta.imu_bytes + meta.depth_bytes + meta.color_bytes;
+    const uint64_t total = static_cast<uint64_t>(meta.gray_bytes) + meta.depth_bytes + meta.color_bytes;
     if (total > header_->slot_payload_bytes || total == 0) {
         header_->dropped.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
-    if ((meta.gray_bytes != 0 && gray == nullptr) || (meta.right_bytes != 0 && right == nullptr) || (meta.imu_bytes != 0 && imu == nullptr) ||
-        (meta.depth_bytes != 0 && depth == nullptr) || (meta.color_bytes != 0 && color == nullptr)) {
+    if ((meta.gray_bytes != 0 && gray == nullptr) || (meta.depth_bytes != 0 && depth == nullptr) || (meta.color_bytes != 0 && color == nullptr)) {
         header_->dropped.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
@@ -159,14 +158,6 @@ bool ShmChannelWriter::publish(const FrameMeta& meta, const uint8_t* gray, const
     if (meta.gray_bytes != 0) {
         std::memcpy(payload + offset, gray, meta.gray_bytes);
         offset += meta.gray_bytes;
-    }
-    if (meta.right_bytes != 0) {
-        std::memcpy(payload + offset, right, meta.right_bytes);
-        offset += meta.right_bytes;
-    }
-    if (meta.imu_bytes != 0) {
-        std::memcpy(payload + offset, imu, meta.imu_bytes);
-        offset += meta.imu_bytes;
     }
     if (meta.depth_bytes != 0) {
         std::memcpy(payload + offset, depth, meta.depth_bytes);
@@ -357,7 +348,7 @@ bool ShmChannelReader::readLatest(FrameMeta& meta, std::vector<uint8_t>& payload
             continue;
         }
         const FrameMeta candidate = best->meta;
-        const uint64_t total = static_cast<uint64_t>(candidate.gray_bytes) + candidate.right_bytes + candidate.imu_bytes + candidate.depth_bytes + candidate.color_bytes;
+        const uint64_t total = static_cast<uint64_t>(candidate.gray_bytes) + candidate.depth_bytes + candidate.color_bytes;
         if (candidate.seq != best_seq || total == 0 || total > header_->slot_payload_bytes) {
             return false;  // 该槽已被写者覆盖，下一轮再取
         }
@@ -370,67 +361,6 @@ bool ShmChannelReader::readLatest(FrameMeta& meta, std::vector<uint8_t>& payload
         std::memcpy(payload.data(), source, static_cast<size_t>(total));
         if (best->seq_lock.load(std::memory_order_acquire) != before) {
             continue;  // 写者并发覆盖，重试同一槽
-        }
-        meta = candidate;
-        last_seq_ = candidate.seq;
-        return true;
-    }
-    return false;
-}
-
-bool ShmChannelReader::readNext(FrameMeta& meta, std::vector<uint8_t>& payload, uint64_t& session, uint64_t& generation) noexcept {
-    if (header_ == nullptr) {
-        return false;
-    }
-    session = header_->session.load(std::memory_order_acquire);
-    generation = header_->generation.load(std::memory_order_acquire);
-    if (session != last_session_) {
-        last_session_ = session;
-        last_seq_ = 0;
-    }
-
-    // 第一遍挑序号 > last_seq_ 中最小的稳定槽（FIFO 顺序，避免跳过内嵌 IMU）。
-    int next_slot = -1;
-    uint64_t next_seq = 0;
-    for (int index = 0; index < slot_count_; ++index) {
-        const auto* candidate = slot(index);
-        const uint64_t before = candidate->seq_lock.load(std::memory_order_acquire);
-        if ((before & 1U) != 0U) {
-            continue;
-        }
-        const uint64_t seq = candidate->meta.seq;
-        if (candidate->seq_lock.load(std::memory_order_acquire) != before) {
-            continue;
-        }
-        if (seq > last_seq_ && (next_slot < 0 || seq < next_seq)) {
-            next_seq = seq;
-            next_slot = index;
-        }
-    }
-    if (next_slot < 0) {
-        return false;
-    }
-
-    const auto* chosen = slot(next_slot);
-    for (int attempt = 0; attempt < kMaxReadAttempts; ++attempt) {
-        const uint64_t before = chosen->seq_lock.load(std::memory_order_acquire);
-        if ((before & 1U) != 0U) {
-            continue;
-        }
-        const FrameMeta candidate = chosen->meta;
-        const uint64_t total = static_cast<uint64_t>(candidate.gray_bytes) + candidate.right_bytes + candidate.imu_bytes + candidate.depth_bytes + candidate.color_bytes;
-        if (candidate.seq != next_seq || total == 0 || total > header_->slot_payload_bytes) {
-            return false;  // 该槽已被写者覆盖，下一轮重新扫描
-        }
-        const auto* source = reinterpret_cast<const uint8_t*>(chosen) + kSlotHeaderBytes;
-        try {
-            payload.resize(static_cast<size_t>(total));
-        } catch (...) {
-            return false;
-        }
-        std::memcpy(payload.data(), source, static_cast<size_t>(total));
-        if (chosen->seq_lock.load(std::memory_order_acquire) != before) {
-            continue;
         }
         meta = candidate;
         last_seq_ = candidate.seq;

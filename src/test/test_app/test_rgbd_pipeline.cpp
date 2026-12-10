@@ -15,9 +15,7 @@ namespace {
 using namespace pure_uav;
 using namespace pure_uav::camera;
 void check(bool ok, const char* message) {
-    if (!ok) {
-        throw std::runtime_error(message);
-    }
+    if (!ok) throw std::runtime_error(message);
 }
 void near(double actual, double expected, const char* message) {
     check(std::isfinite(actual) && std::abs(actual - expected) < 1e-6, message);
@@ -39,11 +37,10 @@ void testPipeline() {
     stream.cx = stream.color_cx = 5;
     stream.cy = stream.color_cy = 6;
     publisher.activate(stream);
-    ShmChannelReader color;
-    ShmChannelReader vio;
+    ShmChannelReader color, vio;
     check(color.open(cfg.color_name, ChannelType::color, 100, &error), error.c_str());
     check(vio.open(cfg.vio_name, ChannelType::vio, 100, &error), error.c_str());
-    CameraFrames f;
+    OrbbecCamera::CameraFrames f;
     f.gray = cv::Mat(16, 16, CV_8UC1, cv::Scalar(42));
     f.depth_mm = cv::Mat(16, 16, CV_16UC1, cv::Scalar(2000));
     f.color_encoded = cv::Mat(1, 16 * 16 * 3, CV_8UC1, cv::Scalar(77));
@@ -55,8 +52,7 @@ void testPipeline() {
     f.has_depth = true;
     publisher.publish(f);
     FrameMeta meta;
-    uint64_t session = 0;
-    uint64_t generation = 0;
+    uint64_t session = 0, generation = 0;
     std::vector<uint8_t> payload;
     check(vio.readLatest(meta, payload, session, generation), "VIO frame missing");
     check(meta.gray_bytes == 256 && meta.depth_bytes == 512 && meta.color_bytes == 0 && payload.front() == 42, "VIO payload changed");
@@ -85,7 +81,7 @@ void testPipeline() {
     check(app::publishMissionTarget(target_channel.publisherFd(), detection::to_mission_target_packet(result, f.host_ns)), "target publish failed");
     app::MissionTargetPacket received;
     check(target_channel.latest(received, monotonicNs(), 1000000000), "target receive failed");
-    check((received.present != 0u) && (received.has_range != 0u) && received.sequence == f.seq && received.captured_ns == f.host_ns, "target packet lost frame identity/range");
+    check(received.present && received.has_range && received.sequence == f.seq && received.captured_ns == f.host_ns, "target packet lost frame identity/range");
     near(received.range_m, 2, "target packet range wrong");
     guidance::flight::GuidanceTargetSample target;
     check(detection::to_target_sample(result, 12345, target) && target.has_range, "guidance bridge lost range");
@@ -137,7 +133,7 @@ void testPipeline() {
     check(detection::unpackColorFrame(stream, meta, payload, encoded, error) && encoded.depth_mm.empty() && encoded.bytes.at<uint8_t>(0) == 77, "color-only offset wrong");
     check(!projector.update(encoded.depth_mm, 0), "empty depth retained projection");
     check(!fillTargetDepthRange(result, projector, color_us) && !result.has_range && result.range_m == 0, "lost depth retained distance");
-    check(detection::to_mission_target_packet(result, f.host_ns).has_range == 0u, "missing range fabricated in mission packet");
+    check(!detection::to_mission_target_packet(result, f.host_ns).has_range, "missing range fabricated in mission packet");
 }
 }  // namespace
 int main() {

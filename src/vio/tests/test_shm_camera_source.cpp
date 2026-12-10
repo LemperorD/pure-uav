@@ -72,7 +72,7 @@ struct Fixture {
         return m;
     }
     void publish(const FrameMeta& m) {
-        CHECK(writer.publish(m, gray, nullptr, nullptr, reinterpret_cast<const uint8_t*>(depth), nullptr));
+        CHECK(writer.publish(m, gray, reinterpret_cast<const uint8_t*>(depth), nullptr));
     }
 };
 

@@ -144,25 +144,18 @@ void printBoxes(const FrameResult& r, bool json, int64_t captured_host_ns = 0) {
         return;
     }
 
-    const bool tty = ::isatty(STDOUT_FILENO) != 0;
-    const char* c_reset = tty ? "\033[0m" : "";
-    const char* c_box = tty ? "\033[35m" : "";
-    const char* c_hit = tty ? "\033[1;95m" : "";
-    const char* c_dim = tty ? "\033[2m" : "";
-
     for (int i = 0; i < r.count; ++i) {
         const auto& b = r.boxes[i];
         std::printf(
-            "%sbox[%d] class=%d conf=%.4f x1=%.1f y1=%.1f x2=%.1f y2=%.1f "
-            "center=(%.1f,%.1f) size=%.1fx%.1f%s\n",
-            c_box, i, b.class_id, static_cast<double>(b.conf), static_cast<double>(b.x1), static_cast<double>(b.y1), static_cast<double>(b.x2), static_cast<double>(b.y2), 0.5 * (b.x1 + b.x2), 0.5 * (b.y1 + b.y2), static_cast<double>(b.x2 - b.x1), static_cast<double>(b.y2 - b.y1), c_reset);
+            "box[%d] class=%d conf=%.4f x1=%.1f y1=%.1f x2=%.1f y2=%.1f "
+            "center=(%.1f,%.1f) size=%.1fx%.1f\n",
+            i, b.class_id, static_cast<double>(b.conf), static_cast<double>(b.x1), static_cast<double>(b.y1), static_cast<double>(b.x2), static_cast<double>(b.y2), 0.5 * (b.x1 + b.x2), 0.5 * (b.y1 + b.y2), static_cast<double>(b.x2 - b.x1), static_cast<double>(b.y2 - b.y1));
     }
     if (r.present) {
-        std::printf("%smain target: class=%d conf=%.4f u=%.1f v=%.1f w=%.1f h=%.1f has_range=%s range_m=%.4f%s\n", c_hit, r.class_id, r.conf, r.u_px, r.v_px, r.w_px, r.h_px, r.has_range ? "true" : "false", r.range_m, c_reset);
+        std::printf("main target: class=%d conf=%.4f u=%.1f v=%.1f w=%.1f h=%.1f has_range=%s range_m=%.4f\n", r.class_id, r.conf, r.u_px, r.v_px, r.w_px, r.h_px, r.has_range ? "true" : "false", r.range_m);
     } else {
-        std::printf("%smain target: present=false%s\n", c_dim, c_reset);
+        std::printf("main target: present=false\n");
     }
-    std::fflush(stdout);
 }
 
 cv::Mat drawAnnotated(const cv::Mat& bgr, const FrameResult& r) {
@@ -388,16 +381,11 @@ int runCamera(const RuntimeConfig& cfg, const std::string& shm_name, int shm_tim
         const auto now = std::chrono::steady_clock::now();
         if (now - last_report >= std::chrono::seconds(1)) {
             const auto stats = runtime.stats();
-            FILE* stats_out = json ? stderr : stdout;
-            const bool tty = ::isatty(fileno(stats_out)) != 0;
-            const char* c_reset = tty ? "\033[0m" : "";
-            const char* c_det = (tty && stats.detected > 0) ? "\033[1;95m" : "";
-            std::fprintf(stats_out,
+            std::fprintf(json ? stderr : stdout,
                          "[stats] submitted=%llu replaced=%llu rate_limited=%llu stale=%llu "
-                         "processed=%llu %sdetected=%llu%s infer=%.2f ms roi_frames=%llu roi_fallback=%llu last_error=%s\n",
-                         static_cast<unsigned long long>(stats.submitted), static_cast<unsigned long long>(stats.replaced), static_cast<unsigned long long>(stats.rate_limited), static_cast<unsigned long long>(stats.stale), static_cast<unsigned long long>(stats.processed), c_det,
-                         static_cast<unsigned long long>(stats.detected), c_reset, stats.last_infer_ms, static_cast<unsigned long long>(stats.roi_frames), static_cast<unsigned long long>(stats.roi_fallback), stats.last_error.empty() ? "-" : stats.last_error.c_str());
-            std::fflush(stats_out);
+                         "processed=%llu detected=%llu infer=%.2f ms roi_frames=%llu roi_fallback=%llu last_error=%s\n",
+                         static_cast<unsigned long long>(stats.submitted), static_cast<unsigned long long>(stats.replaced), static_cast<unsigned long long>(stats.rate_limited), static_cast<unsigned long long>(stats.stale), static_cast<unsigned long long>(stats.processed),
+                         static_cast<unsigned long long>(stats.detected), stats.last_infer_ms, static_cast<unsigned long long>(stats.roi_frames), static_cast<unsigned long long>(stats.roi_fallback), stats.last_error.empty() ? "-" : stats.last_error.c_str());
             last_report = now;
         }
 

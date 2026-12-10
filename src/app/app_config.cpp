@@ -9,7 +9,6 @@
 #include <sstream>
 #include <stdexcept>
 #include <utility>
-#include <vector>
 
 namespace pure_uav::app {
 namespace {
@@ -109,7 +108,7 @@ bool loadAppConfig(const std::string& app_name, const ConfigOverrides& overrides
         keys(vio_top, {"vio"}, "root");
         const auto vio = vio_top["vio"];
         require(vio && vio.IsMap(), "Missing vio mapping in " + c.vio_path);
-        keys(vio, {"use_depth_init", "init_vel_zero", "static_init", "online_timeoffset", "imu_to_body_rpy", "input", "pose"}, "vio");
+        keys(vio, {"use_depth_init", "init_vel_zero", "static_init", "online_timeoffset", "input", "pose"}, "vio");
         c.vio.config_dir = capture.vio_config_dir;
         c.vio.verbose = false;
         c.vio.quiet_runtime = true;
@@ -118,18 +117,6 @@ bool loadAppConfig(const std::string& app_name, const ConfigOverrides& overrides
         read(vio, "init_vel_zero", c.vio.init_vel_zero);
         read(vio, "static_init", c.vio.static_init);
         read(vio, "online_timeoffset", c.vio.estimate_camera_timeoffset);
-        // IMU 焊在相机板上，IMU 系到机体系的安装旋转必须显式给出（度，ZYX 顺序）。
-        if (vio["imu_to_body_rpy"]) {
-            const auto rpy = vio["imu_to_body_rpy"].as<std::vector<double>>();
-            require(rpy.size() == 3U, "vio.imu_to_body_rpy must be [roll_deg, pitch_deg, yaw_deg]");
-            constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
-            const double cr = std::cos(rpy[0] * kDegToRad), sr = std::sin(rpy[0] * kDegToRad);
-            const double cp = std::cos(rpy[1] * kDegToRad), sp = std::sin(rpy[1] * kDegToRad);
-            const double cy = std::cos(rpy[2] * kDegToRad), sy = std::sin(rpy[2] * kDegToRad);
-            c.vio.R_imu_to_body << cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr,
-                                    sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr,
-                                    -sp,     cp * sr,                cp * cr;
-        }
         const auto input = vio["input"];
         keys(input, {"shm_vio", "shm_vio_right"}, "vio.input");
         read(input, "shm_vio", c.camera.channel);
