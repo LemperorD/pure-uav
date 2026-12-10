@@ -214,7 +214,7 @@ cd ~/test_drone_run
 | 时刻 | 动作 |
 | --- | --- |
 | 启动前 | 遥控器停在 **POSCTL**，确认**未解锁**，手离摇杆 |
-| `自检通过 17/17` | 什么都不做 |
+| `自检通过 18/18` | 什么都不做 |
 | `已解锁` | 不要碰杆（杆量会让 PX4 抢回 POSCTL） |
 | `模式已切换: AUTO_TAKEOFF` / `OFFBOARD` | 手放模式开关上待命 |
 | `已落地` / `完成` | 可以上前收拾 |
@@ -229,7 +229,7 @@ cd ~/test_drone_run
 | --- | --- | --- | --- |
 | `CONFIG` | YAML 合法 | — | 退出码 2 |
 | `WAIT_LINK` | 锁到 sysid=1/compid=1 心跳 | 10 s | 退出码 1 |
-| `PREFLIGHT` | 17 项全过（见 §9.1） | — | `safeAbort`，退出码 1 |
+| `PREFLIGHT` | 18 项全过（见 §9.1） | — | `safeAbort`，退出码 1 |
 | `GROUND_REF` | 20 帧 z 标准差 ≤ 0.05 m | — | 中止，不解锁 |
 | `ARM` | ACK accepted 且进入 armed | 5 s | 中止 |
 | `TAKEOFF_MODE` | 切 `AUTO_TAKEOFF` 生效 | 5 s | 中止 |
@@ -242,7 +242,7 @@ cd ~/test_drone_run
 
 硬上限写死在源码：起飞 ≤ 3.0 m、悬停 ≤ 60 s、OFFBOARD 10~50 Hz、各类超时 ≤ 120 s。
 
-### 9.1 预检 17 项
+### 9.1 预检 18 项
 
 | # | 名称 | 判据 |
 | --- | --- | --- |
@@ -263,6 +263,16 @@ cd ~/test_drone_run
 | 15 | `local_position_finite` | 位置/速度有限 |
 | 16 | `vertical_speed_small` | `|vz| ≤ 0.2 m/s` |
 | 17 | `reconnect_stable` | 重连计数未变 |
+| 18 | `position_valid` | EKF `ESTIMATOR_STATUS.flags` 含 attitude/pos_horiz_abs/pos_vert_abs，且（`link.require_global_position: true` 时）收得到 `GLOBAL_POSITION_INT` 且 lat/lon 非零 |
+
+第 18 项是**位置可信度**判据，专门补一个坑：`LOCAL_POSITION_NED` 只给数值、不给你"这数可不可信"。EKF 只融合到局部位置（VIO 在跑、但没有 GPS 或原点）时，位置消息照样 20~50 Hz 更新、数值平滑、方差极小，前 17 项全能过，最后被 PX4 用一句 `Arming denied: Resolve system health failures first` 拒掉。加了这一项之后，报错点前移到本程序日志：
+
+```text
+[PREFLIGHT][ERROR] position_valid: GLOBAL_POSITION_INT 未收到: PX4 没有全局位置，解锁必被 failsafe 拒（globalPositionAgeMs=-1）
+[PREFLIGHT][ERROR] 自检失败，禁止解锁
+```
+
+同一个判据也在 `captureGroundReference` 入口复用一次：位置不可信时直接拒绝锁定 `ground_z`，避免把起飞高度锁在一个假基准上。
 
 ---
 
@@ -275,7 +285,7 @@ cd ~/test_drone_run
 ```text
 [..][CONFIG][INFO]       配置加载成功: .../config/test_drone.yaml
 [..][WAIT_LINK][INFO]    ...
-[..][PREFLIGHT][INFO]    自检通过 17/17
+[..][PREFLIGHT][INFO]    自检通过 18/18
 [..][GROUND_REF][INFO]   ...
 [..][ARM][INFO]          已解锁: mode=POSCTL
 [..][TAKEOFF_MODE][INFO] 爬升由 PX4 闭环执行: 要 0.4 m/s 需在 QGC 设 MPC_TKO_SPEED=0.4、MPC_ACC_UP_MAX=0.4
@@ -312,7 +322,7 @@ cd ~/test_drone_run
 
 ## 12 首飞检查清单
 
-1. **拆桨空跑**：确认 `自检通过 17/17` → `已解锁` → 模式切换 → OFFBOARD 预推流 → `NAV_LAND` → `降落并解除武装完成`，全程无 error；
+1. **拆桨空跑**：确认 `自检通过 18/18` → `已解锁` → 模式切换 → OFFBOARD 预推流 → `NAV_LAND` → `降落并解除武装完成`，全程无 error；
 2. 装桨后先 `takeoff_altitude_m: 0.4~0.5`、`hover_s: 5`；
 3. 场地净空 ≥ 3 m，人员离桨平面 2 m 以上；
 4. 盯 `CLIMB` 的高度行：`alt` 应单调靠近目标，`vz` 不超过 `climb_max_mps`；
@@ -327,6 +337,8 @@ cd ~/test_drone_run
 | `not_armed: isArmed=1` | 手动先解锁了 | 上锁后重跑 |
 | `mode_safe: mode=OFFBOARD` | 遥控器切到 OFFBOARD | 拨回 POSCTL |
 | `local_position_fresh: ...` | VIO 没喂 / `EKF2_EV_CTRL` 没开 | 查 VIO 与参数 |
+| `position_valid: GLOBAL_POSITION_INT 未收到` | EKF 只有局部位置，没有全局位置（无 GPS、也没设原点）；PX4 会以 `global_position_invalid` 拒绝解锁 | 开 GPS 融合，或用 `MAV_CMD_SET_GPS_GLOBAL_ORIGIN` 设原点；确认可用后也可 `require_global_position: false` 关掉该项 |
+| `position_valid: EKF flags=... 缺 pos_horiz_abs` | EKF 水平位置未收敛（VIO 刚起 / 丢帧） | 等 VIO 收敛或检查视觉链路 |
 | `battery_level_ok: remaining=0% < 30%` | 电池未校准或电量低 | QGC 校准 / 换电池 |
 | `解锁被拒绝: result=... text=...` | EKF 未 ready、无 GPS 未放行、电池告警 | 看 QGC STATUSTEXT |
 | `切换 AUTO_TAKEOFF 被拒绝` | 固件对 AUTO_TAKEOFF 处理不同 | 改用 `--self-takeoff` |
@@ -341,3 +353,4 @@ cd ~/test_drone_run
 | 日期 | 变更 |
 | --- | --- |
 | 2026-12-11 | 新增 `takeoff.climb_max_mps`（0.4）与 `takeoff.climb_accel_mps2`（0.4）；`selfTakeoff` 改为加速度受限的速度斜坡，垂速不再阶跃；`CLIMB` 日志打印 `cmd` 与限幅 |
+| 2026-12-11 | 新增预检第 18 项 `position_valid`（EKF 收敛标志 + 全局位置）与 `link.require_global_position`；`captureGroundReference` 入口复用同一判据，位置不可信时拒绝锁定 `ground_z` |

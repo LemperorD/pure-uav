@@ -98,6 +98,14 @@ class Communicator {
     bool getAttitude(Attitude& out, int max_age_ms, int64_t* received_ns) const;
     bool getBattery(Battery& out) const;              // 电量
     bool getLocalPosition(LocalPosition& out) const;  // 位置和速度
+    // 【2026-12-11】EKF 估计器收敛标志（ESTIMATOR_STATUS）。
+    // 返回 false = 没收到或超过 max_age_ms 没更新；取出后按 msg.hpp 的 kEstimator* 位判断。
+    bool getEstimatorStatus(EstimatorStatus& out, int max_age_ms) const;
+    int64_t estimatorStatusAgeMs() const;
+    // 【2026-12-11】全局位置（GLOBAL_POSITION_INT）。PX4 没有全局位置时根本不发这条消息，
+    // 所以"收得到 + lat/lon 非零"就等于"PX4 认为有全局位置，解锁不会被 failsafe 拦"。
+    bool getGlobalPosition(GlobalPosition& out, int max_age_ms) const;
+    int64_t globalPositionAgeMs() const;
     bool getLocalPosition(LocalPosition& out, int max_age_ms) const;
     bool getLocalPosition(LocalPosition& out, int max_age_ms, int64_t* received_ns) const;
     bool getImu(ImuData& out) const;            // IMU数据
@@ -205,6 +213,8 @@ class Communicator {
     std::atomic<uint32_t> count_highres_imu_{0};
     std::atomic<uint32_t> count_battery_{0};
     std::atomic<uint32_t> count_system_time_{0};
+    std::atomic<uint32_t> count_estimator_status_{0};
+    std::atomic<uint32_t> count_global_position_{0};
 
     // 每种数据一把锁
     mutable std::mutex landed_mutex_;
@@ -214,14 +224,20 @@ class Communicator {
     mutable std::mutex local_position_mutex_;
     mutable std::mutex imu_mutex_;
     mutable std::mutex system_time_mutex_;
+    mutable std::mutex estimator_status_mutex_;
+    mutable std::mutex global_position_mutex_;
     Attitude attitude_;        // roll  pitch  yaw  rad   四元数
     Battery battery_;          // V  百分比剩余电量
     LocalPosition local_pos_;  // 速度与位置 m/s   m
     ImuData imu_;              // 角速度 rad/s  加速度m/s*s  时间戳us 由数量级判断是什么时间戳
     SystemTime system_time_;   // 时间戳  UNIX时间us   飞控开机时间ms
+    EstimatorStatus estimator_status_;  // EKF 收敛标志
+    GlobalPosition global_pos_;         // 全局位置（是否收到 = 有没有全局位置）
     std::atomic<int64_t> last_attitude_ns_{0};
     std::atomic<int64_t> last_local_position_ns_{0};
     std::atomic<int64_t> last_system_time_ns_{0};
+    std::atomic<int64_t> last_estimator_status_ns_{0};
+    std::atomic<int64_t> last_global_position_ns_{0};
     // 下视测距单值缓存：只有一路朝下传感器，不需要队列。
     mutable std::mutex distance_mutex_;
     DistanceDown distance_down_;

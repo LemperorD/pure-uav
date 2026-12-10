@@ -8,3 +8,11 @@ communicate:
     highres_imu_us: 5000
     battery_us: 1000000
     system_time_us: 1000000
+    # EKF 收敛标志（ESTIMATOR_STATUS）上报间隔，微秒。5 Hz。
+    # 用来判断"位置数值可不可信"：EKF 没融合到水平位置时，LOCAL_POSITION_NED 依旧按
+    # 20~50 Hz 发平滑数值，只有这一路能看出 xy 无效。
+    estimator_status_us: 200000
+    # 全局位置（GLOBAL_POSITION_INT）上报间隔，微秒。3 Hz。
+    # 只用来判断 PX4 有没有全局位置：没有时 PX4 压根不发这条消息，且会因
+    # failsafe_flags.global_position_invalid 拒绝解锁。
+    global_position_us: 333333

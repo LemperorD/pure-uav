@@ -39,6 +39,8 @@ bool loadCommConfig(const std::string& yaml_path, CommConfig& cfg) {
             if (s["highres_imu_us"]) cfg.highres_imu_interval_us = s["highres_imu_us"].as<int>();
             if (s["battery_us"]) cfg.battery_interval_us = s["battery_us"].as<int>();
             if (s["system_time_us"]) cfg.system_time_interval_us = s["system_time_us"].as<int>();
+            if (s["estimator_status_us"]) cfg.estimator_status_interval_us = s["estimator_status_us"].as<int>();
+            if (s["global_position_us"]) cfg.global_position_interval_us = s["global_position_us"].as<int>();
         }
         return true;
     } catch (const YAML::Exception& e) {

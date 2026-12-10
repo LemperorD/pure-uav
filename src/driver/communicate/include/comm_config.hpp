@@ -16,6 +16,11 @@ struct CommConfig {
     int highres_imu_interval_us = 10000;     // IMU 100Hz
     int battery_interval_us = 1000000;       // 电量 1Hz
     int system_time_interval_us = 1000000;   // 时间同步 1Hz
+    // 【2026-12-11】EKF 收敛标志（ESTIMATOR_STATUS）5Hz：起飞预检与地面参考锁定要用，
+    // 判断"位置是否有效"，不追求高频。
+    int estimator_status_interval_us = 200000;
+    // 全局位置（GLOBAL_POSITION_INT）上报间隔，微秒。3 Hz 足够判断"有没有全局位置"。
+    int global_position_interval_us = 333333;
     // 【2026-10-29】目标飞控身份。0 = 自动锁定（首个"像飞控"的心跳）。
     // 锁定后只接受该 sysid/compid 的心跳与数据；地面站/机载计算机/其他飞行器一律忽略。
     uint8_t fcu_sysid = 0;

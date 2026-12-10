@@ -131,6 +131,13 @@ struct TestDroneConfig {
     int attitude_max_age_ms = 200;
     int local_position_max_age_ms = 200;
     int system_time_max_age_ms = 2000;
+    // 【2026-12-11】EKF 收敛标志（ESTIMATOR_STATUS）最大允许年龄。超过即视为没有可信的位置结论。
+    int estimator_max_age_ms = 1000;
+    // 是否把"PX4 有全局位置"作为起飞前置条件。默认 true：
+    // 没有全局位置时，PX4 的 failsafe_flags.global_position_invalid 会让解锁必然被拒
+    // （仿真已实测：无 GPS/原点时 Arming denied: Resolve system health failures first）。
+    // 若某版飞控确实允许无全局位置解锁，可设 false 关掉这一条。
+    bool require_global_position = true;
 
     int ack_timeout_ms = 2000;
     int arm_timeout_s = 5;
@@ -210,6 +217,19 @@ bool readDouble(const YAML::Node& node, const char* key, double& out, std::strin
     return true;
 }
 
+bool readBool(const YAML::Node& node, const char* key, bool& out, std::string& error) {
+    if (!node || !node[key]) {
+        return true;
+    }
+    try {
+        out = node[key].as<bool>();
+    } catch (const YAML::Exception&) {
+        error = std::string("键 ") + key + " 不是布尔值（true/false）";
+        return false;
+    }
+    return true;
+}
+
 bool readFloat(const YAML::Node& node, const char* key, float& out, std::string& error) {
     double value = static_cast<double>(out);
     if (!readDouble(node, key, value, error)) {
@@ -247,6 +267,9 @@ bool validateConfig(const TestDroneConfig& cfg, std::string& error) {
     }
     if (cfg.system_time_max_age_ms < 500 || cfg.system_time_max_age_ms > 5000) {
         return rangeError("link.system_time_max_age_ms", cfg.system_time_max_age_ms, "[500, 5000]", error);
+    }
+    if (cfg.estimator_max_age_ms < 100 || cfg.estimator_max_age_ms > 5000) {
+        return rangeError("link.estimator_max_age_ms", cfg.estimator_max_age_ms, "[100, 5000]", error);
     }
     if (cfg.ack_timeout_ms < 200 || cfg.ack_timeout_ms > 10000) {
         return rangeError("command.ack_timeout_ms", cfg.ack_timeout_ms, "[200, 10000]", error);
@@ -329,11 +352,11 @@ bool loadConfig(const std::string& path, TestDroneConfig& cfg, std::string& erro
     }
 
     const YAML::Node link = root["link"];
-    if (!checkKeys(link, {"timeout_s", "heartbeat_max_age_ms", "attitude_max_age_ms", "local_position_max_age_ms", "system_time_max_age_ms"}, "link", error)) {
+    if (!checkKeys(link, {"timeout_s", "heartbeat_max_age_ms", "attitude_max_age_ms", "local_position_max_age_ms", "system_time_max_age_ms", "estimator_max_age_ms", "require_global_position"}, "link", error)) {
         return false;
     }
     if (!readInt(link, "timeout_s", cfg.link_timeout_s, error) || !readInt(link, "heartbeat_max_age_ms", cfg.heartbeat_max_age_ms, error) || !readInt(link, "attitude_max_age_ms", cfg.attitude_max_age_ms, error) || !readInt(link, "local_position_max_age_ms", cfg.local_position_max_age_ms, error) ||
-        !readInt(link, "system_time_max_age_ms", cfg.system_time_max_age_ms, error)) {
+        !readInt(link, "system_time_max_age_ms", cfg.system_time_max_age_ms, error) || !readInt(link, "estimator_max_age_ms", cfg.estimator_max_age_ms, error) || !readBool(link, "require_global_position", cfg.require_global_position, error)) {
         return false;
     }
 
@@ -614,7 +637,7 @@ bool waitLink(TestContext& ctx) {
 //  preflight
 // ============================================================================
 
-constexpr std::size_t kPreflightCheckCount = 17;
+constexpr std::size_t kPreflightCheckCount = 18;
 
 struct CheckItem {
     const char* name = "";
@@ -648,6 +671,19 @@ bool runPreflight(TestContext& ctx) {
     const bool position_finite = position_ok && std::isfinite(position.x) && std::isfinite(position.y) && std::isfinite(position.z) && std::isfinite(position.vx) && std::isfinite(position.vy) && std::isfinite(position.vz);
     const bool vertical_speed_ok = position_ok && std::fabs(static_cast<double>(position.vz)) <= ctx.cfg.max_vertical_speed_mps;
 
+    // 【2026-12-11】位置"有效性"：LOCAL_POSITION_NED 只给数值不给可信度，必须看 EKF 的
+    // ESTIMATOR_STATUS.flags。EKF 没融合到水平位置时，位置消息照样 20~50 Hz 更新、
+    // 数值平滑、方差极小（仿真里 GROUND_REF 甚至锁出 stddev=0.001 m 的假高度），
+    // 只查"新鲜 + 无 NaN"的旧判据放得住，最后靠 PX4 拒解锁兜底，报错点又远又难查。
+    EstimatorStatus estimator;
+    const bool estimator_ok = ctx.comm.getEstimatorStatus(estimator, ctx.cfg.estimator_max_age_ms);
+    constexpr uint16_t kRequiredEstimatorFlags = kEstimatorAttitude | kEstimatorPosHorizAbs | kEstimatorPosVertAbs;
+    const bool estimator_converged = estimator_ok && (estimator.flags & kRequiredEstimatorFlags) == kRequiredEstimatorFlags;
+    GlobalPosition global_pos;
+    const bool global_ok = ctx.comm.getGlobalPosition(global_pos, ctx.cfg.estimator_max_age_ms);
+    const bool global_valid = global_ok && global_pos.valid();
+    const bool position_valid = estimator_converged && (!ctx.cfg.require_global_position || global_valid);
+
     const std::uint32_t mode = ctx.comm.getCustomMode();
     const bool mode_safe = mode != 0 && mode != px4_mode::OFFBOARD && mode != px4_mode::AUTO_TAKEOFF && mode != px4_mode::AUTO_LAND && mode != px4_mode::AUTO_MISSION && mode != px4_mode::AUTO_RTL;
 
@@ -669,6 +705,23 @@ bool runPreflight(TestContext& ctx) {
     setCheck(checks, 14, "local_position_finite", position_finite, "位置或速度含 NaN/Inf");
     setCheck(checks, 15, "vertical_speed_small", vertical_speed_ok, "vz=" + fixed(static_cast<double>(position.vz)));
     setCheck(checks, 16, "reconnect_stable", ctx.reconnect_count == ctx.comm.reconnectCount(), "reconnectCount=" + std::to_string(ctx.comm.reconnectCount()));
+    {
+        // 缺哪一项就点名，省得再回头去猜"为什么 PX4 拒绝解锁"。
+        std::string reason;
+        if (!estimator_ok) {
+            reason = "estimatorStatusAgeMs=" + std::to_string(ctx.comm.estimatorStatusAgeMs());
+        } else if (!estimator_converged) {
+            reason = "EKF flags=" + std::to_string(estimator.flags);
+            if ((estimator.flags & kEstimatorAttitude) == 0) reason += " 缺 attitude";
+            if ((estimator.flags & kEstimatorPosHorizAbs) == 0) reason += " 缺 pos_horiz_abs";
+            if ((estimator.flags & kEstimatorPosVertAbs) == 0) reason += " 缺 pos_vert_abs";
+        } else if (!global_ok) {
+            reason = "GLOBAL_POSITION_INT 未收到: PX4 没有全局位置，解锁必被 failsafe 拒（globalPositionAgeMs=" + std::to_string(ctx.comm.globalPositionAgeMs()) + "）";
+        } else {
+            reason = "全球位置为 0: lat=" + std::to_string(global_pos.lat) + " lon=" + std::to_string(global_pos.lon);
+        }
+        setCheck(checks, 17, "position_valid", position_valid, reason);
+    }
 
     const bool pass = std::all_of(checks.begin(), checks.end(), [](const CheckItem& item) { return item.ok == 1; });
     for (const auto& item : checks) {
@@ -678,7 +731,7 @@ bool runPreflight(TestContext& ctx) {
     }
 
     if (pass) {
-        ctx.log.info(Phase::kPreflight, "自检通过 17/17");
+        ctx.log.info(Phase::kPreflight, "自检通过 18/18");
     } else {
         ctx.log.error(Phase::kPreflight, "自检失败，禁止解锁");
     }
@@ -690,6 +743,28 @@ bool runPreflight(TestContext& ctx) {
 // ============================================================================
 
 bool captureGroundReference(TestContext& ctx) {
+    // 【2026-12-11】锁地面高度前必须先确认"这个 z 是可信的"。
+    // 旧逻辑只查消息新鲜度和方差：EKF 没有水平/垂直绝对位置时，z 会是一条平滑的假值，
+    // 方差小得漂亮（仿真实测 stddev=0.001 m），于是 ground_z 锁在一个错的高度上，
+    // 整段起飞高度跟着整体偏移，而且日志上看不出任何异常。
+    {
+        EstimatorStatus estimator;
+        constexpr uint16_t kRequired = kEstimatorAttitude | kEstimatorPosHorizAbs | kEstimatorPosVertAbs;
+        if (!ctx.comm.getEstimatorStatus(estimator, ctx.cfg.estimator_max_age_ms)) {
+            ctx.log.error(Phase::kGroundReference, "拒绝锁定地面参考: EKF 标志未就绪 estimatorStatusAgeMs=" + std::to_string(ctx.comm.estimatorStatusAgeMs()));
+            return false;
+        }
+        if ((estimator.flags & kRequired) != kRequired) {
+            ctx.log.error(Phase::kGroundReference, "拒绝锁定地面参考: EKF 未收敛 flags=" + std::to_string(estimator.flags) + "（要求 " + std::to_string(static_cast<int>(kRequired)) + "）");
+            return false;
+        }
+        GlobalPosition global_pos;
+        if (ctx.cfg.require_global_position && !(ctx.comm.getGlobalPosition(global_pos, ctx.cfg.estimator_max_age_ms) && global_pos.valid())) {
+            ctx.log.error(Phase::kGroundReference, "拒绝锁定地面参考: PX4 无全局位置（解锁也会被拒）");
+            return false;
+        }
+    }
+
     double sum = 0.0;
     double sum_sq = 0.0;
     double sum_x = 0.0;

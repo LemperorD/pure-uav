@@ -205,6 +205,14 @@ void Communicator::invalidateTelemetry() {
         std::lock_guard<std::mutex> lock(system_time_mutex_);
         last_system_time_ns_.store(0);
     }
+    {
+        std::lock_guard<std::mutex> lock(estimator_status_mutex_);
+        last_estimator_status_ns_.store(0);
+    }
+    {
+        std::lock_guard<std::mutex> lock(global_position_mutex_);
+        last_global_position_ns_.store(0);
+    }
 }
 
 void Communicator::clearImuQueue() {
@@ -418,6 +426,32 @@ void Communicator::recvLoop() {
                             local_pos_.vy = lp.vy;
                             local_pos_.vz = lp.vz;
                             last_local_position_ns_.store(steadyNowNs());
+                            break;
+                        }
+                        case MAVLINK_MSG_ID_ESTIMATOR_STATUS: {  // EKF 收敛标志
+                            // 位置"可不可信"只能从这里拿：LOCAL_POSITION_NED 自身不带有效位。
+                            mavlink_estimator_status_t es;
+                            mavlink_msg_estimator_status_decode(&msg, &es);
+                            {
+                                std::lock_guard<std::mutex> lk(estimator_status_mutex_);
+                                estimator_status_.flags = es.flags;
+                            }
+                            count_estimator_status_.fetch_add(1);
+                            last_estimator_status_ns_.store(steadyNowNs());
+                            break;
+                        }
+                        case MAVLINK_MSG_ID_GLOBAL_POSITION_INT: {  // 全局位置（有没有 = 能不能解锁）
+                            mavlink_global_position_int_t gp;
+                            mavlink_msg_global_position_int_decode(&msg, &gp);
+                            {
+                                std::lock_guard<std::mutex> lk(global_position_mutex_);
+                                global_pos_.time_boot_ms = gp.time_boot_ms;
+                                global_pos_.lat = gp.lat;
+                                global_pos_.lon = gp.lon;
+                                global_pos_.alt = gp.alt;
+                            }
+                            count_global_position_.fetch_add(1);
+                            last_global_position_ns_.store(steadyNowNs());
                             break;
                         }
                         case MAVLINK_MSG_ID_DISTANCE_SENSOR: {  // 下视测距（cm）
@@ -861,6 +895,10 @@ void Communicator::requestDefaultStreams() {
     requestMessageInterval(MAVLINK_MSG_ID_BATTERY_STATUS, cfg_.battery_interval_us);
     requestMessageInterval(MAVLINK_MSG_ID_SYSTEM_TIME, cfg_.system_time_interval_us);
     requestMessageInterval(MAVLINK_MSG_ID_EXTENDED_SYS_STATE, 1000000);
+    // EKF 收敛标志 5 Hz：起飞前判断"位置是否有效"用，不需要更高频。
+    requestMessageInterval(MAVLINK_MSG_ID_ESTIMATOR_STATUS, cfg_.estimator_status_interval_us);
+    // 全局位置 3 Hz：只用来判断"PX4 有没有全局位置"，不参与控制。
+    requestMessageInterval(MAVLINK_MSG_ID_GLOBAL_POSITION_INT, cfg_.global_position_interval_us);
     // 下视测距 50 Hz：撞击段从板上 0.4 m 压到板心只有约 0.5 s，20 Hz 的采样间隔
     // 对应 0.02 m 的漏检量，足够；再高会挤占同一链路的 IMU 带宽。
     requestMessageInterval(MAVLINK_MSG_ID_DISTANCE_SENSOR, 20000);
@@ -901,6 +939,32 @@ bool Communicator::getLocalPosition(LocalPosition& out, int max_age_ms, int64_t*
     if (received_ns) *received_ns = last_local_position_ns_.load();
     out = local_pos_;
     return true;
+}
+
+bool Communicator::getEstimatorStatus(EstimatorStatus& out, int max_age_ms) const {
+    std::lock_guard<std::mutex> lk(estimator_status_mutex_);
+    if (!connected_.load() || !telemetryFresh(last_estimator_status_ns_.load(), max_age_ms)) return false;
+    out = estimator_status_;
+    return true;
+}
+
+int64_t Communicator::estimatorStatusAgeMs() const {
+    std::lock_guard<std::mutex> lock(estimator_status_mutex_);
+    const auto stamp = last_estimator_status_ns_.load();
+    return connected_.load() && stamp != 0 ? (steadyNowNs() - stamp) / 1000000LL : -1;
+}
+
+bool Communicator::getGlobalPosition(GlobalPosition& out, int max_age_ms) const {
+    std::lock_guard<std::mutex> lk(global_position_mutex_);
+    if (!connected_.load() || !telemetryFresh(last_global_position_ns_.load(), max_age_ms)) return false;
+    out = global_pos_;
+    return true;
+}
+
+int64_t Communicator::globalPositionAgeMs() const {
+    std::lock_guard<std::mutex> lock(global_position_mutex_);
+    const auto stamp = last_global_position_ns_.load();
+    return connected_.load() && stamp != 0 ? (steadyNowNs() - stamp) / 1000000LL : -1;
 }
 
 bool Communicator::getImu(ImuData& out) const {

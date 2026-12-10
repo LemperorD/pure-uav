@@ -32,6 +32,37 @@ struct LocalPosition {
     float vx = 0.0F, vy = 0.0F, vz = 0.0F;  // 速度（m/s）
 };
 
+// EKF 估计器健康（MAVLink ESTIMATOR_STATUS.flags）。
+// 为什么需要它：LOCAL_POSITION_NED 只报"数"，不报"这个数是否可信"。EKF 没有水平位置时
+// 依然按 20~50 Hz 发一串 (x,y,z)、数值平滑且方差极小，只看"消息新鲜 + 无 NaN"的预检
+// 完全挡不住——仿真里就出现过 xy 无效、GROUND_REF 却锁出 stddev=0.001 m 的假高度。
+struct EstimatorStatus {
+    uint16_t flags = 0;  // MAVLink ESTIMATOR_* 位，见下方 kEstimator*
+};
+
+// ESTIMATOR_STATUS.flags 里本工程用到的位（取值与 MAVLink 标准一致）
+constexpr uint16_t kEstimatorAttitude = 1U << 0;     // 姿态有效
+constexpr uint16_t kEstimatorPosHorizAbs = 1U << 4;  // 水平绝对位置有效（真机=VIO/GPS 融合，仿真=GPS 融合）
+constexpr uint16_t kEstimatorPosVertAbs = 1U << 5;   // 垂直绝对位置有效（气压/测距/视觉高度）
+
+// 飞控的"全局位置"（MAVLink GLOBAL_POSITION_INT）。
+// 为什么单看 EstimatorStatus 不够：EKF 只有局部位置（VIO 已融合、但没有 GPS/原点）时，
+// flags 里的 pos_horiz_abs 照样是 1，而 PX4 会因为 failsafe_flags.global_position_invalid
+// 拒绝解锁（"Resolve system health failures first"）。实测该场景下 PX4 干脆不发
+// GLOBAL_POSITION_INT；一旦有了全局位置（GPS 融合或设过原点）立刻按 3 Hz 冒出来。
+// 所以"能不能解锁"这一条只能用它来判断。
+struct GlobalPosition {
+    uint32_t time_boot_ms = 0;
+    int32_t lat = 0;  // 纬度 1e7 度
+    int32_t lon = 0;  // 经度 1e7 度
+    int32_t alt = 0;  // 海拔 mm
+    static constexpr double kLatLonScale = 1e-7;
+    static constexpr double kAltScale = 1e-3;
+    bool valid() const {
+        return lat != 0 || lon != 0;
+    }
+};
+
 // 下视测距（MAVLink DISTANCE_SENSOR 原始报文）。
 // 仿真里由 Gazebo 的 lidar_down 经注入端口并入 MAVLink 上行流；PX4 侧 EKF2_RNG_CTRL=0
 // 不融合，所以 EKF 的 dist_bottom_valid 恒为 0，只有这里拿到的原始值可用。

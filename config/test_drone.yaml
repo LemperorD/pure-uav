@@ -24,6 +24,19 @@ link:
   local_position_max_age_ms: 200
   # SYSTEM_TIME 消息最大允许年龄。范围 [500, 5000] ms。
   system_time_max_age_ms: 2000
+  # EKF 收敛标志（ESTIMATOR_STATUS）最大允许年龄。范围 [100, 5000] ms。
+  # 预检第 18 项 estimator_converged 和"锁定地面参考"都用它：
+  # 要求 pos_horiz_abs / pos_vert_abs / attitude 三位同时置位，否则拒绝解锁、拒绝锁 ground_z。
+  # 真机上这三位由 VIO（EKF2_EV_CTRL）或 GPS 融合给出；VIO 没起/没收敛时，飞控照样按
+  # 20~50 Hz 发位置消息，数值平滑、方差极小，只有这里能看出来它不可信。
+  estimator_max_age_ms: 1000
+  # 是否把"PX4 有全局位置（GLOBAL_POSITION_INT）"作为起飞前置条件，默认 true。
+  # 理由：PX4 只融合到局部位置（VIO 在跑但没有 GPS/原点）时，EKF flags 全是绿的、
+  # 位置数值也正常，但 failsafe_flags.global_position_invalid 会让解锁必被拒。
+  # 仿真里就是靠这一位才提前拦住（日志：GLOBAL_POSITION_INT 未收到）。
+  # 真机上要满足它：GPS 定位正常，或用 MAV_CMD_SET_GPS_GLOBAL_ORIGIN 设过原点。
+  # 只有在确认自己那版飞控允许"无全局位置解锁"时才改成 false。
+  require_global_position: true
 
 command:
   # 每条 COMMAND_LONG（arm/takeoff/land）与 SET_MODE 的 ACK 等待时间。范围 [200, 10000] ms。
