@@ -406,6 +406,22 @@ void Communicator::recvLoop() {
                             battery_.remaining = bat.battery_remaining;  // %
                             break;
                         }
+                        case MAVLINK_MSG_ID_STATUSTEXT: {  // PX4 文本消息：解锁被拒/failsafe 的原因
+                            mavlink_statustext_t st;
+                            mavlink_msg_statustext_decode(&msg, &st);
+                            std::size_t len = 0;
+                            while (len < sizeof(st.text) && st.text[len] != '\0') {
+                                ++len;
+                            }
+                            {
+                                std::lock_guard<std::mutex> lk(status_text_mutex_);
+                                status_texts_.emplace_back(st.severity, std::string(st.text, len));
+                                while (status_texts_.size() > 32) {
+                                    status_texts_.pop_front();
+                                }
+                            }
+                            break;
+                        }
                         case MAVLINK_MSG_ID_COMMAND_ACK: {  // ACK
                             mavlink_command_ack_t ack;
                             mavlink_msg_command_ack_decode(&msg, &ack);
@@ -1144,6 +1160,15 @@ const char* Communicator::getLastAck() const {
     const uint8_t result = last_ack_result_.load();
     if (result == UINT8_MAX) return "未收到";  // 尚未收到 ACK
     return ackResultNameCn(result);
+}
+
+bool Communicator::popStatusText(uint8_t& severity, std::string& text) {
+    std::lock_guard<std::mutex> lk(status_text_mutex_);
+    if (status_texts_.empty()) return false;
+    severity = status_texts_.front().first;
+    text = std::move(status_texts_.front().second);
+    status_texts_.pop_front();
+    return true;
 }
 
 // 从 YAML 加载通信配置（config/driver.yaml）

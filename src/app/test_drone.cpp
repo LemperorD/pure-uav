@@ -525,7 +525,23 @@ bool waitUntil(const std::chrono::milliseconds timeout, Predicate predicate) {
     return !interrupted() && predicate();
 }
 
-bool linkAlive(TestContext& ctx, std::string& error) {
+// 把 PX4 的 STATUSTEXT 转进本地日志。
+// 解锁被拒时 COMMAND_ACK 只给一个 result=1（临时拒绝），真正原因（"Arming denied: ..."、
+// failsafe、传感器告警）全在这条消息里；不解析它，日志上看不出任何线索。
+void drainStatusText(TestContext& ctx, Phase phase) {
+    uint8_t severity = 0;
+    std::string text;
+    while (ctx.comm.popStatusText(severity, text)) {
+        if (severity <= MAV_SEVERITY_WARNING) {
+            ctx.log.warn(phase, "PX4: " + text);
+        } else {
+            ctx.log.info(phase, "PX4: " + text);
+        }
+    }
+}
+
+bool linkAlive(TestContext& ctx, Phase phase, std::string& error) {
+    drainStatusText(ctx, phase);
     if (!ctx.comm.isConnected()) {
         error = "飞控链路断开";
         return false;
@@ -614,6 +630,7 @@ bool waitLink(TestContext& ctx) {
         }
 
         if (Clock::now() >= next_log) {
+            drainStatusText(ctx, Phase::kWaitLink);  // PX4 上电后的自检/传感器告警都在这里
             ctx.log.info(Phase::kWaitLink, "等待中: connected=" + std::to_string(connected) + " locked=" + std::to_string(locked) + " autopilot=" + std::string(ctx.comm.getAutopilotNameCn()) + " heartbeatAgeMs=" + std::to_string(heartbeat_age) + " attitudeAgeMs=" + std::to_string(attitude_age) +
                                                " localAgeMs=" + std::to_string(local_age) + " systemAgeMs=" + std::to_string(system_age) + " batterySeen=" + std::to_string(battery_seen));
             next_log += std::chrono::milliseconds(kStatusPeriodMs);
@@ -877,7 +894,7 @@ bool waitAltitude(TestContext& ctx, double target_altitude_m, int timeout_s) {
             return false;
         }
         std::string link_error;
-        if (!linkAlive(ctx, link_error)) {
+        if (!linkAlive(ctx, Phase::kClimb, link_error)) {
             ctx.log.error(Phase::kClimb, link_error);
             return false;
         }
@@ -931,12 +948,17 @@ bool waitAltitude(TestContext& ctx, double target_altitude_m, int timeout_s) {
 // ============================================================================
 
 bool arm(TestContext& ctx) {
+    drainStatusText(ctx, Phase::kArm);  // 丢掉上电以来的旧文本，只看这次解锁相关的
     std::uint8_t ack = 0;
     if (!ctx.comm.sendArm(true, ctx.cfg.ack_timeout_ms, &ack)) {
         ctx.log.error(Phase::kArm, "解锁未收到 ACK: mode=" + modeText(ctx.comm));
         return false;
     }
     if (ack != MAV_RESULT_ACCEPTED) {
+        // PX4 的拒因是紧跟在 ACK 后面的 STATUSTEXT（"Arming denied: ..."），
+        // ACK 先到、文本后到，等一小会儿再取。
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        drainStatusText(ctx, Phase::kArm);
         ctx.log.error(Phase::kArm, "解锁被拒绝: result=" + std::to_string(static_cast<int>(ack)) + " text=" + std::string(ctx.comm.getLastAck()) + " mode=" + modeText(ctx.comm));
         return false;
     }
@@ -1124,7 +1146,7 @@ bool offboardHover(TestContext& ctx, OffboardStreamer& streamer) {
             return false;
         }
         std::string link_error;
-        if (!linkAlive(ctx, link_error)) {
+        if (!linkAlive(ctx, Phase::kHover, link_error)) {
             ctx.log.error(Phase::kHover, link_error);
             return false;
         }
@@ -1200,7 +1222,7 @@ bool offboardHoverNoPos(TestContext& ctx, OffboardStreamer& streamer) {
             return false;
         }
         std::string link_error;
-        if (!linkAlive(ctx, link_error)) {
+        if (!linkAlive(ctx, Phase::kHover, link_error)) {
             ctx.log.error(Phase::kHover, link_error);
             return false;
         }
@@ -1288,7 +1310,7 @@ bool offboardHoldPosition(TestContext& ctx, OffboardStreamer& streamer) {
             return false;
         }
         std::string link_error;
-        if (!linkAlive(ctx, link_error)) {
+        if (!linkAlive(ctx, Phase::kHover, link_error)) {
             ctx.log.error(Phase::kHover, link_error);
             return false;
         }
@@ -1411,7 +1433,7 @@ bool selfTakeoff(TestContext& ctx, OffboardStreamer& streamer, float climb_out_x
             return false;
         }
         std::string link_error;
-        if (!linkAlive(ctx, link_error)) {
+        if (!linkAlive(ctx, Phase::kClimb, link_error)) {
             ctx.log.error(Phase::kClimb, link_error);
             return false;
         }
@@ -1587,7 +1609,7 @@ bool descendAndDisarmNoPos(TestContext& ctx, OffboardStreamer& streamer, int tim
             return false;
         }
         std::string link_error;
-        if (!linkAlive(ctx, link_error)) {
+        if (!linkAlive(ctx, Phase::kLand, link_error)) {
             ctx.log.error(Phase::kLand, link_error);
             return false;
         }

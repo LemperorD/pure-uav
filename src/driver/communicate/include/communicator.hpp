@@ -148,6 +148,9 @@ class Communicator {
         return last_ack_result_.load();
     }  // 最近一次 ACK 结果
     const char* getLastAck() const;  // 最近一次 ACK 结果中文名（未收到返回"未收到"）
+    // PX4 文本消息（STATUSTEXT）。解锁被拒、failsafe、传感器告警的原因都在这条里，
+    // 只拿 COMMAND_ACK 的 result 码看不出所以然。
+    bool popStatusText(uint8_t& severity, std::string& text);
     // 各消息累计接收帧数（用于统计实际频率）
     uint32_t getCountAttitude() const {
         return count_attitude_.load();
@@ -226,6 +229,8 @@ class Communicator {
     mutable std::mutex system_time_mutex_;
     mutable std::mutex estimator_status_mutex_;
     mutable std::mutex global_position_mutex_;
+    mutable std::mutex status_text_mutex_;
+    std::deque<std::pair<uint8_t, std::string>> status_texts_;  // severity + 文本，最多留 32 条
     Attitude attitude_;        // roll  pitch  yaw  rad   四元数
     Battery battery_;          // V  百分比剩余电量
     LocalPosition local_pos_;  // 速度与位置 m/s   m
