@@ -78,11 +78,14 @@ sed -i 's#/dev/ttyS2#/dev/ttyS4#' ~/test_drone_run/config/driver.yaml
 | `COM_OF_LOSS_T` | `1~2 s` | OFFBOARD 丢流多久 failsafe |
 | `COM_OBL_RC_ACT` | `Land` | failsafe 动作 |
 | `COM_RC_IN_MODE` | 按是否接遥控器设 | 无 RC 时需放行 |
+| `NAV_RCL_ACT` | `Land`（或 `Hold`） | 遥控失联动作。默认 `2=Return` 需要全局位置，室内 VIO-only 没有原点时 RTL 跑不了，会退化 |
 | `BAT1_N_CELLS` | 按电池 | 否则电量/电压自检不过 |
 | `MPC_TKO_SPEED` | `0.4` | 见 §6，仅影响默认起飞路径 |
 | `MPC_ACC_UP_MAX` | `0.4` | 同上 |
 
 > 参数名以所用 PX4 版本为准；改完建议重启飞控再飞。
+
+**解锁必须发生在 POSCTL。** 室内 VIO-only 没有全局位置，而 AUTO_LOITER / AUTO_RTL / AUTO_MISSION 在 PX4 的模式要求表里都挂着 `mode_req_global_position`，`modeCheck` 会直接判解锁失败（`Arming denied: Resolve system health failures first`，且 `COM_ARM_WO_GPS` 管不到这一条）。POSCTL 对多旋翼只要求"遥控在线 + 局部位置"，配合 `COM_ARM_WO_GPS=1` 即可解锁；解锁后再切 OFFBOARD 起飞，OFFBOARD 连局部位置都不要求。
 
 ---
 
