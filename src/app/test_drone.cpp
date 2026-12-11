@@ -714,9 +714,11 @@ bool runPreflight(TestContext& ctx) {
     const bool position_valid = estimator_converged && (!mode_requires_global || global_valid);
 
     const bool mode_safe = mode != 0 && mode != px4_mode::OFFBOARD && mode != px4_mode::AUTO_TAKEOFF && mode != px4_mode::AUTO_LAND && mode != px4_mode::AUTO_MISSION && mode != px4_mode::AUTO_RTL;
-    // 无位置模式只允许在 ALTCTL 解锁：POSCTL / AUTO_LOITER 都要求局部/全局位置，
-    // 跑到 arm 才被 PX4 拒（result=1）看不出原因，这里提前点名。
-    const bool mode_ok_for_no_pos = !ctx.no_pos || mode == px4_mode::ALTCTL;
+    // 【2026-12-11】模式不再作为硬判据：由操作员决定，程序只提示。
+    // POSCTL / AUTO_LOITER 在没有局部/全局位置时会在 arm 阶段被 PX4 拒，那时日志里带着 PX4 的 text，足够定位。
+    if (ctx.no_pos && mode != px4_mode::ALTCTL) {
+        ctx.log.warn(Phase::kPreflight, "当前模式不是 ALTCTL（" + modeText(ctx.comm) + "）：无位置模式下 POSCTL/自动模式会被 PX4 拒解锁，建议拨到高度模式");
+    }
 
     PreflightChecks checks{};
     setCheck(checks, 0, "link_connected", ctx.comm.isConnected(), "isConnected=0");
@@ -727,7 +729,7 @@ bool runPreflight(TestContext& ctx) {
     setCheck(checks, 5, "local_position_fresh", position_ok, "localPositionAgeMs=" + std::to_string(ctx.comm.localPositionAgeMs()));
     setCheck(checks, 6, "system_time_fresh", ctx.no_pos || system_time_ok, "systemTimeAgeMs=" + std::to_string(ctx.comm.systemTimeAgeMs()));
     setCheck(checks, 7, "not_armed", !ctx.comm.isArmed(), "isArmed=1");
-    setCheck(checks, 8, "mode_safe", mode_safe && mode_ok_for_no_pos, "mode=" + modeText(ctx.comm) + (ctx.no_pos ? "（无位置模式要求 ALTCTL 高度模式，请拨杆切换）" : ""));
+    setCheck(checks, 8, "mode_safe", mode_safe, "mode=" + modeText(ctx.comm));
     setCheck(checks, 9, "battery_received", battery_ok, "batteryCount=" + std::to_string(ctx.comm.getCountBattery()));
     setCheck(checks, 10, "battery_voltage_valid", battery_ok && std::isfinite(battery.voltage) && battery.voltage > 0.0F, "voltage=" + fixed(battery.voltage));
     const bool battery_level_pass = battery_ok && (ctx.ignore_battery || battery.remaining >= ctx.cfg.min_battery_percent);
@@ -762,7 +764,7 @@ bool runPreflight(TestContext& ctx) {
         ctx.log.warn(Phase::kPreflight, "PX4 无全局位置，当前模式不要求；解锁还需遥控在线且 COM_ARM_WO_GPS=1");
     }
     if (ctx.no_pos) {
-        ctx.log.warn(Phase::kPreflight, "无位置模式：不校验水平位置。请在 ALTCTL(高度) 模式解锁——POSCTL 需要局部位置，会被 PX4 拒；悬停为零速度会漂；降落靠 OFFBOARD 降到地面后强制上锁");
+        ctx.log.warn(Phase::kPreflight, "无位置模式：不校验水平位置、不强制飞行模式。建议用 ALTCTL(高度) 解锁（POSCTL 需要局部位置会被 PX4 拒）；悬停只闭环高度、水平会漂；降落靠 OFFBOARD 降到地面后强制上锁");
         if (!system_time_ok) {
             ctx.log.warn(Phase::kPreflight, "systemTimeAgeMs=" + std::to_string(ctx.comm.systemTimeAgeMs()) + "（无位置模式不拦，只影响 VIO 时间同步）");
         }
