@@ -375,6 +375,7 @@ cd ~/test_drone_run
 | WAIT_LINK | 要求 `SYSTEM_TIME` 新鲜 | 不要求（它只给 VIO 做时间同步） |
 | 预检第 6 项 `system_time_fresh` | 硬条件 | 只告警 |
 | 预检第 18 项 `position_valid` | 要求 attitude + pos_horiz_abs + pos_vert_abs | 只要求 attitude |
+| 预检第 8 项 `mode_safe` | 拒绝 OFFBOARD/AUTO_TAKEOFF/AUTO_LAND/AUTO_MISSION/AUTO_RTL | 同上；**不再强制 ALTCTL**，非 ALTCTL 只打告警 |
 | `captureGroundReference` | 同上 | 同上放宽 |
 | 起飞 | `--self-takeoff` 或 `NAV_TAKEOFF` | 自动启用 `--self-takeoff`（`NAV_TAKEOFF` 要局部位置） |
 | 悬停 | 位置环钉回起飞点 | 只闭环高度，水平零速（会漂） |
