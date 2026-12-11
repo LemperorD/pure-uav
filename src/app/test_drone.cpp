@@ -689,7 +689,16 @@ bool runPreflight(TestContext& ctx) {
     // 台架测试不装 VIO 时永远等不到，硬要求只会卡在第 18 项。
     constexpr uint16_t kFullEstimatorFlags = kEstimatorAttitude | kEstimatorPosHorizAbs | kEstimatorPosVertAbs;
     const uint16_t required_estimator_flags = ctx.no_pos ? static_cast<uint16_t>(kEstimatorAttitude) : kFullEstimatorFlags;
-    const bool estimator_converged = estimator_ok && (estimator.flags & required_estimator_flags) == required_estimator_flags;
+    bool estimator_converged = estimator_ok && (estimator.flags & required_estimator_flags) == required_estimator_flags;
+    // 真机实测：这台飞控上电后 ESTIMATOR_STATUS 长期只报 flags=302（速度 + 相对位置 + 垂直绝对），
+    // attitude 位一直不置位，但 ATTITUDE 遥测连续正常、PX4 也能进 AUTO_LOITER。
+    // 无位置模式是台架测试，把它降级为告警；姿态本身的有限性/水平度仍由第 12、13 项把关。
+    // 若 PX4 真认为姿态无效，会在解锁时直接回 "Attitude estimate invalid"，仍然飞不起来。
+    const bool no_pos_attitude_fallback = ctx.no_pos && estimator_ok && (estimator.flags & kEstimatorAttitude) == 0;
+    if (no_pos_attitude_fallback) {
+        ctx.log.warn(Phase::kPreflight, "EKF 未报 attitude 位（flags=" + std::to_string(estimator.flags) + "），但 ATTITUDE 遥测正常；无位置台架模式按通过处理");
+        estimator_converged = true;
+    }
     GlobalPosition global_pos;
     const bool global_ok = ctx.comm.getGlobalPosition(global_pos, ctx.cfg.estimator_max_age_ms);
     const bool global_valid = global_ok && global_pos.valid();
@@ -705,6 +714,9 @@ bool runPreflight(TestContext& ctx) {
     const bool position_valid = estimator_converged && (!mode_requires_global || global_valid);
 
     const bool mode_safe = mode != 0 && mode != px4_mode::OFFBOARD && mode != px4_mode::AUTO_TAKEOFF && mode != px4_mode::AUTO_LAND && mode != px4_mode::AUTO_MISSION && mode != px4_mode::AUTO_RTL;
+    // 无位置模式只允许在 ALTCTL 解锁：POSCTL / AUTO_LOITER 都要求局部/全局位置，
+    // 跑到 arm 才被 PX4 拒（result=1）看不出原因，这里提前点名。
+    const bool mode_ok_for_no_pos = !ctx.no_pos || mode == px4_mode::ALTCTL;
 
     PreflightChecks checks{};
     setCheck(checks, 0, "link_connected", ctx.comm.isConnected(), "isConnected=0");
@@ -715,7 +727,7 @@ bool runPreflight(TestContext& ctx) {
     setCheck(checks, 5, "local_position_fresh", position_ok, "localPositionAgeMs=" + std::to_string(ctx.comm.localPositionAgeMs()));
     setCheck(checks, 6, "system_time_fresh", ctx.no_pos || system_time_ok, "systemTimeAgeMs=" + std::to_string(ctx.comm.systemTimeAgeMs()));
     setCheck(checks, 7, "not_armed", !ctx.comm.isArmed(), "isArmed=1");
-    setCheck(checks, 8, "mode_safe", mode_safe, "mode=" + modeText(ctx.comm));
+    setCheck(checks, 8, "mode_safe", mode_safe && mode_ok_for_no_pos, "mode=" + modeText(ctx.comm) + (ctx.no_pos ? "（无位置模式要求 ALTCTL 高度模式，请拨杆切换）" : ""));
     setCheck(checks, 9, "battery_received", battery_ok, "batteryCount=" + std::to_string(ctx.comm.getCountBattery()));
     setCheck(checks, 10, "battery_voltage_valid", battery_ok && std::isfinite(battery.voltage) && battery.voltage > 0.0F, "voltage=" + fixed(battery.voltage));
     const bool battery_level_pass = battery_ok && (ctx.ignore_battery || battery.remaining >= ctx.cfg.min_battery_percent);
@@ -787,8 +799,14 @@ bool captureGroundReference(TestContext& ctx) {
             return false;
         }
         if ((estimator.flags & required) != required) {
-            ctx.log.error(Phase::kGroundReference, "拒绝锁定地面参考: EKF 未收敛 flags=" + std::to_string(estimator.flags) + "（要求 " + std::to_string(static_cast<int>(required)) + "）");
-            return false;
+            // 无位置模式：这台飞控 attitude 位长期不置位（见 runPreflight 的说明），
+            // 台架测试不因此拒绝锁地面参考；水平/垂直位本来就不要求。
+            if (ctx.no_pos && (estimator.flags & kEstimatorAttitude) == 0) {
+                ctx.log.warn(Phase::kGroundReference, "EKF 未报 attitude 位（flags=" + std::to_string(estimator.flags) + "），无位置台架模式继续锁地面参考");
+            } else {
+                ctx.log.error(Phase::kGroundReference, "拒绝锁定地面参考: EKF 未收敛 flags=" + std::to_string(estimator.flags) + "（要求 " + std::to_string(static_cast<int>(required)) + "）");
+                return false;
+            }
         }
         const std::uint32_t mode = ctx.comm.getCustomMode();
         const bool mode_requires_global = mode == px4_mode::AUTO_MISSION || mode == px4_mode::AUTO_LOITER || mode == px4_mode::AUTO_RTL;
