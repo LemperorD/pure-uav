@@ -711,7 +711,8 @@ bool runPreflight(TestContext& ctx) {
     // 硬要求 GLOBAL_POSITION_INT 会把这种正常流程挡在门外。
     const std::uint32_t mode = ctx.comm.getCustomMode();
     const bool mode_requires_global = mode == px4_mode::AUTO_MISSION || mode == px4_mode::AUTO_LOITER || mode == px4_mode::AUTO_RTL;
-    const bool position_valid = estimator_converged && (!mode_requires_global || global_valid);
+    // 无位置模式连"当前模式需要全局位置"也不判——模式本身已经交给操作员。
+    const bool position_valid = estimator_converged && (ctx.no_pos || !mode_requires_global || global_valid);
 
     const bool mode_safe = mode != 0 && mode != px4_mode::OFFBOARD && mode != px4_mode::AUTO_TAKEOFF && mode != px4_mode::AUTO_LAND && mode != px4_mode::AUTO_MISSION && mode != px4_mode::AUTO_RTL;
     // 【2026-12-11】模式不再作为硬判据：由操作员决定，程序只提示。
