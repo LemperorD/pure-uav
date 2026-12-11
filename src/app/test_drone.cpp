@@ -483,6 +483,8 @@ struct TestContext {
     // 【2026-12-11】无位置模式（--no-pos）：只靠高度 + 速度控制，不依赖水平位置估计。
     // 用于"没有 VIO / 只想验证解锁-OFFBOARD-起飞-降落"的台架测试。
     bool no_pos = false;
+    // 台架测试：BAT1_CAPACITY/BAT1_N_CELLS 没配时 PX4 会报 remaining=0%，但电压正常。
+    bool ignore_battery = false;
 };
 
 std::string fixed(double value, int precision = 2) {
@@ -668,7 +670,21 @@ bool runPreflight(TestContext& ctx) {
     // 数值平滑、方差极小（仿真里 GROUND_REF 甚至锁出 stddev=0.001 m 的假高度），
     // 只查"新鲜 + 无 NaN"的旧判据放得住，最后靠 PX4 拒解锁兜底，报错点又远又难查。
     EstimatorStatus estimator;
-    const bool estimator_ok = ctx.comm.getEstimatorStatus(estimator, ctx.cfg.estimator_max_age_ms);
+    bool estimator_ok = ctx.comm.getEstimatorStatus(estimator, ctx.cfg.estimator_max_age_ms);
+    // 【2026-12-11】真机上电后 ESTIMATOR_STATUS 的第一帧可能 attitude=0（实测 flags=302），
+    // 一两秒后自己就变正常。无位置模式给它最多 10 s，别在第一帧上直接判死。
+    if (ctx.no_pos && (!estimator_ok || (estimator.flags & kEstimatorAttitude) == 0)) {
+        const auto ekf_deadline = Clock::now() + std::chrono::seconds(10);
+        while (Clock::now() < ekf_deadline && !interrupted()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            estimator_ok = ctx.comm.getEstimatorStatus(estimator, ctx.cfg.estimator_max_age_ms);
+            if (estimator_ok && (estimator.flags & kEstimatorAttitude) != 0) {
+                ctx.log.info(Phase::kPreflight, "EKF attitude 标志已就绪: flags=" + std::to_string(estimator.flags));
+                break;
+            }
+            ctx.log.info(Phase::kPreflight, "等待 EKF attitude 标志: flags=" + std::to_string(estimator.flags) + " ageMs=" + std::to_string(ctx.comm.estimatorStatusAgeMs()));
+        }
+    }
     // 【2026-12-11】--no-pos：只要求姿态收敛。水平/垂直绝对位置是 VIO/气压融合才有的，
     // 台架测试不装 VIO 时永远等不到，硬要求只会卡在第 18 项。
     constexpr uint16_t kFullEstimatorFlags = kEstimatorAttitude | kEstimatorPosHorizAbs | kEstimatorPosVertAbs;
@@ -702,7 +718,8 @@ bool runPreflight(TestContext& ctx) {
     setCheck(checks, 8, "mode_safe", mode_safe, "mode=" + modeText(ctx.comm));
     setCheck(checks, 9, "battery_received", battery_ok, "batteryCount=" + std::to_string(ctx.comm.getCountBattery()));
     setCheck(checks, 10, "battery_voltage_valid", battery_ok && std::isfinite(battery.voltage) && battery.voltage > 0.0F, "voltage=" + fixed(battery.voltage));
-    setCheck(checks, 11, "battery_level_ok", battery_ok && battery.remaining >= ctx.cfg.min_battery_percent, "remaining=" + std::to_string(static_cast<int>(battery.remaining)) + "% < " + std::to_string(ctx.cfg.min_battery_percent) + "%");
+    const bool battery_level_pass = battery_ok && (ctx.ignore_battery || battery.remaining >= ctx.cfg.min_battery_percent);
+    setCheck(checks, 11, "battery_level_ok", battery_level_pass, "remaining=" + std::to_string(static_cast<int>(battery.remaining)) + "% < " + std::to_string(ctx.cfg.min_battery_percent) + "% voltage=" + fixed(battery.voltage) + "V（百分比为 0 但电压正常时，多半是 BAT1_CAPACITY/BAT1_N_CELLS 没配；台架可加 --ignore-battery）");
     setCheck(checks, 12, "attitude_finite", attitude_finite, "attitude 含 NaN/Inf 或四元数模长异常");
     setCheck(checks, 13, "attitude_level", attitude_level, "roll=" + fixed(static_cast<double>(attitude.roll) * kRadToDeg) + "deg pitch=" + fixed(static_cast<double>(attitude.pitch) * kRadToDeg) + "deg");
     setCheck(checks, 14, "local_position_finite", position_finite, "位置或速度含 NaN/Inf");
@@ -1716,6 +1733,8 @@ struct Args {
     float climb_out_y = 0.0F;
     // 无位置模式：跳过水平位置判据，悬停退化为零速度，降落改为 OFFBOARD 降到地面附近后强制上锁。
     bool no_pos = false;
+    // 只用于台架：跳过电量百分比判据（电压仍打印），应对 BAT1_* 未配置导致 remaining=0% 的情况。
+    bool ignore_battery = false;
     bool help = false;
 };
 
@@ -1727,6 +1746,7 @@ void usage(const char* program) {
         "  --climb-out VX VY  自起飞时叠加的水平速度 m/s (默认 0 0)\n"
         "  --no-pos        无位置模式：不要求水平位置估计，悬停为零速度（会漂），\n"
         "                  降落为 OFFBOARD 降到地面附近后强制上锁。自动隐含 --self-takeoff\n"
+        "  --ignore-battery 台架用：跳过电量百分比判据（电压仍打印），应对 BAT1_* 未配置\n"
         "  -h, --help      查看帮助\n",
         program);
 }
@@ -1752,6 +1772,10 @@ bool parseArgs(int argc, char** argv, Args& args, std::string& error) {
         }
         if (arg == "--no-pos") {
             args.no_pos = true;
+            continue;
+        }
+        if (arg == "--ignore-battery") {
+            args.ignore_battery = true;
             continue;
         }
         if (arg == "--climb-out") {
@@ -1799,6 +1823,10 @@ int main(int argc, char** argv) {
     ctx.log.info(Phase::kConfig, "配置加载成功: " + config_path);
 
     ctx.no_pos = args.no_pos;
+    ctx.ignore_battery = args.ignore_battery;
+    if (ctx.ignore_battery) {
+        ctx.log.warn(Phase::kConfig, "已跳过电量百分比判据（--ignore-battery）：只适合台架，实飞前必须看电压");
+    }
     if (ctx.no_pos && !args.self_takeoff) {
         // AUTO_TAKEOFF 也要求局部位置，没有 VIO 时只能走 OFFBOARD 自起飞。
         args.self_takeoff = true;
