@@ -364,9 +364,67 @@ cd ~/test_drone_run
 
 ---
 
-## 14 变更记录
+## 14 无 VIO 台架测试（`--no-pos`）
+
+只想验证"解锁 → OFFBOARD → 爬升 → 悬停 → 降落"这条链路，不装 VIO、不在意定点精度时用这个模式。
+
+### 14.1 它改了什么
+
+| 环节 | 默认（有位置） | `--no-pos` |
+| --- | --- | --- |
+| WAIT_LINK | 要求 `SYSTEM_TIME` 新鲜 | 不要求（它只给 VIO 做时间同步） |
+| 预检第 6 项 `system_time_fresh` | 硬条件 | 只告警 |
+| 预检第 18 项 `position_valid` | 要求 attitude + pos_horiz_abs + pos_vert_abs | 只要求 attitude |
+| `captureGroundReference` | 同上 | 同上放宽 |
+| 起飞 | `--self-takeoff` 或 `NAV_TAKEOFF` | 自动启用 `--self-takeoff`（`NAV_TAKEOFF` 要局部位置） |
+| 悬停 | 位置环钉回起飞点 | 只闭环高度，水平零速（会漂） |
+| 降落 | `NAV_LAND` / `AUTO_LAND` | OFFBOARD 降到 0.12 m 后强制上锁（`param2=21196`） |
+
+关键前提：**必须在 ALTCTL（高度）模式解锁**。POSCTL 要求局部位置，没有 VIO 时 PX4 会直接拒解锁。
+
+### 14.2 运行
+
+```bash
+cd ~/projects/pure-uav
+cmake --build build --target test_drone --parallel 4
+# 遥控器先打到 ALTCTL，确认已解锁前姿态水平、桨叶无遮挡
+./bin/test_drone --no-pos
+```
+
+看到这些行就算过：
+
+```text
+[PREFLIGHT][WARN] 无位置模式：不校验水平位置。请在 ALTCTL(高度) 模式解锁……
+[PREFLIGHT][INFO] 自检通过 18/18
+[ARM][INFO] 已解锁
+[CLIMB][INFO] 自起飞到位: alt=1.00m vz=0.00m/s
+[HOVER][INFO] 无位置悬停 alt=1.03m …
+[LAND][WARN] 无位置模式降落: OFFBOARD 速度下降 + 贴地强制上锁
+[LAND][INFO] 无位置模式降落完成: 已贴地强制上锁
+[DONE][INFO] test_drone 完成
+```
+
+### 14.3 风险与限制
+
+- **高度基准不可靠**：没有 VIO 时 `z` 只有气压计（默认）或测距仪。地效会让起飞点附近的高度差 0.2~0.4 m，仿真实测贴地判断与真值差 0.3 m。台架旁边必须有人守 kill switch。
+- **水平会漂**：没有 x/y 反馈，零速悬停会被风、震动、桨效慢慢推走；`hover_s` 建议 ≤ 6 s。
+- **降落是"贴地上锁"不是"软着陆"**：从上锁到停桨会有 0.1~0.2 m 的自由落体，务必在台架/软垫上做。
+- 没有定点/返航/自动降落，想恢复这些能力就得有 VIO 或光流。
+
+### 14.4 仿真复现
+
+```bash
+cd /mnt/d/Users/Desktop/RM无人机仿真
+bash tools/run_test_drone_sim.sh --no-pos --alt 1.0 --hover 6 --climb-out 0 0
+```
+
+脚本会断言：自检全过、解锁、爬升到位、无位置悬停、贴地上锁、退出码 0。
+
+## 15 变更记录
 
 | 日期 | 变更 |
 | --- | --- |
+| 2026-12-11 | 新增 `--no-pos` 无位置模式：预检只要求 attitude、自动启用 `--self-takeoff`、悬停只闭环高度、降落改 OFFBOARD 下降 + 贴地强制上锁；`sendArm` 增加显式 `force` 参数（默认仍为 0，不影响普通解锁/上锁） |
+| 2026-12-11 | 无位置降落判据只用高度（0.12 m，硬兜底 -0.05 m），不再等垂直速度归零——旧判据会把飞机一路压到 -0.66 m |
 | 2026-12-11 | 新增 `takeoff.climb_max_mps`（0.4）与 `takeoff.climb_accel_mps2`（0.4）；`selfTakeoff` 改为加速度受限的速度斜坡，垂速不再阶跃；`CLIMB` 日志打印 `cmd` 与限幅 |
 | 2026-12-11 | 新增预检第 18 项 `position_valid`（EKF 收敛标志 + 按模式要求的全局位置）；`captureGroundReference` 入口复用同一判据，位置不可信时拒绝锁定 `ground_z` |

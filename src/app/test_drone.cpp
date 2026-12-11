@@ -48,6 +48,11 @@ constexpr int kStatusPeriodMs = 1000;
 constexpr int kBatteryAlarmPercent = 20;
 constexpr double kLandAltitudeM = 0.10;
 constexpr double kLandClimbMps = 0.10;
+// 无位置模式降落：贴地判据。比 kLandAltitudeM 略宽，留出气压/视觉高度基准
+// 在下降过程中的漂移余量；只用高度、不等速度（下降速率本身就是 0.10 m/s）。
+constexpr double kNoPosTouchdownAltM = 0.12;
+// 硬兜底：读数已经明显低于起飞点（基准漂移或过冲），不再等待，立即收尾上锁。
+constexpr double kNoPosHardFloorAltM = -0.05;
 // 返航到位判据：水平偏差阈值 (机库平台 0.59 m 见方，留出半个体宽的余量)
 constexpr double kReturnToleranceM = 0.10;
 constexpr double kReturnKp = 1.2;         // 位置误差 -> 速度 (1/s)
@@ -475,6 +480,9 @@ struct TestContext {
     double launch_y = 0.0;
     bool launch_valid = false;
     bool airborne = false;
+    // 【2026-12-11】无位置模式（--no-pos）：只靠高度 + 速度控制，不依赖水平位置估计。
+    // 用于"没有 VIO / 只想验证解锁-OFFBOARD-起飞-降落"的台架测试。
+    bool no_pos = false;
 };
 
 std::string fixed(double value, int precision = 2) {
@@ -582,8 +590,10 @@ bool waitLink(TestContext& ctx) {
         const std::int64_t system_age = ctx.comm.systemTimeAgeMs();
         const bool battery_seen = ctx.comm.getCountBattery() > 0;
 
-        const bool ready = connected && locked && px4 && heartbeat_age >= 0 && heartbeat_age <= ctx.cfg.heartbeat_max_age_ms && attitude_age >= 0 && attitude_age <= ctx.cfg.attitude_max_age_ms && local_age >= 0 && local_age <= ctx.cfg.local_position_max_age_ms && system_age >= 0 &&
-                           system_age <= ctx.cfg.system_time_max_age_ms && battery_seen;
+        // --no-pos 不要求 SYSTEM_TIME：它是给 VIO 做时间同步的，台架测起飞用不上；
+        // 真机上有些链路配置根本不下发这条消息，硬等会让 WAIT_LINK 10 s 超时退出。
+        const bool system_ok = ctx.no_pos ? true : (system_age >= 0 && system_age <= ctx.cfg.system_time_max_age_ms);
+        const bool ready = connected && locked && px4 && heartbeat_age >= 0 && heartbeat_age <= ctx.cfg.heartbeat_max_age_ms && attitude_age >= 0 && attitude_age <= ctx.cfg.attitude_max_age_ms && local_age >= 0 && local_age <= ctx.cfg.local_position_max_age_ms && system_ok && battery_seen;
         if (ready) {
             ctx.reconnect_count = ctx.comm.reconnectCount();
             ctx.log.info(Phase::kWaitLink, "链路就绪: autopilot=" + std::string(ctx.comm.getAutopilotNameCn()) + " mode=" + modeText(ctx.comm));
@@ -659,8 +669,11 @@ bool runPreflight(TestContext& ctx) {
     // 只查"新鲜 + 无 NaN"的旧判据放得住，最后靠 PX4 拒解锁兜底，报错点又远又难查。
     EstimatorStatus estimator;
     const bool estimator_ok = ctx.comm.getEstimatorStatus(estimator, ctx.cfg.estimator_max_age_ms);
-    constexpr uint16_t kRequiredEstimatorFlags = kEstimatorAttitude | kEstimatorPosHorizAbs | kEstimatorPosVertAbs;
-    const bool estimator_converged = estimator_ok && (estimator.flags & kRequiredEstimatorFlags) == kRequiredEstimatorFlags;
+    // 【2026-12-11】--no-pos：只要求姿态收敛。水平/垂直绝对位置是 VIO/气压融合才有的，
+    // 台架测试不装 VIO 时永远等不到，硬要求只会卡在第 18 项。
+    constexpr uint16_t kFullEstimatorFlags = kEstimatorAttitude | kEstimatorPosHorizAbs | kEstimatorPosVertAbs;
+    const uint16_t required_estimator_flags = ctx.no_pos ? static_cast<uint16_t>(kEstimatorAttitude) : kFullEstimatorFlags;
+    const bool estimator_converged = estimator_ok && (estimator.flags & required_estimator_flags) == required_estimator_flags;
     GlobalPosition global_pos;
     const bool global_ok = ctx.comm.getGlobalPosition(global_pos, ctx.cfg.estimator_max_age_ms);
     const bool global_valid = global_ok && global_pos.valid();
@@ -684,7 +697,7 @@ bool runPreflight(TestContext& ctx) {
     setCheck(checks, 3, "heartbeat_fresh", ctx.comm.lastHeartbeatAgeMs() >= 0 && ctx.comm.lastHeartbeatAgeMs() <= ctx.cfg.heartbeat_max_age_ms, "lastHeartbeatAgeMs=" + std::to_string(ctx.comm.lastHeartbeatAgeMs()));
     setCheck(checks, 4, "attitude_fresh", attitude_ok, "attitudeAgeMs=" + std::to_string(ctx.comm.attitudeAgeMs()));
     setCheck(checks, 5, "local_position_fresh", position_ok, "localPositionAgeMs=" + std::to_string(ctx.comm.localPositionAgeMs()));
-    setCheck(checks, 6, "system_time_fresh", system_time_ok, "systemTimeAgeMs=" + std::to_string(ctx.comm.systemTimeAgeMs()));
+    setCheck(checks, 6, "system_time_fresh", ctx.no_pos || system_time_ok, "systemTimeAgeMs=" + std::to_string(ctx.comm.systemTimeAgeMs()));
     setCheck(checks, 7, "not_armed", !ctx.comm.isArmed(), "isArmed=1");
     setCheck(checks, 8, "mode_safe", mode_safe, "mode=" + modeText(ctx.comm));
     setCheck(checks, 9, "battery_received", battery_ok, "batteryCount=" + std::to_string(ctx.comm.getCountBattery()));
@@ -703,8 +716,8 @@ bool runPreflight(TestContext& ctx) {
         } else if (!estimator_converged) {
             reason = "EKF flags=" + std::to_string(estimator.flags);
             if ((estimator.flags & kEstimatorAttitude) == 0) reason += " 缺 attitude";
-            if ((estimator.flags & kEstimatorPosHorizAbs) == 0) reason += " 缺 pos_horiz_abs";
-            if ((estimator.flags & kEstimatorPosVertAbs) == 0) reason += " 缺 pos_vert_abs";
+            if (!ctx.no_pos && (estimator.flags & kEstimatorPosHorizAbs) == 0) reason += " 缺 pos_horiz_abs";
+            if (!ctx.no_pos && (estimator.flags & kEstimatorPosVertAbs) == 0) reason += " 缺 pos_vert_abs";
         } else if (mode_requires_global && !global_ok) {
             reason = "当前模式需要全局位置，但 GLOBAL_POSITION_INT 未收到（PX4 会拒解锁；或先用 MAV_CMD_SET_GPS_GLOBAL_ORIGIN 设原点）";
         } else if (mode_requires_global && !global_valid) {
@@ -718,6 +731,12 @@ bool runPreflight(TestContext& ctx) {
         // 不拦，但要提示：这种组合在真机上有遥控 + COM_ARM_WO_GPS=1 才能解锁，
         // 仿真里没有遥控，POSCTL 会因缺"手动控制"被 PX4 拒。
         ctx.log.warn(Phase::kPreflight, "PX4 无全局位置，当前模式不要求；解锁还需遥控在线且 COM_ARM_WO_GPS=1");
+    }
+    if (ctx.no_pos) {
+        ctx.log.warn(Phase::kPreflight, "无位置模式：不校验水平位置。请在 ALTCTL(高度) 模式解锁——POSCTL 需要局部位置，会被 PX4 拒；悬停为零速度会漂；降落靠 OFFBOARD 降到地面后强制上锁");
+        if (!system_time_ok) {
+            ctx.log.warn(Phase::kPreflight, "systemTimeAgeMs=" + std::to_string(ctx.comm.systemTimeAgeMs()) + "（无位置模式不拦，只影响 VIO 时间同步）");
+        }
     }
     for (const auto& item : checks) {
         if (item.ok == 0) {
@@ -744,13 +763,14 @@ bool captureGroundReference(TestContext& ctx) {
     // 整段起飞高度跟着整体偏移，而且日志上看不出任何异常。
     {
         EstimatorStatus estimator;
-        constexpr uint16_t kRequired = kEstimatorAttitude | kEstimatorPosHorizAbs | kEstimatorPosVertAbs;
+        constexpr uint16_t kFull = kEstimatorAttitude | kEstimatorPosHorizAbs | kEstimatorPosVertAbs;
+        const uint16_t required = ctx.no_pos ? static_cast<uint16_t>(kEstimatorAttitude) : kFull;
         if (!ctx.comm.getEstimatorStatus(estimator, ctx.cfg.estimator_max_age_ms)) {
             ctx.log.error(Phase::kGroundReference, "拒绝锁定地面参考: EKF 标志未就绪 estimatorStatusAgeMs=" + std::to_string(ctx.comm.estimatorStatusAgeMs()));
             return false;
         }
-        if ((estimator.flags & kRequired) != kRequired) {
-            ctx.log.error(Phase::kGroundReference, "拒绝锁定地面参考: EKF 未收敛 flags=" + std::to_string(estimator.flags) + "（要求 " + std::to_string(static_cast<int>(kRequired)) + "）");
+        if ((estimator.flags & required) != required) {
+            ctx.log.error(Phase::kGroundReference, "拒绝锁定地面参考: EKF 未收敛 flags=" + std::to_string(estimator.flags) + "（要求 " + std::to_string(static_cast<int>(required)) + "）");
             return false;
         }
         const std::uint32_t mode = ctx.comm.getCustomMode();
@@ -1114,6 +1134,89 @@ bool offboardHover(TestContext& ctx, OffboardStreamer& streamer) {
     return true;
 }
 
+// 【2026-12-11】无位置悬停：只闭环高度，水平给零速度（没有 x/y 反馈，会漂）。
+// 不能沿用 offboardHover 的"一直发 0 速"——起飞末段惯性会冲高 0.3 m，
+// 光发零速收不回来，只会一路顶到高度保护阈值然后安全退出。
+bool offboardHoverNoPos(TestContext& ctx, OffboardStreamer& streamer) {
+    std::string start_error;
+    if (!streamer.start(start_error)) {
+        ctx.log.error(Phase::kHover, start_error);
+        return false;
+    }
+    if (!sleepInterruptible(static_cast<int>(ctx.cfg.offboard_prestream_s * 1000.0))) {
+        ctx.log.warn(Phase::kHover, "OFFBOARD 预推流时收到中断");
+        return false;
+    }
+    if (!switchMode(ctx, px4_mode::OFFBOARD, "OFFBOARD", Phase::kOffboard)) {
+        return false;
+    }
+
+    const double target_alt = static_cast<double>(ctx.cfg.takeoff_altitude_m);
+    constexpr double kAbortAltErrorM = 0.80;  // 无位置模式高度基准会漂，放宽到 0.8 m 才判死
+    const auto deadline = Clock::now() + std::chrono::seconds(ctx.cfg.hover_s);
+    auto next_log = Clock::now();
+    double vz_cmd = 0.0;
+    while (Clock::now() < deadline) {
+        if (interrupted()) {
+            ctx.log.warn(Phase::kHover, "悬停时收到中断");
+            return false;
+        }
+        std::string link_error;
+        if (!linkAlive(ctx, link_error)) {
+            ctx.log.error(Phase::kHover, link_error);
+            return false;
+        }
+        if (!ctx.comm.isArmed()) {
+            ctx.log.error(Phase::kHover, "悬停过程中检测到已解除武装");
+            return false;
+        }
+        if (ctx.comm.getCustomMode() != px4_mode::OFFBOARD) {
+            ctx.log.error(Phase::kHover, "OFFBOARD 模式丢失: mode=" + modeText(ctx.comm));
+            return false;
+        }
+
+        double altitude_m = 0.0;
+        double climb_mps = 0.0;
+        std::string height_error;
+        if (!readAltitude(ctx, altitude_m, climb_mps, height_error)) {
+            ctx.log.error(Phase::kHover, height_error);
+            return false;
+        }
+        const double error_m = target_alt - altitude_m;
+        if (std::fabs(error_m) > kAbortAltErrorM) {
+            ctx.log.error(Phase::kHover, "悬停高度偏差过大: alt=" + fixed(altitude_m) + "m target=" + fixed(target_alt) + "m");
+            return false;
+        }
+
+        // 高度 P 控制 -> NED 垂速（负=上升），带斜坡限幅。
+        double target_vz = 0.0;
+        if (std::fabs(error_m) > kReturnDeadband) {
+            target_vz = -std::clamp(static_cast<double>(kReturnKp) * error_m, -static_cast<double>(kReturnMaxClimb), static_cast<double>(kReturnMaxClimb));
+        }
+        constexpr double kDt = static_cast<double>(kMainLoopPeriodMs) / 1000.0;
+        const double max_step = ctx.cfg.climb_accel_mps2 * kDt;
+        vz_cmd += std::clamp(target_vz - vz_cmd, -max_step, max_step);
+        streamer.setVelocity(0.0F, 0.0F, static_cast<float>(vz_cmd));
+
+        Battery battery;
+        ctx.comm.getBattery(battery);
+        if (battery.remaining >= 0 && battery.remaining < kBatteryAlarmPercent) {
+            ctx.log.error(Phase::kHover, "电量过低: remaining=" + std::to_string(static_cast<int>(battery.remaining)) + "%");
+            return false;
+        }
+
+        if (Clock::now() >= next_log) {
+            ctx.log.info(Phase::kHover, "无位置悬停 alt=" + fixed(altitude_m) + "m vz=" + fixed(climb_mps) + "m/s cmd=" + fixed(vz_cmd) + "m/s（水平无反馈，会漂）");
+            next_log += std::chrono::milliseconds(kStatusPeriodMs);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(kMainLoopPeriodMs));
+    }
+
+    streamer.setVelocity(0.0F, 0.0F, 0.0F);
+    ctx.log.info(Phase::kHover, "无位置悬停完成: " + std::to_string(ctx.cfg.hover_s) + "s");
+    return true;
+}
+
 // 定点悬停 / 返航：把无人机钉回起飞点正上方。
 // 机库平台只有 0.59 m 见方，纯速度悬停 10 s 会漂 0.3 m，足以落出平台，
 // 所以自起飞分支用位置目标收住水平漂移，同时也就完成了"返航到起飞点"。
@@ -1239,7 +1342,8 @@ bool selfTakeoff(TestContext& ctx, OffboardStreamer& streamer, float climb_out_x
     }
     // 离地前记录起飞点: 此刻无人机还停在机库平台上, 估计器已经稳定,
     // 用它作为返航目标 (返航后才能真正落回 0.59 m 的平台).
-    {
+    // 无位置模式下没有可信的 x/y, 不记录, 后面也不会用到.
+    if (!ctx.no_pos) {
         LocalPosition launch;
         if (ctx.comm.getLocalPosition(launch, ctx.cfg.local_position_max_age_ms)) {
             ctx.launch_x = static_cast<double>(launch.x);
@@ -1419,6 +1523,109 @@ bool disarm(TestContext& ctx) {
     return false;
 }
 
+// 无位置模式的降落。
+// PX4 的 NAV_LAND / AUTO_LAND 都挂在 mode_req_local_position 上，没有水平位置估计时
+// 命令会被拒、模式也切不进去（真机实测 result=1 被拒）。所以这里保持 OFFBOARD 速度环
+// 缓慢下降到地面附近，再发强制上锁（param2=21196）。
+// 注意：高度来自 EKF 的 z（气压/测距），地效和气压漂移会让"0.1 m"有 0.2~0.4 m 的误差，
+// 台架测试旁边要有人守着 kill switch。
+bool descendAndDisarmNoPos(TestContext& ctx, OffboardStreamer& streamer, int timeout_s) {
+    std::string start_error;
+    if (!streamer.start(start_error)) {
+        ctx.log.error(Phase::kLand, start_error);
+        return false;
+    }
+    ctx.log.warn(Phase::kLand, "无位置模式降落: OFFBOARD 速度下降 + 贴地强制上锁（不依赖水平位置）");
+
+    const auto deadline = Clock::now() + std::chrono::seconds(timeout_s);
+    auto next_log = Clock::now();
+    std::optional<Clock::time_point> low_since;
+    double vz_cmd = 0.0;  // NED: 正=下降
+    bool reached_ground = false;
+
+    while (Clock::now() < deadline) {
+        if (interrupted()) {
+            ctx.log.warn(Phase::kLand, "降落时收到中断");
+            return false;
+        }
+        std::string link_error;
+        if (!linkAlive(ctx, link_error)) {
+            ctx.log.error(Phase::kLand, link_error);
+            return false;
+        }
+        if (!ctx.comm.isArmed()) {
+            ctx.log.info(Phase::kLand, "飞控已自行上锁，视为落地");
+            streamer.stop();
+            ctx.airborne = false;
+            return true;
+        }
+        if (ctx.comm.getCustomMode() != px4_mode::OFFBOARD) {
+            ctx.log.error(Phase::kLand, "降落过程中 OFFBOARD 丢失: mode=" + modeText(ctx.comm));
+            return false;
+        }
+
+        double altitude_m = 0.0;
+        double climb_mps = 0.0;
+        std::string height_error;
+        if (!readAltitude(ctx, altitude_m, climb_mps, height_error)) {
+            ctx.log.error(Phase::kLand, height_error);
+            return false;
+        }
+
+        if (altitude_m <= kNoPosTouchdownAltM) {
+            // 【2026-12-11】只用高度判据，不再等"垂直速度变小"。
+            // 实测下降速度稳定在 0.10 m/s，而 kLandClimbMps 是给 AUTO_LAND 收尾用的阈值，
+            // 等速度会把飞机一路压到 -0.66 m 才被飞控自己的 land detector 抓住。
+            if (!low_since) {
+                low_since = Clock::now();
+            }
+            // 高度已经负了说明 ground_z 基准漂了，别再等 600 ms，直接收尾。
+            if (altitude_m <= kNoPosHardFloorAltM || Clock::now() - *low_since >= std::chrono::milliseconds(600)) {
+                reached_ground = true;
+                break;
+            }
+        } else {
+            low_since.reset();
+        }
+
+        // 目标下降速度：远离地面 0.20 m/s，进入 0.4 m 后压到 0.10 m/s，避免砸地。
+        double target_down = altitude_m < 0.40 ? 0.10 : 0.20;
+        target_down = std::min(target_down, ctx.cfg.climb_max_mps);
+        constexpr double kDt = static_cast<double>(kMainLoopPeriodMs) / 1000.0;
+        const double max_step = ctx.cfg.climb_accel_mps2 * kDt;
+        vz_cmd += std::clamp(target_down - vz_cmd, -max_step, max_step);
+        streamer.setVelocity(0.0F, 0.0F, static_cast<float>(vz_cmd));
+
+        if (Clock::now() >= next_log) {
+            ctx.log.info(Phase::kLand, "下降到地面 alt=" + fixed(altitude_m) + "m vz=" + fixed(climb_mps) + "m/s cmd=" + fixed(vz_cmd) + "m/s");
+            next_log += std::chrono::milliseconds(kStatusPeriodMs);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(kMainLoopPeriodMs));
+    }
+
+    streamer.setVelocity(0.0F, 0.0F, 0.0F);
+    if (!reached_ground) {
+        ctx.log.error(Phase::kLand, "无位置降落超时: 未确认贴地，保持 OFFBOARD 悬停，请人工切 ALTCTL 收油门");
+        return false;
+    }
+
+    // 贴地后强制上锁：普通上锁会被 PX4 以 "in air" 拒绝（有高度抖动时尤其常见）。
+    std::uint8_t ack = 0;
+    bool sent = ctx.comm.sendArm(false, ctx.cfg.ack_timeout_ms, &ack, true);
+    if (!sent || ack != MAV_RESULT_ACCEPTED) {
+        ctx.log.error(Phase::kLand, "强制上锁未成功: sent=" + std::to_string(sent) + " result=" + std::to_string(static_cast<int>(ack)) + " text=" + std::string(ctx.comm.getLastAck()));
+        return false;
+    }
+    if (!waitUntil(std::chrono::seconds(5), [&ctx] { return !ctx.comm.isArmed(); })) {
+        ctx.log.error(Phase::kLand, "强制上锁 ACK 已接受但仍在解锁状态");
+        return false;
+    }
+    streamer.stop();
+    ctx.airborne = false;
+    ctx.log.info(Phase::kLand, "无位置模式降落完成: 已贴地强制上锁");
+    return true;
+}
+
 bool landAndDisarm(TestContext& ctx, OffboardStreamer& streamer) {
     std::uint8_t ack = 0;
     bool land_sent = ctx.comm.sendLand(ctx.cfg.ack_timeout_ms, &ack);
@@ -1466,15 +1673,24 @@ void safeAbort(TestContext& ctx, OffboardStreamer* streamer) {
 
     bool landed = !ctx.airborne;
     if (ctx.comm.isArmed() && ctx.airborne) {
-        std::uint8_t ack = 0;
-        if (!ctx.comm.sendLand(ctx.cfg.ack_timeout_ms, &ack) || ack != MAV_RESULT_ACCEPTED) {
-            ctx.comm.sendSetMode(px4_mode::AUTO_LAND, ctx.cfg.ack_timeout_ms, nullptr);
+        if (ctx.no_pos) {
+            // 无位置模式下 NAV_LAND/AUTO_LAND 会被拒，直接走 OFFBOARD 下降 + 贴地上锁。
+            if (streamer != nullptr) {
+                landed = descendAndDisarmNoPos(ctx, *streamer, 30);
+            } else {
+                ctx.log.error(Phase::kAbort, "无位置模式中断开安全退出缺少推流器，保持 OFFBOARD 悬停，请人工接管");
+            }
+        } else {
+            std::uint8_t ack = 0;
+            if (!ctx.comm.sendLand(ctx.cfg.ack_timeout_ms, &ack) || ack != MAV_RESULT_ACCEPTED) {
+                ctx.comm.sendSetMode(px4_mode::AUTO_LAND, ctx.cfg.ack_timeout_ms, nullptr);
+            }
+            waitUntil(std::chrono::seconds(ctx.cfg.mode_timeout_s), [&ctx] { return ctx.comm.getCustomMode() == px4_mode::AUTO_LAND; });
+            if (streamer != nullptr) {
+                streamer->stop();
+            }
+            landed = waitLanded(ctx, 10);
         }
-        waitUntil(std::chrono::seconds(ctx.cfg.mode_timeout_s), [&ctx] { return ctx.comm.getCustomMode() == px4_mode::AUTO_LAND; });
-        if (streamer != nullptr) {
-            streamer->stop();
-        }
-        landed = waitLanded(ctx, 10);
     }
 
     if (streamer != nullptr) {
@@ -1498,15 +1714,19 @@ struct Args {
     // 让无人机一边爬升一边朝场内侧让开塔身立柱.
     float climb_out_x = 0.0F;
     float climb_out_y = 0.0F;
+    // 无位置模式：跳过水平位置判据，悬停退化为零速度，降落改为 OFFBOARD 降到地面附近后强制上锁。
+    bool no_pos = false;
     bool help = false;
 };
 
 void usage(const char* program) {
     std::printf(
-        "用法: %s [--config FILE] [--self-takeoff]\n"
+        "用法: %s [--config FILE] [--self-takeoff] [--no-pos]\n"
         "  --config FILE   测试配置，默认 config/test_drone.yaml\n"
         "  --self-takeoff  OFFBOARD 速度爬升，不依赖 PX4 NAV_TAKEOFF 的绝对高度\n"
         "  --climb-out VX VY  自起飞时叠加的水平速度 m/s (默认 0 0)\n"
+        "  --no-pos        无位置模式：不要求水平位置估计，悬停为零速度（会漂），\n"
+        "                  降落为 OFFBOARD 降到地面附近后强制上锁。自动隐含 --self-takeoff\n"
         "  -h, --help      查看帮助\n",
         program);
 }
@@ -1528,6 +1748,10 @@ bool parseArgs(int argc, char** argv, Args& args, std::string& error) {
         }
         if (arg == "--self-takeoff") {
             args.self_takeoff = true;
+            continue;
+        }
+        if (arg == "--no-pos") {
+            args.no_pos = true;
             continue;
         }
         if (arg == "--climb-out") {
@@ -1574,6 +1798,16 @@ int main(int argc, char** argv) {
     }
     ctx.log.info(Phase::kConfig, "配置加载成功: " + config_path);
 
+    ctx.no_pos = args.no_pos;
+    if (ctx.no_pos && !args.self_takeoff) {
+        // AUTO_TAKEOFF 也要求局部位置，没有 VIO 时只能走 OFFBOARD 自起飞。
+        args.self_takeoff = true;
+        ctx.log.warn(Phase::kConfig, "无位置模式自动启用 --self-takeoff（PX4 NAV_TAKEOFF 需要局部位置）");
+    }
+    if (ctx.no_pos) {
+        ctx.log.warn(Phase::kConfig, "无位置模式：仅验证 解锁→OFFBOARD→爬升→悬停→降落，不含定点/返航");
+    }
+
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
 
@@ -1609,12 +1843,24 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    const bool hover_ok = args.self_takeoff ? offboardHoldPosition(ctx, streamer) : offboardHover(ctx, streamer);
+    // 无位置模式只闭环高度，水平零速；位置环在无 x/y 时会追噪声，不能用。
+    if (ctx.no_pos) {
+        ctx.log.warn(Phase::kHover, "无位置模式：只闭环高度，水平无反馈会漂移");
+    }
+    bool hover_ok = false;
+    if (ctx.no_pos) {
+        hover_ok = offboardHoverNoPos(ctx, streamer);
+    } else if (args.self_takeoff) {
+        hover_ok = offboardHoldPosition(ctx, streamer);
+    } else {
+        hover_ok = offboardHover(ctx, streamer);
+    }
     if (!hover_ok) {
         safeAbort(ctx, &streamer);
         return 1;
     }
-    if (!landAndDisarm(ctx, streamer)) {
+    const bool land_ok = ctx.no_pos ? descendAndDisarmNoPos(ctx, streamer, ctx.cfg.land_timeout_s + 20) : landAndDisarm(ctx, streamer);
+    if (!land_ok) {
         safeAbort(ctx, &streamer);
         return 1;
     }

@@ -851,14 +851,15 @@ bool Communicator::sendSetMode(uint32_t custom_mode, int timeout_ms, uint8_t* re
     return waitForAck(MAV_CMD_DO_SET_MODE, timeout_ms, result);
 }
 
-bool Communicator::sendArm(bool arm, int timeout_ms, uint8_t* result) {  // 解锁1/加锁0
+bool Communicator::sendArm(bool arm, int timeout_ms, uint8_t* result, bool force) {  // 解锁1/加锁0
     last_ack_command_.store(0);
     last_ack_result_.store(UINT8_MAX);
-    // 普通解锁/加锁遵守飞控安全检查，不能默认使用强制解锁或空中强制加锁。
-    const float force = 0.0f;
+    // 普通解锁/加锁遵守飞控安全检查，默认不使用强制位（21196）。
+    // 只有调用方显式要求时才在空中强制上锁（无位置模式的贴地收尾用）。
+    const float force_param = force ? 21196.0f : 0.0f;
     mavlink_message_t msg;
     uint8_t buf[MAVLINK_MAX_PACKET_LEN];
-    packMessage(mavlink_msg_command_long_pack, sysid_, compid_, &msg, fcu_sysid_.load(), fcu_compid_.load(), MAV_CMD_COMPONENT_ARM_DISARM, 0, arm ? 1.0f : 0.0f, force, 0, 0, 0, 0, 0);
+    packMessage(mavlink_msg_command_long_pack, sysid_, compid_, &msg, fcu_sysid_.load(), fcu_compid_.load(), MAV_CMD_COMPONENT_ARM_DISARM, 0, arm ? 1.0f : 0.0f, force_param, 0, 0, 0, 0, 0);
     uint16_t len = mavlink_msg_to_send_buffer(buf, &msg);
     if (!sendMessage(buf, len, true)) return false;
     return waitForAck(MAV_CMD_COMPONENT_ARM_DISARM, timeout_ms, result);

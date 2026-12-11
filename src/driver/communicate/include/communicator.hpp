@@ -60,7 +60,7 @@ class Communicator {
     bool sendTakeoff(float altitude_m, int timeout_ms = 1000, uint8_t* result = nullptr);      // 起飞（NAV_TAKEOFF）  高度m
     bool sendLand(int timeout_ms = 1000, uint8_t* result = nullptr);                           // 降落（NAV_LAND）
     bool sendSetMode(uint32_t custom_mode, int timeout_ms = 1000, uint8_t* result = nullptr);  // 切换飞行模式（DO_SET_MODE），传完整 px4_mode 值
-    bool sendArm(bool arm, int timeout_ms = 1000, uint8_t* result = nullptr);                  // 解锁/加锁（COMPONENT_ARM_DISARM）
+    bool sendArm(bool arm, int timeout_ms = 1000, uint8_t* result = nullptr, bool force = false);  // 解锁/加锁（COMPONENT_ARM_DISARM）
     bool requestMessageInterval(uint32_t msgid, int32_t interval_us);                          // 请求某消息频率（非阻塞，recvLoop 内调用）
     void requestDefaultStreams();                                                              // 连接后请求默认消息流
 
