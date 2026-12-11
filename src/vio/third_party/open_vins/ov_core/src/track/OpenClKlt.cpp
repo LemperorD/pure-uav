@@ -128,7 +128,8 @@ bool OpenClKlt::flow(const Frame &from, const Frame &to, const cv::UMat &points,
              level, iterations, epsilon);
     size_t global[] = {static_cast<size_t>(points.cols) * lanes};
     size_t local[] = {lanes};
-    if (!lk_.run_(1, global, local, false)) return false;
+    // OpenCV >= 4.5 只暴露公开接口 Kernel::run，旧版的 run_ 已不存在
+    if (!lk_.run(1, global, local, false)) return false;
   }
   return true;
 }
