@@ -916,6 +916,9 @@ void Communicator::requestDefaultStreams() {
     requestMessageInterval(MAVLINK_MSG_ID_ESTIMATOR_STATUS, cfg_.estimator_status_interval_us);
     // 全局位置 3 Hz：只用来判断"PX4 有没有全局位置"，不参与控制。
     requestMessageInterval(MAVLINK_MSG_ID_GLOBAL_POSITION_INT, cfg_.global_position_interval_us);
+    // 文本消息 1 Hz：真机上 arm 被拒时 COMMAND_ACK 只给 result=1，
+    // 具体原因（Arming denied: ...）靠这条；有的 onboard 实例默认不推，必须显式要。
+    requestMessageInterval(MAVLINK_MSG_ID_STATUSTEXT, 1000000);
     // 下视测距 50 Hz：撞击段从板上 0.4 m 压到板心只有约 0.5 s，20 Hz 的采样间隔
     // 对应 0.02 m 的漏检量，足够；再高会挤占同一链路的 IMU 带宽。
     requestMessageInterval(MAVLINK_MSG_ID_DISTANCE_SENSOR, 20000);
