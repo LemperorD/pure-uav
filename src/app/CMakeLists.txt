@@ -54,6 +54,31 @@ if(TARGET pure_vio_runtime)
   if(TARGET camera_server)
     add_dependencies(main camera_server)
   endif()
+
+  # 制导撞板专项测试：与 main 同一套机载栈，只换默认配置文件。
+  # 目标名加 _flight 后缀避开 src/test 里已有的单测 test_guidance；
+  # 产物名仍叫 bin/test_guidance（单测在 bin/test/test_guidance，互不覆盖）。
+  add_executable(
+    test_guidance_flight test_guidance.cpp startup/app_options.cpp
+                         glue/guidance_session.cpp runtime/uav_application.cpp
+                         runtime/landing_failsafe.cpp startup/app_startup.cpp
+  )
+  set_target_properties(
+    test_guidance_flight PROPERTIES OUTPUT_NAME test_guidance
+  )
+  target_link_libraries(
+    test_guidance_flight PRIVATE communicate guidance_application mission_ports
+                                 pure_depth_range app_support
+  )
+  target_link_libraries(test_guidance_flight PRIVATE factory_core
+                                                    pure_camera_process)
+  target_compile_definitions(test_guidance_flight PRIVATE PURE_APP_HAS_VIO=1)
+  if(TARGET camera_server)
+    add_dependencies(test_guidance_flight camera_server)
+  endif()
+  if(TARGET detect_rt)
+    add_dependencies(test_guidance_flight detect_rt)
+  endif()
 endif()
 
 # VIO 接入的无硬件回归；不打开串口或相机。
@@ -108,6 +133,11 @@ set_target_properties(
   main guidance_example test_drone PROPERTIES RUNTIME_OUTPUT_DIRECTORY
                                               ${CMAKE_SOURCE_DIR}/bin
 )
+if(TARGET test_guidance_flight)
+  set_target_properties(
+    test_guidance_flight PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/bin
+  )
+endif()
 
 if(TARGET app_support)
   find_package(

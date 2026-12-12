@@ -1,0 +1,27 @@
+# =============================================================================
+#  test_guidance_guidance.yaml —— 制导核参数（test_guidance 专用）
+#
+#  只列测试要动的量；未写的键取代码默认值。改完直接重跑，不用重编译。
+# =============================================================================
+guidance:
+  law: PPN                 # PPN / TPN / APN；无测距时自动降级 PPN
+  N: 4.0                   # 导航比
+  a_max: 10.0              # 最大加速度指令 (m/s²) —— “最大加速度”
+  los_rate_source: FROM_LOS_DIFFERENCE   # 真机/仿真统一用视线差分
+  freeze_criterion: BY_TGO_OR_RANGE      # 冻结时间与冻结距离任一满足即冻结
+  t_go_freeze: 0.25        # 冻结时间 (s) —— “冻结时间”
+  R_freeze: 0.35           # 冻结距离 (m) —— “冻结距离”
+  # 末端接近速度（Strike 段宿主给的接近速度上界，m/s）—— “最大速度”
+  terminal_speed_mps: 0.8
+
+loop:
+  loop_hz: 50
+  max_sample_age_s: 0.25
+  sensor_timeout_s: 0.5
+  on_unhealthy: HOLD_LAST_COMMAND
+  hold_last_max_s: 0.2
+
+log:
+  enabled: true
+  rate_hz: 10
+  file: ""

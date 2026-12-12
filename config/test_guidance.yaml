@@ -1,0 +1,104 @@
+# =============================================================================
+#  test_guidance.yaml —— 制导撞板专项测试（单次撞击）
+#
+#  流程：
+#    起飞（takeoff_height_m）
+#      → 前飞到接近点（search_north/east，板前 2.5 m、板心高度）
+#      → YOLO 确认装甲板 → 对正 → 制导压入
+#      → 撞一次（multi_hit_count=1 / multi_hit_window_s=0 / press_duration_s=0）
+#      → 回起飞点 → 降落
+#
+#  坐标全部相对起飞点（NED：x=北 y=东 z=下）。
+#  默认场地 rm_field_rough 红方前哨站 plate_2：
+#    板面中心世界 (2.958178, 3.643151, 1.480437)，外法向 (-0.410342, -0.911932, 0)
+#    起飞点世界 (-1.100, -1.100, 1.660)
+#  这几个数与 config/mission_sim.yaml 一致（该配置在本场地打出过 45~57 mm 的接触中心误差）。
+# =============================================================================
+mission:
+  # ---- 起飞 ----
+  takeoff_height_m: 2.00
+  position_tolerance_m: 0.20
+  settled_speed_mps: 0.20
+  settle_time_s: 0.50
+
+  # ---- 视觉 / 目标门限 ----
+  pose_max_age_s: 2.00
+  target_max_age_s: 0.35
+  target_max_range_m: 5.0
+  target_lost_timeout_s: 2.00
+  min_target_confidence: 0.20
+  target_class: 1
+  target_confirm_frames: 3
+  target_confirm_window_s: 0.70
+  navigation_px4_fallback: true
+  target_mode: visual
+  # standoff：检测→对正→沿板法向压入。low_visual 在 6 m 外会吃全帧误检，这里不用。
+  engage_mode: standoff
+
+  # ---- 接近点：板前 2.5 m、板心高度 ----
+  search_north_m: 2.463321
+  search_east_m: 3.032323
+  search_altitude_m: -0.180000
+
+  # ---- 撞点：plate_2 板心 ----
+  strike_north_m: 4.743151
+  strike_east_m: 4.058178
+  strike_altitude_m: -0.180000
+  strike_speed_mps: 0.30
+  strike_press_boost: 0.05
+  strike_normal_north_m: 0.911932
+  strike_normal_east_m: 0.410342
+  strike_normal_down_m: 0.0
+  strike_standoff_m: 0.80
+
+  # ---- 只撞一次 ----
+  multi_hit_count: 1
+  multi_hit_window_s: 0.0
+  press_duration_s: 0.0
+  press_depth_m: 0.02
+  press_forward_speed_mps: 0.12
+  press_exit_backoff_m: 1.50
+  press_exit_climb_m: 0.55
+  impact_hold_s: 0.30
+  retreat_distance_m: 1.00
+  retreat_speed_mps: 0.80
+
+  # ---- 相机安装偏置（0.30 m 过渡机）----
+  camera_height_above_body_m: 0.1188
+  camera_forward_offset_m: 0.06195
+  camera_lateral_offset_m: 0.0
+
+  # ---- ROI：已知板位姿投影，detect_rt 只在这个窗口里跑 ----
+  roi_size_px: 200.0
+  roi_max_range_m: 6.0
+
+  strike_align_u_offset_px: 0.0
+  strike_vertical_gain_m_per_px: 0.000140
+  strike_altitude_trim_limit_m: 0.012
+  strike_lateral_gain_m_per_px: 0.000800
+  strike_lateral_bias_m: 0.0
+  strike_lateral_trim_limit_m: 0.08
+
+  # ---- 搜索 yaw ----
+  search_yaw_rate_rps: 0.25
+  search_yaw_gain_rps_per_px: 0.0012
+  search_yaw_deadband_px: 40.0
+  search_yaw_center_u_px: 320.0
+  search_yaw_sweep_rad: 0.90
+  search_yaw_candidate_hold_s: 0.50
+  search_yaw_candidate_rate_rps: 0.12
+
+  # ---- 超时 ----
+  preflight_timeout_s: 10.0
+  setup_timeout_s: 10.0
+  takeoff_timeout_s: 25.0
+  cruise_timeout_s: 25.0
+  search_timeout_s: 30.0
+  strike_timeout_s: 30.0
+  return_timeout_s: 40.0
+  landing_timeout_s: 45.0
+  mission_timeout_s: 150.0
+
+  request_retry_s: 1.0
+  prestream_s: 1.5
+  max_setpoint_gap_s: 0.20
