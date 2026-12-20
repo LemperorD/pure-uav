@@ -4,8 +4,9 @@
 # 键名不要改：loadConfig 会做未知键检查，多一个不认识的键就直接报错退出。
 
 test_drone:
-  # 起飞目标高度，相对"起飞点地面"（程序在解锁后采样的 ground_z）。范围 [0.3, 3.0] m。
-  # 当前高度按 -(p.z - ground_z) 换算，到点判据见 takeoff.height_tolerance_m / height_stable_s。
+  # 起飞目标高度，相对"起飞点净空基准"（程序解锁前采样的 ALTITUDE.bottom_clearance）。
+  # 高度 = 当前 bottom_clearance - ground_clearance_m，范围 [0.3, 3.0] m。
+  # 到点判据见 takeoff.height_tolerance_m / height_stable_s。
   takeoff_altitude_m: 1.0
   # OFFBOARD 悬停时长。范围 [1, 60] s。
   # 默认 NAV_TAKEOFF 路径是"零速度 setpoint 悬停"（会缓慢漂移）；
@@ -22,11 +23,14 @@ link:
   # LOCAL_POSITION_NED 消息最大允许年龄。范围 [50, 1000] ms。
   # VIO 断流时通常最先在这里报错（local_position_fresh 预检项）。
   local_position_max_age_ms: 200
+  # ALTITUDE.bottom_clearance 最大允许年龄。范围 [50, 1000] ms。
+  # test_drone 的唯一高度标准；未收到、过期、NaN 或负值都会使高度读取失败。
+  altitude_max_age_ms: 200
   # SYSTEM_TIME 消息最大允许年龄。范围 [500, 5000] ms。
   system_time_max_age_ms: 2000
   # EKF 收敛标志（ESTIMATOR_STATUS）最大允许年龄。范围 [100, 5000] ms。
   # 预检第 18 项 estimator_converged 和"锁定地面参考"都用它：
-  # 要求 pos_horiz_abs / pos_vert_abs / attitude 三位同时置位，否则拒绝解锁、拒绝锁 ground_z。
+  # 要求 pos_horiz_abs / pos_vert_abs / attitude 三位同时置位，否则拒绝解锁、拒绝采样净空基准。
   # 真机上这三位由 VIO（EKF2_EV_CTRL）或 GPS 融合给出；VIO 没起/没收敛时，飞控照样按
   # 20~50 Hz 发位置消息，数值平滑、方差极小，只有这里能看出来它不可信。
   estimator_max_age_ms: 1000

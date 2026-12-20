@@ -250,3 +250,16 @@ target_link_libraries(
                                camera_frame_types
 )
 add_test(NAME guidance_camera COMMAND test_guidance_camera)
+
+add_executable(test_altitude_telemetry test_driver/test_altitude_telemetry.cpp)
+target_include_directories(
+  test_altitude_telemetry PRIVATE ${CMAKE_SOURCE_DIR}/src/vio/tests
+                                ${CMAKE_SOURCE_DIR}/src/driver/communicate/include
+                                ${CMAKE_SOURCE_DIR}/src/common
+)
+target_link_libraries(test_altitude_telemetry PRIVATE communicate)
+set_target_properties(
+  test_altitude_telemetry PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${TEST_OUTPUT_DIR}
+)
+add_test(NAME altitude_telemetry COMMAND test_altitude_telemetry)
+set_tests_properties(altitude_telemetry PROPERTIES TIMEOUT 15)

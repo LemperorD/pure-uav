@@ -141,14 +141,14 @@ bool noStreamRequests(MsgReader& reader, int timeout_ms = 120) {
     return true;
 }
 
-// 按线上字节检查全部五种订阅，包含目标组件和请求间隔。
+// 按线上字节检查前六条订阅（含 ALTITUDE.bottom_clearance），包含目标组件和请求间隔。
 bool readStreamRequests(MsgReader& reader, uint8_t sysid, uint8_t compid, const pure_uav::CommConfig& cfg) {
-    const uint32_t ids[] = {MAVLINK_MSG_ID_ATTITUDE, MAVLINK_MSG_ID_LOCAL_POSITION_NED, MAVLINK_MSG_ID_HIGHRES_IMU, MAVLINK_MSG_ID_BATTERY_STATUS, MAVLINK_MSG_ID_SYSTEM_TIME};
-    const int intervals[] = {cfg.attitude_interval_us, cfg.local_position_interval_us, cfg.highres_imu_interval_us, cfg.battery_interval_us, cfg.system_time_interval_us};
-    bool seen[5] = {};
+    const uint32_t ids[] = {MAVLINK_MSG_ID_ATTITUDE, MAVLINK_MSG_ID_LOCAL_POSITION_NED, MAVLINK_MSG_ID_ALTITUDE, MAVLINK_MSG_ID_HIGHRES_IMU, MAVLINK_MSG_ID_BATTERY_STATUS, MAVLINK_MSG_ID_SYSTEM_TIME};
+    const int intervals[] = {cfg.attitude_interval_us, cfg.local_position_interval_us, cfg.altitude_interval_us, cfg.highres_imu_interval_us, cfg.battery_interval_us, cfg.system_time_interval_us};
+    bool seen[6] = {};
     size_t count = 0;
     const int64_t deadline = nowMs() + 1200;
-    while (count < 5 && nowMs() < deadline) {
+    while (count < 6 && nowMs() < deadline) {
         mavlink_message_t msg{};
         if (!reader.next(msg, static_cast<int>(deadline - nowMs()))) {
             break;
@@ -165,7 +165,7 @@ bool readStreamRequests(MsgReader& reader, uint8_t sysid, uint8_t compid, const 
             return false;
         }
         bool matched = false;
-        for (size_t i = 0; i < 5; ++i) {
+        for (size_t i = 0; i < 6; ++i) {
             if (cmd.param1 != static_cast<float>(ids[i])) {
                 continue;
             }
@@ -181,7 +181,7 @@ bool readStreamRequests(MsgReader& reader, uint8_t sysid, uint8_t compid, const 
             return false;
         }
     }
-    return count == 5;
+    return count == 6;
 }
 
 // 等 master 端出现第一条 ODOMETRY（中间可能夹着本机心跳 / 消息流请求）

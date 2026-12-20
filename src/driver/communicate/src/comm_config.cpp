@@ -36,6 +36,7 @@ bool loadCommConfig(const std::string& yaml_path, CommConfig& cfg) {
             YAML::Node s = comm["stream"];
             if (s["attitude_us"]) cfg.attitude_interval_us = s["attitude_us"].as<int>();
             if (s["local_position_us"]) cfg.local_position_interval_us = s["local_position_us"].as<int>();
+            if (s["altitude_us"]) cfg.altitude_interval_us = s["altitude_us"].as<int>();
             if (s["highres_imu_us"]) cfg.highres_imu_interval_us = s["highres_imu_us"].as<int>();
             if (s["battery_us"]) cfg.battery_interval_us = s["battery_us"].as<int>();
             if (s["system_time_us"]) cfg.system_time_interval_us = s["system_time_us"].as<int>();

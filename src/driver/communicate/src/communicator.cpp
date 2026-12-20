@@ -165,6 +165,10 @@ void Communicator::resetSessionState() {
         local_pos_ = LocalPosition{};
     }
     {
+        std::lock_guard<std::mutex> lk(bottom_clearance_mutex_);
+        bottom_clearance_m_ = -1.0F;
+    }
+    {
         std::lock_guard<std::mutex> lk(system_time_mutex_);
         system_time_ = SystemTime{};
     }
@@ -184,6 +188,7 @@ void Communicator::resetSessionState() {
     count_highres_imu_.store(0);
     count_battery_.store(0);
     count_system_time_.store(0);
+    count_altitude_.store(0);
     last_ack_command_.store(0);
     last_ack_result_.store(UINT8_MAX);
 }
@@ -200,6 +205,10 @@ void Communicator::invalidateTelemetry() {
     {
         std::lock_guard<std::mutex> lock(local_position_mutex_);
         last_local_position_ns_.store(0);
+    }
+    {
+        std::lock_guard<std::mutex> lock(bottom_clearance_mutex_);
+        last_bottom_clearance_ns_.store(0);
     }
     {
         std::lock_guard<std::mutex> lock(system_time_mutex_);
@@ -442,6 +451,17 @@ void Communicator::recvLoop() {
                             local_pos_.vy = lp.vy;
                             local_pos_.vz = lp.vz;
                             last_local_position_ns_.store(steadyNowNs());
+                            break;
+                        }
+                        case MAVLINK_MSG_ID_ALTITUDE: {  // EKF2 融合净空（不是原始下视测距）
+                            mavlink_altitude_t alt;
+                            mavlink_msg_altitude_decode(&msg, &alt);
+                            std::lock_guard<std::mutex> lk(bottom_clearance_mutex_);
+                            // 原样保存，不把旧值当新值：PX4 地形估计失效时该字段为 NaN，
+                            // getBottomClearance() 会因此返回 false，而不是保留上一次的有效净空。
+                            bottom_clearance_m_ = alt.bottom_clearance;
+                            last_bottom_clearance_ns_.store(steadyNowNs());
+                            count_altitude_.fetch_add(1);
                             break;
                         }
                         case MAVLINK_MSG_ID_ESTIMATOR_STATUS: {  // EKF 收敛标志
@@ -908,6 +928,8 @@ void Communicator::requestDefaultStreams() {
     // 向PX4请求以下数据（间隔来自 config/driver.yaml 的 stream 段）
     requestMessageInterval(MAVLINK_MSG_ID_ATTITUDE, cfg_.attitude_interval_us);
     requestMessageInterval(MAVLINK_MSG_ID_LOCAL_POSITION_NED, cfg_.local_position_interval_us);
+    // EKF2 融合净空：PX4 的 ALTITUDE 报文同时携带气压/局部高度字段，这里只消费 bottom_clearance。
+    requestMessageInterval(MAVLINK_MSG_ID_ALTITUDE, cfg_.altitude_interval_us);
     requestMessageInterval(MAVLINK_MSG_ID_HIGHRES_IMU, cfg_.highres_imu_interval_us);
     requestMessageInterval(MAVLINK_MSG_ID_BATTERY_STATUS, cfg_.battery_interval_us);
     requestMessageInterval(MAVLINK_MSG_ID_SYSTEM_TIME, cfg_.system_time_interval_us);
@@ -959,6 +981,25 @@ bool Communicator::getLocalPosition(LocalPosition& out, int max_age_ms, int64_t*
     if (received_ns) *received_ns = last_local_position_ns_.load();
     out = local_pos_;
     return true;
+}
+
+bool Communicator::getBottomClearance(float& out_m) const {
+    return getBottomClearance(out_m, -1);
+}
+
+bool Communicator::getBottomClearance(float& out_m, int max_age_ms) const {
+    std::lock_guard<std::mutex> lk(bottom_clearance_mutex_);
+    if (!connected_.load() || !telemetryFresh(last_bottom_clearance_ns_.load(), max_age_ms)) return false;
+    const float clearance_m = bottom_clearance_m_;
+    if (!std::isfinite(clearance_m) || clearance_m < 0.0F) return false;
+    out_m = clearance_m;
+    return true;
+}
+
+int64_t Communicator::bottomClearanceAgeMs() const {
+    std::lock_guard<std::mutex> lock(bottom_clearance_mutex_);
+    const auto stamp = last_bottom_clearance_ns_.load();
+    return connected_.load() && stamp != 0 ? (steadyNowNs() - stamp) / 1000000LL : -1;
 }
 
 bool Communicator::getEstimatorStatus(EstimatorStatus& out, int max_age_ms) const {
