@@ -9,8 +9,8 @@ test_drone:
   # 到点判据见 takeoff.height_tolerance_m / height_stable_s。
   takeoff_altitude_m: 1.0
   # OFFBOARD 悬停时长。范围 [1, 60] s。
-  # 默认 NAV_TAKEOFF 路径是"零速度 setpoint 悬停"（会缓慢漂移）；
-  # --self-takeoff 路径是"位置保持悬停"（钉回起飞点正上方，适合 0.59 m 机库平台）。
+  # --self-takeoff 路径用 EKF 局部 x/y 做位置保持；--no-pos 在光流局部 x/y 可用时
+  # 也会自动用它做相对位置保持（含爬升/降落），不可用时才退化为零速度（会漂）。
   hover_s: 10
 
 link:

@@ -372,7 +372,7 @@ cd ~/test_drone_run
 
 ## 14 无 VIO 台架测试（`--no-pos`）
 
-只想验证"解锁 → OFFBOARD → 爬升 → 悬停 → 降落"这条链路，不装 VIO、不在意定点精度时用这个模式。
+没有 VIO、只用光流时用这个模式验证"解锁 → OFFBOARD → 爬升 → 悬停 → 降落"。它不要求绝对水平位置 `pos_horiz_abs`；只要 PX4 的 `LOCAL_POSITION_NED` 能给出光流局部 `x/y/vx/vy`，本程序会把它作为相对起飞点的水平位置反馈，自动用于爬升、悬停和降落。
 
 ### 14.1 它改了什么
 
@@ -384,9 +384,9 @@ cd ~/test_drone_run
 | 预检第 19 项 `distance_down_valid` | `current_distance` 新鲜、朝下且换算后为支持量程内的正数 | 同上；`--no-pos` 也必须有可用的光流下视测距，否则无法定高 |
 | 预检第 8 项 `mode_safe` | 拒绝 OFFBOARD/AUTO_TAKEOFF/AUTO_LAND/AUTO_MISSION/AUTO_RTL | 同上；**不再强制 ALTCTL**，非 ALTCTL 只打告警 |
 | `captureGroundReference` | 同上 | 同上放宽 |
-| 起飞 | `--self-takeoff` 或 `NAV_TAKEOFF` | 自动启用 `--self-takeoff`（`NAV_TAKEOFF` 要局部位置） |
-| 悬停 | 位置环钉回起飞点 | 只闭环高度，水平零速（会漂） |
-| 降落 | `NAV_LAND` / `AUTO_LAND` | OFFBOARD 降到 0.12 m 后强制上锁（`param2=21196`） |
+| 起飞 | `--self-takeoff` 或 `NAV_TAKEOFF` | 自动启用 `--self-takeoff`；记录光流局部坐标 `(launch_x, launch_y)`，爬升中用 `x/y/vx/vy` PD 保持起飞点，高度仍用 `current_distance` |
+| 悬停 | 位置环钉回起飞点 | `offboardHoverNoPos` 用光流局部 `x/y/vx/vy` 做 PD 保持锚点；光流局部位置不可用时才退化水平零速（会漂） |
+| 降落 | `NAV_LAND` / `AUTO_LAND` | `descendAndDisarmNoPos`：先悬停对中，再边下降边用光流局部 `x/y/vx/vy` PD 保持；近地降低水平修正速度，到 0.12 m 先停止下降收住水平速度，稳定后才强制上锁（`param2=21196`） |
 
 关键前提：**必须在 ALTCTL（高度）模式解锁**。POSCTL 要求局部位置，没有 VIO 时 PX4 会直接拒解锁。
 
@@ -402,12 +402,15 @@ cmake --build build --target test_drone --parallel 4
 看到这些行就算过：
 
 ```text
-[PREFLIGHT][WARN] 无位置模式：不校验水平位置。请在 ALTCTL(高度) 模式解锁……
+[PREFLIGHT][WARN] 无位置模式：不要求绝对水平位置/VIO、不强制飞行模式……
 [PREFLIGHT][INFO] 自检通过 19/19
 [ARM][INFO] 已解锁
+[OFFBOARD][INFO] 起飞点已记录: (-1.10, -1.10)
 [CLIMB][INFO] 自起飞到位: alt=1.00m vz=0.00m/s
-[HOVER][INFO] 无位置悬停 alt=1.03m …
-[LAND][WARN] 无位置模式降落: OFFBOARD 速度下降 + 贴地强制上锁
+[HOVER][INFO] 光流保持悬停 alt=1.03m vz=... 水平偏差=0.02m 水平速度=0.03m/s
+[LAND][WARN] 光流水平保持降落: OFFBOARD 相对位置 PD 保持 + 测距下降 + 贴地稳定后强制上锁 target=(...)
+[LAND][INFO] 水平已对中: 偏差=...m 速度=...m/s，开始下降
+[LAND][INFO] 贴地判定: alt=...m 水平偏差=...m 水平速度=...m/s
 [LAND][INFO] 无位置模式降落完成: 已贴地强制上锁
 [DONE][INFO] test_drone 完成
 ```
@@ -415,9 +418,9 @@ cmake --build build --target test_drone --parallel 4
 ### 14.3 风险与限制
 
 - **高度基准依赖光流下视测距**：即使没有 VIO，`--no-pos` 也必须有有效、朝下的 `DISTANCE_SENSOR.current_distance`，它不受 terrain estimator 的 `dist_bottom_valid` 影响。测距断流、为 0、方向不符或所视反射面变化时，高度读取会失败或高度读数跳变；台架旁边必须有人守 kill switch。
-- **水平会漂**：没有 x/y 反馈，零速悬停会被风、震动、桨效慢慢推走；`hover_s` 建议 ≤ 6 s。
-- **降落是"贴地上锁"不是"软着陆"**：从上锁到停桨会有 0.1~0.2 m 的自由落体，务必在台架/软垫上做。
-- 没有定点/返航/自动降落，想恢复这些能力就得有 VIO 或光流。
+- **光流水平保持依赖 EKF 相对位置质量**：若 `LOCAL_POSITION_NED.x/y/vx/vy` 不新鲜、为 NaN/Inf，或光流低于最小工作高度（本机模块约 0.08 m）导致速度估计失真，位置保持仍会漂；此时程序不会假装有位置，会在不可用时退化零速度并告警，或在降落位置异常时中止。EKF 健康问题仍需另行解决。
+- **降落仍不是 PX4 `AUTO_LAND`**：没有 VIO/绝对位置时走 OFFBOARD 光流水平保持 + 测距垂直下降；贴地后仍用强制上锁，从上锁到停桨会有少量自由落体，务必在软垫上做。
+- 光流相对定位没有全局原点，只适合相对起飞点的悬停/降落；不要用于全局导航或自动返航。
 
 ### 14.4 仿真复现
 
@@ -432,6 +435,7 @@ bash tools/run_test_drone_sim.sh --no-pos --alt 1.0 --hover 6 --climb-out 0 0
 
 | 日期 | 变更 |
 | --- | --- |
+| 2026-12-20 | `--no-pos` 不再丢弃光流相对定位：`selfTakeoff` 在 `--no-pos` 下也记录局部 `launch_x/y`，爬升/悬停加入水平 PD（位置误差 + 速度阻尼）；`descendAndDisarmNoPos` 下降前先对中，下降全程保持光流水平位置，近地限幅，贴地前停止下降并确认水平偏差/速度收敛后才强制上锁；光流局部 x/y 不可用时保留旧零速度退化路径 |
 | 2026-12-20 | `test_drone` 高度源改为光流下视测距 `DISTANCE_SENSOR.current_distance`（cm→m）：`communicate` 同时接受 PX4 v1.15 朝下方向 25 和旧方向 8，完善距离遥测断线/过期失效；`GROUND_REF` 采样 `ground_range_m`，预检第 19 项改为 `distance_down_valid`，垂速仍取 `LOCAL_POSITION_NED.vz` |
 | 2026-12-20 | 实机 `bottom_clearance=NaN` 后，定高标准改为主 EKF2 融合局部高度 `ALTITUDE.altitude_local`：`communicate` 新增 `getAltitudeLocal()`，`GROUND_REF` 改为采样起飞点 `altitude_local` 基准，预检第 19 项改为 `altitude_local_valid`；允许局部高度为负，但拒绝未收到、过期或 `NaN` |
 | 2026-12-20 | `test_drone` 定高改为 `ALTITUDE.bottom_clearance`（EKF2 融合离地净空）：`communicate` 订阅并解析 `ALTITUDE`，新增 `getBottomClearance()`；`GROUND_REF` 改为采样起飞点净空基准，爬升/悬停/降落高度均用相对该基准的 `bottom_clearance`，并新增预检第 19 项 `bottom_clearance_valid` 与 `link.altitude_max_age_ms` |

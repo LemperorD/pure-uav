@@ -59,6 +59,19 @@ constexpr double kReturnKp = 1.2;         // 位置误差 -> 速度 (1/s)
 constexpr double kReturnMaxSpeed = 0.30;  // 水平限幅 m/s
 constexpr double kReturnMaxClimb = 0.25;  // 垂直限幅 m/s
 constexpr double kReturnDeadband = 0.03;  // 位置死区 m
+// 光流相对位置水平保持：位置误差 -> 速度 + 实测水平速度阻尼。
+constexpr double kFlowHoldKd = 0.25;              // 水平速度阻尼
+constexpr double kFlowLandMaxSpeed = 0.15;         // 降落中水平修正限幅 m/s
+constexpr double kFlowLandNearGroundAltM = 0.30;   // 近地水平限幅切换高度
+constexpr double kFlowLandNearGroundSpeed = 0.06;  // 近地水平修正限幅 m/s
+constexpr double kFlowLandAccelMps2 = 0.40;        // 水平速度指令斜坡 m/s²
+constexpr double kFlowLandAlignTolM = 0.05;        // 下降前对中容差 m
+constexpr double kFlowLandAlignSpeedMps = 0.08;    // 下降前水平速度容差 m/s
+constexpr double kFlowLandAlignStableS = 0.30;     // 对中后稳定时间 s
+constexpr double kFlowLandAbortErrorM = 0.40;      // 下降中水平偏差保护阈值 m
+constexpr double kFlowLandTouchdownTolM = 0.08;    // 贴地前水平位置容差 m
+constexpr double kFlowLandTouchdownSpeedMps = 0.06;  // 贴地前水平速度容差 m/s
+constexpr double kFlowLandTouchdownStableS = 0.20;   // 贴地前水平稳定时间 s
 constexpr double kRadToDeg = 57.29577951308232;
 constexpr double kQuatNormTolerance = 1e-3;
 
@@ -485,8 +498,9 @@ struct TestContext {
     double launch_y = 0.0;
     bool launch_valid = false;
     bool airborne = false;
-    // 【2026-12-11】无位置模式（--no-pos）：只靠高度 + 速度控制，不依赖水平位置估计。
-    // 用于"没有 VIO / 只想验证解锁-OFFBOARD-起飞-降落"的台架测试。
+    // 【2026-12-11】--no-pos：不要求绝对水平位置（pos_horiz_abs）/VIO。
+    // 若光流局部 x/y/vx/vy 可用，起飞/悬停/降落自动使用相对位置 PD 保持；
+    // 局部位置不可用时才退化为水平零速度（会漂）。
     bool no_pos = false;
     // 台架测试：BAT1_CAPACITY/BAT1_N_CELLS 没配时 PX4 会报 remaining=0%，但电压正常。
     bool ignore_battery = false;
@@ -580,6 +594,22 @@ bool readAltitude(TestContext& ctx, double& altitude_m, double& climb_mps, std::
     altitude_m = static_cast<double>(distance_down.range_m) - ctx.ground_range_m;
     climb_mps = -static_cast<double>(position.vz);
     return true;
+}
+
+double horizontalDistance(const LocalPosition& position, double anchor_x, double anchor_y) {
+    const double dx = static_cast<double>(position.x) - anchor_x;
+    const double dy = static_cast<double>(position.y) - anchor_y;
+    return std::sqrt(dx * dx + dy * dy);
+}
+
+// 光流相对定位保持：只使用 EKF 局部 x/y/vx/vy，输出 PX4 OFFBOARD 水平速度指令。
+void computeFlowHoldVelocity(const LocalPosition& position, double anchor_x, double anchor_y, double max_speed, float& vx_out, float& vy_out) {
+    const double dx = static_cast<double>(position.x) - anchor_x;
+    const double dy = static_cast<double>(position.y) - anchor_y;
+    const double vx = -kReturnKp * dx - kFlowHoldKd * static_cast<double>(position.vx);
+    const double vy = -kReturnKp * dy - kFlowHoldKd * static_cast<double>(position.vy);
+    vx_out = static_cast<float>(std::clamp(vx, -max_speed, max_speed));
+    vy_out = static_cast<float>(std::clamp(vy, -max_speed, max_speed));
 }
 
 // ============================================================================
@@ -804,7 +834,7 @@ bool runPreflight(TestContext& ctx) {
         ctx.log.warn(Phase::kPreflight, "PX4 无全局位置，当前模式不要求；解锁还需遥控在线且 COM_ARM_WO_GPS=1");
     }
     if (ctx.no_pos) {
-        ctx.log.warn(Phase::kPreflight, "无位置模式：不校验水平位置、不强制飞行模式。建议用 ALTCTL(高度) 解锁（POSCTL 需要局部位置会被 PX4 拒）；悬停只闭环高度、水平会漂；降落靠 OFFBOARD 降到地面后强制上锁");
+        ctx.log.warn(Phase::kPreflight, "无位置模式：不要求绝对水平位置/VIO、不强制飞行模式。光流局部 x/y 可用时悬停和降落会自动水平保持；不可用时退化为零速度会漂");
         if (!system_time_ok) {
             ctx.log.warn(Phase::kPreflight, "systemTimeAgeMs=" + std::to_string(ctx.comm.systemTimeAgeMs()) + "（无位置模式不拦，只影响 VIO 时间同步）");
         }
@@ -1219,9 +1249,9 @@ bool offboardHover(TestContext& ctx, OffboardStreamer& streamer) {
     return true;
 }
 
-// 【2026-12-11】无位置悬停：只闭环高度，水平给零速度（没有 x/y 反馈，会漂）。
-// 不能沿用 offboardHover 的"一直发 0 速"——起飞末段惯性会冲高 0.3 m，
-// 光发零速收不回来，只会一路顶到高度保护阈值然后安全退出。
+// --no-pos 悬停：高度用下视测距闭环；若已记录光流局部坐标起飞点，水平用
+// LocalPosition x/y/vx/vy 做相对位置 PD 保持，避免纯零速度随时间漂走。
+// 只有在光流局部 x/y 不可用（launch_valid=false）时才退化为水平零速度。
 bool offboardHoverNoPos(TestContext& ctx, OffboardStreamer& streamer) {
     std::string start_error;
     if (!streamer.start(start_error)) {
@@ -1237,10 +1267,16 @@ bool offboardHoverNoPos(TestContext& ctx, OffboardStreamer& streamer) {
     }
 
     const double target_alt = static_cast<double>(ctx.cfg.takeoff_altitude_m);
+    const bool flow_hold = ctx.launch_valid;
     constexpr double kAbortAltErrorM = 0.80;  // 无位置模式高度基准会漂，放宽到 0.8 m 才判死
     const auto deadline = Clock::now() + std::chrono::seconds(ctx.cfg.hover_s);
     auto next_log = Clock::now();
     double vz_cmd = 0.0;
+    double last_hdist = 0.0;
+    double last_hspeed = 0.0;
+    if (flow_hold) {
+        ctx.log.info(Phase::kHover, "光流相对位置水平保持: anchor=(" + fixed(ctx.launch_x, 2) + ", " + fixed(ctx.launch_y, 2) + ")");
+    }
     while (Clock::now() < deadline) {
         if (interrupted()) {
             ctx.log.warn(Phase::kHover, "悬停时收到中断");
@@ -1281,7 +1317,23 @@ bool offboardHoverNoPos(TestContext& ctx, OffboardStreamer& streamer) {
         constexpr double kDt = static_cast<double>(kMainLoopPeriodMs) / 1000.0;
         const double max_step = ctx.cfg.climb_accel_mps2 * kDt;
         vz_cmd += std::clamp(target_vz - vz_cmd, -max_step, max_step);
-        streamer.setVelocity(0.0F, 0.0F, static_cast<float>(vz_cmd));
+        float vx_cmd = 0.0F;
+        float vy_cmd = 0.0F;
+        if (flow_hold) {
+            LocalPosition position;
+            if (!ctx.comm.getLocalPosition(position, ctx.cfg.local_position_max_age_ms)) {
+                ctx.log.error(Phase::kHover, "光流水平位置不新鲜: localPositionAgeMs=" + std::to_string(ctx.comm.localPositionAgeMs()));
+                return false;
+            }
+            if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.vx) || !std::isfinite(position.vy)) {
+                ctx.log.error(Phase::kHover, "光流水平位置/速度出现 NaN/Inf");
+                return false;
+            }
+            last_hdist = horizontalDistance(position, ctx.launch_x, ctx.launch_y);
+            last_hspeed = std::hypot(static_cast<double>(position.vx), static_cast<double>(position.vy));
+            computeFlowHoldVelocity(position, ctx.launch_x, ctx.launch_y, kReturnMaxSpeed, vx_cmd, vy_cmd);
+        }
+        streamer.setVelocity(vx_cmd, vy_cmd, static_cast<float>(vz_cmd));
 
         Battery battery;
         ctx.comm.getBattery(battery);
@@ -1291,7 +1343,11 @@ bool offboardHoverNoPos(TestContext& ctx, OffboardStreamer& streamer) {
         }
 
         if (Clock::now() >= next_log) {
-            ctx.log.info(Phase::kHover, "无位置悬停 alt=" + fixed(altitude_m) + "m vz=" + fixed(climb_mps) + "m/s cmd=" + fixed(vz_cmd) + "m/s（水平无反馈，会漂）");
+            if (flow_hold) {
+                ctx.log.info(Phase::kHover, "光流保持悬停 alt=" + fixed(altitude_m) + "m vz=" + fixed(climb_mps) + "m/s cmd=" + fixed(vz_cmd) + "m/s 水平偏差=" + fixed(last_hdist, 2) + "m 水平速度=" + fixed(last_hspeed, 2) + "m/s");
+            } else {
+                ctx.log.warn(Phase::kHover, "无位置悬停 alt=" + fixed(altitude_m) + "m vz=" + fixed(climb_mps) + "m/s cmd=" + fixed(vz_cmd) + "m/s（光流水平位置不可用，仅零速度会漂）");
+            }
             next_log += std::chrono::milliseconds(kStatusPeriodMs);
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(kMainLoopPeriodMs));
@@ -1376,13 +1432,12 @@ bool offboardHoldPosition(TestContext& ctx, OffboardStreamer& streamer) {
             ctx.log.error(Phase::kHover, "悬停高度偏差过大: alt=" + fixed(altitude_m) + "m target=" + fixed(ctx.cfg.takeoff_altitude_m) + "m");
             return false;
         }
-        // 位置误差 -> 速度指令 (P 控制, 限幅), 走已验证的速度通道;
-        // 纯零速度悬停没有位置反馈, 会随时间漂出 0.59 m 的平台.
+        // 位置误差 + 水平速度阻尼 -> 速度指令，走已验证的速度通道。
         // 高度误差用光流下视测距计算；ez = 当前相对高度 - 目标（NED 向上速度为负）。
         const double ez = altitude_m - static_cast<double>(ctx.cfg.takeoff_altitude_m);
-        // dx/dy 是"当前位置 - 目标", 速度要朝反方向, 否则是正反馈会飞走
-        const float vx = static_cast<float>(std::clamp(-static_cast<double>(kReturnKp) * dx, -kReturnMaxSpeed, kReturnMaxSpeed));
-        const float vy = static_cast<float>(std::clamp(-static_cast<double>(kReturnKp) * dy, -kReturnMaxSpeed, kReturnMaxSpeed));
+        float vx = 0.0F;
+        float vy = 0.0F;
+        computeFlowHoldVelocity(position, ref_x, ref_y, kReturnMaxSpeed, vx, vy);
         const float vz = static_cast<float>(std::clamp(static_cast<double>(kReturnKp) * ez, -kReturnMaxClimb, kReturnMaxClimb));
         streamer.setVelocity(std::fabs(dx) < kReturnDeadband ? 0.0F : vx, std::fabs(dy) < kReturnDeadband ? 0.0F : vy, vz);
 
@@ -1432,16 +1487,17 @@ bool selfTakeoff(TestContext& ctx, OffboardStreamer& streamer, float climb_out_x
     if (!switchMode(ctx, px4_mode::OFFBOARD, "OFFBOARD", Phase::kOffboard)) {
         return false;
     }
-    // 离地前记录起飞点: 此刻无人机还停在机库平台上, 估计器已经稳定,
-    // 用它作为返航目标 (返航后才能真正落回 0.59 m 的平台).
-    // 无位置模式下没有可信的 x/y, 不记录, 后面也不会用到.
-    if (!ctx.no_pos) {
+    // 离地前记录光流/EKF 局部坐标下的起飞点，作为爬升、悬停、降落的水平锚点。
+    // 即使 --no-pos 也记录：当前定位来自光流相对位置，不要求 pos_horiz_abs / VIO。
+    {
         LocalPosition launch;
-        if (ctx.comm.getLocalPosition(launch, ctx.cfg.local_position_max_age_ms)) {
+        if (ctx.comm.getLocalPosition(launch, ctx.cfg.local_position_max_age_ms) && std::isfinite(launch.x) && std::isfinite(launch.y)) {
             ctx.launch_x = static_cast<double>(launch.x);
             ctx.launch_y = static_cast<double>(launch.y);
             ctx.launch_valid = true;
             ctx.log.info(Phase::kOffboard, "起飞点已记录: (" + fixed(ctx.launch_x, 2) + ", " + fixed(ctx.launch_y, 2) + ")");
+        } else if (ctx.no_pos) {
+            ctx.log.warn(Phase::kOffboard, "起飞点未记录：光流局部 x/y 不可用，水平保持将退化为零速度（会漂）");
         }
     }
     if (climb_out_x != 0.0F || climb_out_y != 0.0F) {
@@ -1494,6 +1550,25 @@ bool selfTakeoff(TestContext& ctx, OffboardStreamer& streamer, float climb_out_x
             return false;
         }
 
+        float vx_out = climb_out_x;
+        float vy_out = climb_out_y;
+        if (ctx.launch_valid) {
+            LocalPosition position;
+            if (!ctx.comm.getLocalPosition(position, ctx.cfg.local_position_max_age_ms)) {
+                ctx.log.error(Phase::kClimb, "光流水平位置不新鲜: localPositionAgeMs=" + std::to_string(ctx.comm.localPositionAgeMs()));
+                return false;
+            }
+            if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.vx) || !std::isfinite(position.vy)) {
+                ctx.log.error(Phase::kClimb, "光流水平位置/速度出现 NaN/Inf");
+                return false;
+            }
+            float hold_vx = 0.0F;
+            float hold_vy = 0.0F;
+            computeFlowHoldVelocity(position, ctx.launch_x, ctx.launch_y, kReturnMaxSpeed, hold_vx, hold_vy);
+            vx_out = static_cast<float>(std::clamp(static_cast<double>(climb_out_x) + static_cast<double>(hold_vx), -kReturnMaxSpeed, kReturnMaxSpeed));
+            vy_out = static_cast<float>(std::clamp(static_cast<double>(climb_out_y) + static_cast<double>(hold_vy), -kReturnMaxSpeed, kReturnMaxSpeed));
+        }
+
         const double error_m = static_cast<double>(ctx.cfg.takeoff_altitude_m) - altitude_m;
         const bool in_band = std::fabs(error_m) <= ctx.cfg.height_tolerance_m && std::fabs(climb_mps) <= ctx.cfg.max_vertical_speed_mps;
 
@@ -1510,7 +1585,7 @@ bool selfTakeoff(TestContext& ctx, OffboardStreamer& streamer, float climb_out_x
         constexpr double kDt = static_cast<double>(kMainLoopPeriodMs) / 1000.0;
         const double max_step = ctx.cfg.climb_accel_mps2 * kDt;
         vz_cmd += std::clamp(target_vz - vz_cmd, -max_step, max_step);
-        streamer.setVelocity(climb_out_x, climb_out_y, static_cast<float>(vz_cmd));
+        streamer.setVelocity(vx_out, vy_out, static_cast<float>(vz_cmd));
 
         if (in_band) {
             if (!stable_since) {
@@ -1615,10 +1690,11 @@ bool disarm(TestContext& ctx) {
     return false;
 }
 
-// 无位置模式的降落。
-// PX4 的 NAV_LAND / AUTO_LAND 都挂在 mode_req_local_position 上，没有水平位置估计时
-// 命令会被拒、模式也切不进去（真机实测 result=1 被拒）。所以这里保持 OFFBOARD 速度环
-// 缓慢下降到地面附近，再发强制上锁（param2=21196）。
+// --no-pos 的降落（不依赖 VIO / 绝对位置）。
+// PX4 的 NAV_LAND / AUTO_LAND 在缺少水平位置有效性时会被拒，所以保持 OFFBOARD。
+// 光流局部 x/y/vx/vy 可用时：先用相对位置 PD 保持对中，再边下降边保持水平；
+// 贴地高度先刹停水平漂移，位置/速度都收住后才强制上锁（param2=21196）。
+// 局部位置不可用时才退化为原来的水平零速度下降。
 // 注意：高度来自光流模块下视测距 DISTANCE_SENSOR.current_distance（cm→m，相对起飞点基准）。
 // 它不依赖 EKF terrain estimator 的 dist_bottom_valid；台架测试旁边要有人守着 kill switch。
 bool descendAndDisarmNoPos(TestContext& ctx, OffboardStreamer& streamer, int timeout_s) {
@@ -1627,13 +1703,25 @@ bool descendAndDisarmNoPos(TestContext& ctx, OffboardStreamer& streamer, int tim
         ctx.log.error(Phase::kLand, start_error);
         return false;
     }
-    ctx.log.warn(Phase::kLand, "无位置模式降落: OFFBOARD 速度下降 + 贴地强制上锁（不依赖水平位置）");
+    const bool flow_hold = ctx.launch_valid;
+    if (flow_hold) {
+        ctx.log.warn(Phase::kLand, "光流水平保持降落: OFFBOARD 相对位置 PD 保持 + 测距下降 + 贴地稳定后强制上锁 target=(" + fixed(ctx.launch_x, 2) + ", " + fixed(ctx.launch_y, 2) + ")");
+    } else {
+        ctx.log.warn(Phase::kLand, "无位置模式降落: 光流局部 x/y 不可用，水平仅零速度（会漂）+ 测距下降 + 贴地强制上锁");
+    }
 
     const auto deadline = Clock::now() + std::chrono::seconds(timeout_s);
     auto next_log = Clock::now();
     std::optional<Clock::time_point> low_since;
+    std::optional<Clock::time_point> aligned_since;
+    std::optional<Clock::time_point> touchdown_stable_since;
     double vz_cmd = 0.0;  // NED: 正=下降
+    double vx_cmd = 0.0;
+    double vy_cmd = 0.0;
+    bool descending = !flow_hold;
     bool reached_ground = false;
+    double last_hdist = -1.0;
+    double last_hspeed = -1.0;
 
     while (Clock::now() < deadline) {
         if (interrupted()) {
@@ -1664,32 +1752,117 @@ bool descendAndDisarmNoPos(TestContext& ctx, OffboardStreamer& streamer, int tim
             return false;
         }
 
-        if (altitude_m <= kNoPosTouchdownAltM) {
-            // 【2026-12-11】只用高度判据，不再等"垂直速度变小"。
-            // 实测下降速度稳定在 0.10 m/s，而 kLandClimbMps 是给 AUTO_LAND 收尾用的阈值，
-            // 等速度会把飞机一路压到 -0.66 m 才被飞控自己的 land detector 抓住。
-            if (!low_since) {
-                low_since = Clock::now();
+        constexpr double kDt = static_cast<double>(kMainLoopPeriodMs) / 1000.0;
+        double hdist = -1.0;
+        double hspeed = -1.0;
+        if (flow_hold) {
+            LocalPosition position;
+            if (!ctx.comm.getLocalPosition(position, ctx.cfg.local_position_max_age_ms)) {
+                ctx.log.error(Phase::kLand, "降落中光流水平位置不新鲜: localPositionAgeMs=" + std::to_string(ctx.comm.localPositionAgeMs()));
+                return false;
             }
-            // 高度已经负了说明测距高度基准漂了，别再等 600 ms，直接收尾。
-            if (altitude_m <= kNoPosHardFloorAltM || Clock::now() - *low_since >= std::chrono::milliseconds(600)) {
-                reached_ground = true;
-                break;
+            if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.vx) || !std::isfinite(position.vy)) {
+                ctx.log.error(Phase::kLand, "降落中光流水平位置/速度出现 NaN/Inf");
+                return false;
             }
-        } else {
-            low_since.reset();
+            hdist = horizontalDistance(position, ctx.launch_x, ctx.launch_y);
+            hspeed = std::hypot(static_cast<double>(position.vx), static_cast<double>(position.vy));
+            last_hdist = hdist;
+            last_hspeed = hspeed;
+            const double max_xy_speed = altitude_m < kFlowLandNearGroundAltM ? kFlowLandNearGroundSpeed : kFlowLandMaxSpeed;
+            float desired_vx = 0.0F;
+            float desired_vy = 0.0F;
+            computeFlowHoldVelocity(position, ctx.launch_x, ctx.launch_y, max_xy_speed, desired_vx, desired_vy);
+            const double max_xy_step = kFlowLandAccelMps2 * kDt;
+            vx_cmd += std::clamp(static_cast<double>(desired_vx) - vx_cmd, -max_xy_step, max_xy_step);
+            vy_cmd += std::clamp(static_cast<double>(desired_vy) - vy_cmd, -max_xy_step, max_xy_step);
         }
 
-        // 目标下降速度：远离地面 0.20 m/s，进入 0.4 m 后压到 0.10 m/s，避免砸地。
-        double target_down = altitude_m < 0.40 ? 0.10 : 0.20;
-        target_down = std::min(target_down, ctx.cfg.climb_max_mps);
-        constexpr double kDt = static_cast<double>(kMainLoopPeriodMs) / 1000.0;
+        const bool low = altitude_m <= kNoPosTouchdownAltM;
+        if (!low) {
+            low_since.reset();
+        }
+        // 光流保持模式：先在目标高度把水平位置/速度收进容差，再开始下降。
+        if (!descending) {
+            const bool aligned = hdist <= kFlowLandAlignTolM && hspeed <= kFlowLandAlignSpeedMps;
+            if (aligned) {
+                if (!aligned_since) {
+                    aligned_since = Clock::now();
+                }
+                if (Clock::now() - *aligned_since >= std::chrono::duration<double>(kFlowLandAlignStableS)) {
+                    descending = true;
+                    aligned_since.reset();
+                    ctx.log.info(Phase::kLand, "水平已对中: 偏差=" + fixed(hdist, 3) + "m 速度=" + fixed(hspeed, 3) + "m/s，开始下降");
+                }
+            } else {
+                aligned_since.reset();
+            }
+        }
+
+        if (flow_hold && descending && hdist > kFlowLandAbortErrorM) {
+            ctx.log.error(Phase::kLand, "降落中水平偏差超限: " + fixed(hdist, 3) + "m > " + fixed(kFlowLandAbortErrorM, 2) + "m，停止下降并中止");
+            return false;
+        }
+
+        double target_down = 0.0;
+        if (descending) {
+            if (low) {
+                if (!low_since) {
+                    low_since = Clock::now();
+                }
+                // 高度已经负了说明测距高度基准漂了，立即收尾。
+                if (altitude_m <= kNoPosHardFloorAltM) {
+                    reached_ground = true;
+                    break;
+                }
+                if (!flow_hold) {
+                    // 没有光流水平反馈时的旧行为：低空继续慢降，保持 600 ms 后强制上锁。
+                    if (Clock::now() - *low_since >= std::chrono::milliseconds(600)) {
+                        reached_ground = true;
+                        break;
+                    }
+                    target_down = 0.10;
+                } else {
+                    // 光流水平保持：到达贴地高度后先停止下降，保持水平修正；
+                    // 水平偏差与速度都收敛并稳定一小段时间后，才允许强制上锁。
+                    const bool xy_ok = hdist <= kFlowLandTouchdownTolM && hspeed <= kFlowLandTouchdownSpeedMps;
+                    if (xy_ok) {
+                        if (!touchdown_stable_since) {
+                            touchdown_stable_since = Clock::now();
+                        }
+                        if (Clock::now() - *touchdown_stable_since >= std::chrono::duration<double>(kFlowLandTouchdownStableS)) {
+                            ctx.log.info(Phase::kLand, "贴地判定: alt=" + fixed(altitude_m) + "m 水平偏差=" + fixed(hdist, 3) + "m 水平速度=" + fixed(hspeed, 3) + "m/s");
+                            reached_ground = true;
+                            break;
+                        }
+                        target_down = 0.05;  // 稳定确认期间只保留极慢下降；光流低空精度下降时主要靠水平保持刹停。
+                    } else {
+                        touchdown_stable_since.reset();
+                        target_down = 0.0;  // 水平还在漂时不要再往下压。
+                    }
+                }
+            } else {
+                touchdown_stable_since.reset();
+                // 目标下降速度：远离地面 0.20 m/s，进入 0.4 m 后压到 0.10 m/s。
+                target_down = altitude_m < 0.40 ? 0.10 : 0.20;
+                target_down = std::min(target_down, ctx.cfg.climb_max_mps);
+            }
+        }
+
         const double max_step = ctx.cfg.climb_accel_mps2 * kDt;
         vz_cmd += std::clamp(target_down - vz_cmd, -max_step, max_step);
-        streamer.setVelocity(0.0F, 0.0F, static_cast<float>(vz_cmd));
+        if (flow_hold) {
+            streamer.setVelocity(static_cast<float>(vx_cmd), static_cast<float>(vy_cmd), static_cast<float>(vz_cmd));
+        } else {
+            streamer.setVelocity(0.0F, 0.0F, static_cast<float>(vz_cmd));
+        }
 
         if (Clock::now() >= next_log) {
-            ctx.log.info(Phase::kLand, "下降到地面 alt=" + fixed(altitude_m) + "m vz=" + fixed(climb_mps) + "m/s cmd=" + fixed(vz_cmd) + "m/s");
+            if (flow_hold) {
+                ctx.log.info(Phase::kLand, std::string(descending ? "下降保持" : "降落前对中") + " alt=" + fixed(altitude_m) + "m vz=" + fixed(climb_mps) + "m/s cmd=" + fixed(vz_cmd) + "m/s 水平偏差=" + fixed(last_hdist, 3) + "m 水平速度=" + fixed(last_hspeed, 3) + "m/s vx_cmd=" + fixed(vx_cmd, 2) + " vy_cmd=" + fixed(vy_cmd, 2));
+            } else {
+                ctx.log.info(Phase::kLand, "下降到地面 alt=" + fixed(altitude_m) + "m vz=" + fixed(climb_mps) + "m/s cmd=" + fixed(vz_cmd) + "m/s");
+            }
             next_log += std::chrono::milliseconds(kStatusPeriodMs);
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(kMainLoopPeriodMs));
@@ -1806,7 +1979,7 @@ struct Args {
     // 让无人机一边爬升一边朝场内侧让开塔身立柱.
     float climb_out_x = 0.0F;
     float climb_out_y = 0.0F;
-    // 无位置模式：跳过水平位置判据，悬停退化为零速度，降落改为 OFFBOARD 降到地面附近后强制上锁。
+    // 无位置模式：跳过绝对水平位置/VIO判据；光流局部 x/y 可用时悬停/降落做相对位置保持，否则退化零速度。
     bool no_pos = false;
     // 只用于台架：跳过电量百分比判据（电压仍打印），应对 BAT1_* 未配置导致 remaining=0% 的情况。
     bool ignore_battery = false;
@@ -1819,8 +1992,9 @@ void usage(const char* program) {
         "  --config FILE   测试配置，默认 config/test_drone.yaml\n"
         "  --self-takeoff  OFFBOARD 速度爬升，不依赖 PX4 NAV_TAKEOFF 的绝对高度\n"
         "  --climb-out VX VY  自起飞时叠加的水平速度 m/s (默认 0 0)\n"
-        "  --no-pos        无位置模式：不要求水平位置估计，悬停为零速度（会漂），\n"
-        "                  降落为 OFFBOARD 降到地面附近后强制上锁。自动隐含 --self-takeoff\n"
+        "  --no-pos        无位置模式：不要求 VIO/绝对水平位置；光流局部 x/y 可用时\n"
+        "                  起飞/悬停/降落自动做相对位置保持，不可用时退化为零速度会漂。\n"
+        "                  OFFBOARD 测距下降，贴地并水平稳定后强制上锁。自动隐含 --self-takeoff\n"
         "  --ignore-battery 台架用：跳过电量百分比判据（电压仍打印），应对 BAT1_* 未配置\n"
         "  -h, --help      查看帮助\n",
         program);
@@ -1908,7 +2082,7 @@ int main(int argc, char** argv) {
         ctx.log.warn(Phase::kConfig, "无位置模式自动启用 --self-takeoff（PX4 NAV_TAKEOFF 需要局部位置）");
     }
     if (ctx.no_pos) {
-        ctx.log.warn(Phase::kConfig, "无位置模式：仅验证 解锁→OFFBOARD→爬升→悬停→降落，不含定点/返航");
+        ctx.log.warn(Phase::kConfig, "无位置模式：不要求 VIO/绝对水平位置；光流局部 x/y 可用时自动用于水平保持，不可用时仅零速度会漂");
     }
 
     std::signal(SIGINT, onSignal);
@@ -1946,9 +2120,12 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    // 无位置模式只闭环高度，水平零速；位置环在无 x/y 时会追噪声，不能用。
     if (ctx.no_pos) {
-        ctx.log.warn(Phase::kHover, "无位置模式：只闭环高度，水平无反馈会漂移");
+        if (ctx.launch_valid) {
+            ctx.log.info(Phase::kHover, "无位置模式：光流相对位置水平保持已启用（anchor=" + fixed(ctx.launch_x, 2) + ", " + fixed(ctx.launch_y, 2) + "）");
+        } else {
+            ctx.log.warn(Phase::kHover, "无位置模式：光流局部 x/y 不可用，水平零速度会漂移");
+        }
     }
     bool hover_ok = false;
     if (ctx.no_pos) {
