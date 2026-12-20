@@ -169,6 +169,11 @@ void Communicator::resetSessionState() {
         altitude_local_m_ = 0.0F;
     }
     {
+        std::lock_guard<std::mutex> lk(distance_mutex_);
+        distance_down_ = DistanceDown{};
+    }
+    distance_direct_locked_.store(false);
+    {
         std::lock_guard<std::mutex> lk(system_time_mutex_);
         system_time_ = SystemTime{};
     }
@@ -209,6 +214,10 @@ void Communicator::invalidateTelemetry() {
     {
         std::lock_guard<std::mutex> lock(altitude_local_mutex_);
         last_altitude_local_ns_.store(0);
+    }
+    {
+        std::lock_guard<std::mutex> lock(distance_mutex_);
+        last_distance_ns_.store(0);
     }
     {
         std::lock_guard<std::mutex> lock(system_time_mutex_);
@@ -493,9 +502,9 @@ void Communicator::recvLoop() {
                         case MAVLINK_MSG_ID_DISTANCE_SENSOR: {  // 下视测距（cm）
                             mavlink_distance_sensor_t ds;
                             mavlink_msg_distance_sensor_decode(&msg, &ds);
-                            // 只收朝下那一路。gz_lidar_to_px4.py 用
-                            // MAV_SENSOR_ROTATION_PITCH_270(=8) 标记，和机型文件里
-                            // distance_sensor.orientation=8 一致；其它方向不参与定高。
+                            // 只收朝下那一路。PX4 v1.15 的 MAV_SENSOR_ORIENTATION 使用扩展枚举，
+                            // 朝下为 ROTATION_PITCH_270=25（实机光流下视测距即 25）；
+                            // 旧版 MAVLink/仿真桥把同方向编码成 8，两者都接受，其它方向不参与定高。
                             // current_distance 单位是厘米；上游在无效回波时压根不发，
                             // 所以这里不需要处理"发 0"的哨兵值。
                             //
@@ -510,13 +519,17 @@ void Communicator::recvLoop() {
                             // z_err=-7.46，飞机一直往上爬、14 s 零接触。
                             // 这里连 last_distance_ns_ 都不推进，让它自然过期。
                             constexpr uint16_t kDownRangeMaxCm = 200;
+                            constexpr uint8_t kDownOrientationLegacy = 8;
+                            constexpr uint8_t kDownOrientationPx4V15 = 25;
                             // 直连生效时这条路径整体停用：PX4 回发的是 EKF 融合量，
                             // 与 gz 原始读数实测能差 1.1 m 以上（160412：main 收 1.19、
                             // gz 报 0.042），两个源交替写入会让高度环来回跳。
-                            if (!distance_direct_locked_.load() && ds.orientation == 8 && ds.current_distance > 0 &&
+                            const bool faces_down = ds.orientation == kDownOrientationPx4V15 || ds.orientation == kDownOrientationLegacy;
+                            if (!distance_direct_locked_.load() && faces_down && ds.current_distance > 0 &&
                                 ds.current_distance <= kDownRangeMaxCm) {
                                 std::lock_guard<std::mutex> lk(distance_mutex_);
                                 distance_down_.time_boot_ms = ds.time_boot_ms;
+                                // MAVLink DISTANCE_SENSOR.current_distance 单位是 cm，统一换成 m。
                                 distance_down_.range_m = static_cast<float>(ds.current_distance) * 0.01F;
                                 last_distance_ns_.store(steadyNowNs());
                             }
@@ -1116,9 +1129,15 @@ bool Communicator::getDistanceDown(DistanceDown& out) const {
 
 bool Communicator::getDistanceDown(DistanceDown& out, int max_age_ms) const {
     std::lock_guard<std::mutex> lk(distance_mutex_);
-    if (!telemetryFresh(last_distance_ns_.load(), max_age_ms)) return false;
+    if (!connected_.load() || !telemetryFresh(last_distance_ns_.load(), max_age_ms)) return false;
     out = distance_down_;
-    return out.range_m > 0.0F;
+    return std::isfinite(out.range_m) && out.range_m > 0.0F;
+}
+
+int64_t Communicator::distanceDownAgeMs() const {
+    std::lock_guard<std::mutex> lock(distance_mutex_);
+    const auto stamp = last_distance_ns_.load();
+    return connected_.load() && stamp != 0 ? (steadyNowNs() - stamp) / 1000000LL : -1;
 }
 
 // 【2026-10-28】逐帧 IMU 交付给 VIO。

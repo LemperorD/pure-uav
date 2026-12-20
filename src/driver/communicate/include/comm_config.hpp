@@ -13,7 +13,7 @@ struct CommConfig {
     // 消息流下发间隔（微秒）
     int attitude_interval_us = 20000;        // 姿态 50Hz
     int local_position_interval_us = 20000;  // 位置+速度 50Hz
-    // ALTITUDE 10Hz：只取 PX4 EKF2 融合的 altitude_local（局部高度，上正下负），供 test_drone 定高。
+    // ALTITUDE 10Hz：主 EKF2 局部高度（供上层使用）；test_drone 测距定高走 DISTANCE_SENSOR。
     int altitude_interval_us = 100000;
     int highres_imu_interval_us = 10000;     // IMU 100Hz
     int battery_interval_us = 1000000;       // 电量 1Hz

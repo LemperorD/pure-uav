@@ -63,12 +63,11 @@ struct GlobalPosition {
     }
 };
 
-// 下视测距（MAVLink DISTANCE_SENSOR 原始报文）。
-// 仿真里由 Gazebo 的 lidar_down 经注入端口并入 MAVLink 上行流；PX4 侧 EKF2_RNG_CTRL=0
-// 不融合，所以 EKF 的 dist_bottom_valid 恒为 0，只有这里拿到的原始值可用。
+// 下视测距（MAVLink DISTANCE_SENSOR.current_distance，发送单位为厘米，这里换算为米）。
+// 光流模块自带的下视测距也通过这一报文上报；它是原始/驱动测距，不是 EKF 地形净空。
 struct DistanceDown {
     uint32_t time_boot_ms = 0;
-    float range_m = -1.0F;  // 机体正下方到反射面的距离；<0 表示无效
+    float range_m = -1.0F;  // 机体正下方到反射面的距离（m）；<0 表示无效
 };
 
 // 飞控回传 IMU（角速度 + 加速度，机体FRD）

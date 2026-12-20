@@ -116,10 +116,11 @@ class Communicator {
     bool getAltitudeLocal(float& out_m, int max_age_ms) const;
     int64_t altitudeLocalAgeMs() const;
     bool getImu(ImuData& out) const;            // IMU数据
-    // 下视测距原始值（DISTANCE_SENSOR）。PX4 不融合时 EKF 的 dist_bottom_valid 恒 0，
-    // 低空（<0.8 m）气压计被旋翼下洗抬起约 0.30 m，只有这一路能给出真实离板高度。
+    // 下视测距原始值（MAVLink DISTANCE_SENSOR.current_distance，cm→m）。
+    // 光流模块的向下测距也走此通道；它是测距读数，不依赖 EKF terrain estimator。
     bool getDistanceDown(DistanceDown& out) const;
     bool getDistanceDown(DistanceDown& out, int max_age_ms) const;
+    int64_t distanceDownAgeMs() const;
     bool getSystemTime(SystemTime& out) const;  // 时间戳
     bool getSystemTime(SystemTime& out, int max_age_ms) const;
     int64_t attitudeAgeMs() const;

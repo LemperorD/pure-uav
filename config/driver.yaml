@@ -5,7 +5,7 @@ communicate:
   stream:
     attitude_us: 20000
     local_position_us: 20000
-    # 主 EKF2 融合局部高度 ALTITUDE.altitude_local：test_drone 定高唯一来源，10 Hz。
+    # ALTITUDE 10 Hz：保留主 EKF2 局部高度流；test_drone 测距定高使用下方 DISTANCE_SENSOR 流。
     altitude_us: 100000
     highres_imu_us: 5000
     battery_us: 1000000
