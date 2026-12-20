@@ -85,7 +85,7 @@ sed -i 's#/dev/ttyS2#/dev/ttyS4#' ~/test_drone_run/config/driver.yaml
 
 > 参数名以所用 PX4 版本为准；改完建议重启飞控再飞。
 
-> **高度标准**：`test_drone` 只用 MAVLink `ALTITUDE.bottom_clearance`（PX4 EKF2 地形估计融合后的离地净空）定高，不再用 `LOCAL_POSITION_NED.z` 计算升降。飞行前要保证下视测距/光流能进入 EKF2 地形估计并使 `dist_bottom_valid=true`；`EKF2_TERR_MASK` 控制地形融合源，`EKF2_RNG_CTRL` 控制测距是否参与飞行器自身高度估计，两者不是同一个开关。垂直速度 `vz` 仍取 EKF2 的 `LOCAL_POSITION_NED.vz`，仅用于阻尼和稳定判据。注意 `bottom_clearance` 是到**正下方表面**的净空：相对起飞点的高度换算要求下方仍是同一表面；飞出机库平台边缘后下方变成更低的地面，净空读数会跳变，不能再用它衡量相对平台的高度。
+> **高度标准**：`test_drone` 只用 MAVLink `ALTITUDE.altitude_local`（主 EKF2 融合的局部高度，向上为正）定高。高度 = 当前 `altitude_local` - 起飞点采样的 `altitude_local` 基准；垂直速度 `vz` 仍取 EKF2 的 `LOCAL_POSITION_NED.vz`，仅用于阻尼和稳定判据。`altitude_local` 来自主 EKF2 的局部垂直估计，不依赖 terrain estimator 的 `dist_bottom_valid`，因此 `bottom_clearance` / `altitude_terrain` 为 `NaN` 时仍可正常使用。主 EKF2 会使用已启用且通过检查的气压、测距、外部视觉等高度来源，光流主要提供水平辅助，光流模块的向下测距可作为测距输入。
 
 **解锁必须发生在 POSCTL。** 室内 VIO-only 没有全局位置，而 AUTO_LOITER / AUTO_RTL / AUTO_MISSION 在 PX4 的模式要求表里都挂着 `mode_req_global_position`，`modeCheck` 会直接判解锁失败（`Arming denied: Resolve system health failures first`，且 `COM_ARM_WO_GPS` 管不到这一条）。POSCTL 对多旋翼只要求"遥控在线 + 局部位置"，配合 `COM_ARM_WO_GPS=1` 即可解锁；解锁后再切 OFFBOARD 起飞，OFFBOARD 连局部位置都不要求。
 
@@ -113,7 +113,7 @@ ls -l bin/test_drone
 | `test_drone` | `takeoff_altitude_m` | 起飞目标高度（相对起飞点），范围 `[0.3, 3.0]` |
 | | `hover_s` | OFFBOARD 悬停时长，范围 `[1, 60]` |
 | `link` | `timeout_s` | 等心跳超时 |
-| | `heartbeat/attitude/local_position/altitude/system_time_max_age_ms` | 各类消息新鲜度；`altitude_max_age_ms` 是 `ALTITUDE.bottom_clearance` 的最大年龄 |
+| | `heartbeat/attitude/local_position/altitude/system_time_max_age_ms` | 各类消息新鲜度；`altitude_max_age_ms` 是 `ALTITUDE.altitude_local` 的最大年龄 |
 | `command` | `ack_timeout_ms` / `arm_timeout_s` / `mode_timeout_s` | 指令与模式切换超时 |
 | `preflight` | `min_battery_percent` / `max_tilt_deg` / `max_vertical_speed_mps` | 自检门限 |
 | `takeoff` | `timeout_s` / `height_tolerance_m` / `height_stable_s` | 爬升到位判据 |
@@ -170,7 +170,7 @@ MPC_Z_VEL_MAX_UP         # 保持 ≥ MPC_TKO_SPEED，否则以它为准
 
 EKF 收敛不是某个模式名，而是"协方差降下来、位置不再跳"。不收敛会直接毁掉两件事：
 
-1. `GROUND_REF` 采 20 帧 × 50 ms 的 `ALTITUDE.bottom_clearance` 求起飞点净空基准 `ground_clearance_m`，标准差必须 ≤ 0.05 m，否则要么不过、要么记了个错的基准，之后所有相对高度都偏；
+1. `GROUND_REF` 采 20 帧 × 50 ms 的 `ALTITUDE.altitude_local` 求起飞点高度基准 `ground_altitude_m`，标准差必须 ≤ 0.05 m，否则要么不过、要么记了个错的基准，之后所有相对高度都偏；
 2. PX4 在位置无效时不允许进 OFFBOARD。
 
 三档判据，从粗到细：
@@ -235,7 +235,7 @@ cd ~/test_drone_run
 | `CONFIG` | YAML 合法 | — | 退出码 2 |
 | `WAIT_LINK` | 锁到 sysid=1/compid=1 心跳 | 10 s | 退出码 1 |
 | `PREFLIGHT` | 19 项全过（见 §9.1） | — | `safeAbort`，退出码 1 |
-| `GROUND_REF` | 20 帧 `bottom_clearance` 标准差 ≤ 0.05 m | — | 中止，不解锁 |
+| `GROUND_REF` | 20 帧 `altitude_local` 标准差 ≤ 0.05 m | — | 中止，不解锁 |
 | `ARM` | ACK accepted 且进入 armed | 5 s | 中止 |
 | `TAKEOFF_MODE` | 切 `AUTO_TAKEOFF` 生效 | 5 s | 中止 |
 | `TAKEOFF_CMD` | `NAV_TAKEOFF` ACK accepted | 2 s | 中止 |
@@ -269,11 +269,11 @@ cd ~/test_drone_run
 | 16 | `vertical_speed_small` | `|vz| ≤ 0.2 m/s` |
 | 17 | `reconnect_stable` | 重连计数未变 |
 | 18 | `position_valid` | EKF `ESTIMATOR_STATUS.flags` 含 attitude/pos_horiz_abs/pos_vert_abs；若当前模式是 AUTO_MISSION / AUTO_LOITER / AUTO_RTL，还要求 `GLOBAL_POSITION_INT` 已收到且 lat/lon 非零 |
-| 19 | `bottom_clearance_valid` | 已收到新鲜的 `ALTITUDE.bottom_clearance`，且值为有限非负数 |
+| 19 | `altitude_local_valid` | 已收到新鲜的 `ALTITUDE.altitude_local`，且值为有限数（允许局部原点以下的负值） |
 
 第 18 项是**位置可信度**判据，专门补一个坑：`LOCAL_POSITION_NED` 只给数值、不给你"这数可不可信"。EKF 只融合到局部位置（VIO 在跑、但没有 GPS 或原点）时，位置消息照样 20~50 Hz 更新、数值平滑、方差极小，前 17 项全能过，最后被 PX4 用一句 `Arming denied: Resolve system health failures first` 拒掉。
 
-第 19 项是**融合高度可用性**判据：PX4 仅在地形估计有效（`dist_bottom_valid=true`）时给出有限的 `bottom_clearance`，否则发送 `NaN`；通信层 `getBottomClearance()` 对未收到、过期、`NaN` 或负值一律返回 false，绝不会退回 `LOCAL_POSITION_NED.z`。各飞行阶段的 `readAltitude()` 和定点悬停高度误差都使用 `当前 bottom_clearance - ground_clearance_m`。
+第 19 项是**融合高度可用性**判据：主 EKF2 的局部高度有效时 `ALTITUDE.altitude_local` 为有限值，无效时为 `NaN`；通信层 `getAltitudeLocal()` 对未收到、过期或 `NaN` 返回 false。各飞行阶段的 `readAltitude()` 和定点悬停高度误差都使用 `当前 altitude_local - ground_altitude_m`。
 
 **全局位置为什么是"按模式要求"，而不是一律要求**（照抄 PX4 `ModeUtil/mode_requirements.cpp`，多旋翼）：
 
@@ -292,7 +292,7 @@ cd ~/test_drone_run
 [PREFLIGHT][ERROR] 自检失败，禁止解锁
 ```
 
-同一个判据也在 `captureGroundReference` 入口复用一次：位置不可信时直接拒绝锁定 `ground_clearance_m`（起飞点 `bottom_clearance` 基准），避免把起飞高度锁在一个假基准上。
+同一个判据也在 `captureGroundReference` 入口复用一次：位置不可信时直接拒绝锁定 `ground_altitude_m`（起飞点 `altitude_local` 基准），避免把起飞高度锁在一个假基准上。
 
 ---
 
@@ -346,7 +346,7 @@ cd ~/test_drone_run
 2. 装桨后先 `takeoff_altitude_m: 0.4~0.5`、`hover_s: 5`；
 3. 场地净空 ≥ 3 m，人员离桨平面 2 m 以上；
 4. 盯 `CLIMB` 的高度行：`alt` 应单调靠近目标，`vz` 不超过 `climb_max_mps`；
-5. 出现 `悬停高度偏差过大` 说明 `bottom_clearance` 融合高度或高度闭环有问题，立即接管。
+5. 出现 `悬停高度偏差过大` 说明 `altitude_local` 融合高度或高度闭环有问题，立即接管。
 
 ---
 
@@ -359,14 +359,14 @@ cd ~/test_drone_run
 | `local_position_fresh: ...` | VIO 没喂 / `EKF2_EV_CTRL` 没开 | 查 VIO 与参数 |
 | `position_valid: 当前模式需要全局位置...` | EKF 只有局部位置、没有全局位置，而当前模式是 AUTO_MISSION/AUTO_LOITER/AUTO_RTL | 开 GPS 融合，或用 `MAV_CMD_SET_GPS_GLOBAL_ORIGIN` 设原点；室内 VIO-only 请带遥控在 POSCTL 下解锁 |
 | `position_valid: EKF flags=... 缺 pos_horiz_abs` | EKF 水平位置未收敛（VIO 刚起 / 丢帧） | 等 VIO 收敛或检查视觉链路 |
-| `bottom_clearance_valid: ALTITUDE.bottom_clearance 未收到/已过期/为 NaN` | 未收到 `ALTITUDE`，或 EKF2 地形估计无有效净空（测距/光流未进入地形融合、质量/一致性检查不通过） | 查 `EKF2_TERR_MASK`、下视测距/光流数据与 EKF2 的 `dist_bottom_valid`；不要用 `LOCAL_POSITION_NED.z` 兜底 |
+| `altitude_local_valid: ALTITUDE.altitude_local 未收到/已过期/为 NaN` | 未收到 `ALTITUDE`，或主 EKF2 的局部垂直估计尚无效 | 查 `ALTITUDE` 流、EKF2 高度源参数与 `ESTIMATOR_STATUS.flags` 的 `pos_vert_abs` |
 | `解锁被拒绝` 但预检全过 | 模式不要求全局位置，但 `COM_ARM_WO_GPS=0`，或当前模式要求遥控而仿真没有 RC | 设 `COM_ARM_WO_GPS=1`；接遥控器 |
 | `battery_level_ok: remaining=0% < 30%` | 电池未校准或电量低 | QGC 校准 / 换电池 |
 | `解锁被拒绝: result=... text=...` | EKF 未 ready、无 GPS 未放行、电池告警 | 看 QGC STATUSTEXT |
 | `切换 AUTO_TAKEOFF 被拒绝` | 固件对 AUTO_TAKEOFF 处理不同 | 改用 `--self-takeoff` |
 | `模式未生效: 期望=OFFBOARD` | 未解锁 / 位置无效 | 查 EKF |
 | `OFFBOARD 预推流失败 sent=0` | 串口名/波特率错，或被占用 | `lsof /dev/ttyS4`，核对 `MAV_x_BAUD` |
-| `自起飞超时` | 爬升太慢 / `bottom_clearance` 不涨 | 查 `climb_max_mps`、`MPC_Z_VEL_MAX_UP`、EKF2 地形估计与测距融合 |
+| `自起飞超时` | 爬升太慢 / `altitude_local` 不涨 | 查 `climb_max_mps`、`MPC_Z_VEL_MAX_UP`、EKF2 高度融合 |
 
 ---
 
@@ -381,7 +381,7 @@ cd ~/test_drone_run
 | WAIT_LINK | 要求 `SYSTEM_TIME` 新鲜 | 不要求（它只给 VIO 做时间同步） |
 | 预检第 6 项 `system_time_fresh` | 硬条件 | 只告警 |
 | 预检第 18 项 `position_valid` | 要求 attitude + pos_horiz_abs + pos_vert_abs | 只要求 attitude |
-| 预检第 19 项 `bottom_clearance_valid` | `bottom_clearance` 新鲜且为有限非负数 | 同上；`--no-pos` 仍必须有融合净空，否则无法定高 |
+| 预检第 19 项 `altitude_local_valid` | `altitude_local` 新鲜且为有限数 | 同上；`--no-pos` 仍必须有主 EKF2 融合局部高度，否则无法定高 |
 | 预检第 8 项 `mode_safe` | 拒绝 OFFBOARD/AUTO_TAKEOFF/AUTO_LAND/AUTO_MISSION/AUTO_RTL | 同上；**不再强制 ALTCTL**，非 ALTCTL 只打告警 |
 | `captureGroundReference` | 同上 | 同上放宽 |
 | 起飞 | `--self-takeoff` 或 `NAV_TAKEOFF` | 自动启用 `--self-takeoff`（`NAV_TAKEOFF` 要局部位置） |
@@ -414,7 +414,7 @@ cmake --build build --target test_drone --parallel 4
 
 ### 14.3 风险与限制
 
-- **高度基准依赖 EKF2 地形融合**：即使没有 VIO，`--no-pos` 也必须有有效的 `ALTITUDE.bottom_clearance`。下视测距/光流未被 EKF2 融合、地形估计失效或测距被遮挡时，高度读取会失败并中止；底下的地面/台面与起飞点不同（例如离开机库平台）也会改变净空读数。台架旁边必须有人守 kill switch。
+- **高度基准依赖主 EKF2 融合**：即使没有 VIO，`--no-pos` 也必须有有效的 `ALTITUDE.altitude_local`，它不受 terrain estimator 的 `dist_bottom_valid` 影响。主 EKF2 高度源失效导致该字段为 `NaN` 时，高度读取会失败并中止；这是相对局部原点的高度，不是到正下方地面的净空。台架旁边必须有人守 kill switch。
 - **水平会漂**：没有 x/y 反馈，零速悬停会被风、震动、桨效慢慢推走；`hover_s` 建议 ≤ 6 s。
 - **降落是"贴地上锁"不是"软着陆"**：从上锁到停桨会有 0.1~0.2 m 的自由落体，务必在台架/软垫上做。
 - 没有定点/返航/自动降落，想恢复这些能力就得有 VIO 或光流。
@@ -432,6 +432,7 @@ bash tools/run_test_drone_sim.sh --no-pos --alt 1.0 --hover 6 --climb-out 0 0
 
 | 日期 | 变更 |
 | --- | --- |
+| 2026-12-20 | 实机 `bottom_clearance=NaN` 后，定高标准改为主 EKF2 融合局部高度 `ALTITUDE.altitude_local`：`communicate` 新增 `getAltitudeLocal()`，`GROUND_REF` 改为采样起飞点 `altitude_local` 基准，预检第 19 项改为 `altitude_local_valid`；允许局部高度为负，但拒绝未收到、过期或 `NaN` |
 | 2026-12-20 | `test_drone` 定高改为 `ALTITUDE.bottom_clearance`（EKF2 融合离地净空）：`communicate` 订阅并解析 `ALTITUDE`，新增 `getBottomClearance()`；`GROUND_REF` 改为采样起飞点净空基准，爬升/悬停/降落高度均用相对该基准的 `bottom_clearance`，并新增预检第 19 项 `bottom_clearance_valid` 与 `link.altitude_max_age_ms` |
 | 2026-12-11 | 新增 `--no-pos` 无位置模式：预检只要求 attitude、自动启用 `--self-takeoff`、悬停只闭环高度、降落改 OFFBOARD 下降 + 贴地强制上锁；`sendArm` 增加显式 `force` 参数（默认仍为 0，不影响普通解锁/上锁） |
 | 2026-12-11 | 无位置降落判据只用高度（0.12 m，硬兜底 -0.05 m），不再等垂直速度归零——旧判据会把飞机一路压到 -0.66 m |

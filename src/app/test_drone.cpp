@@ -48,7 +48,7 @@ constexpr int kStatusPeriodMs = 1000;
 constexpr int kBatteryAlarmPercent = 20;
 constexpr double kLandAltitudeM = 0.10;
 constexpr double kLandClimbMps = 0.10;
-// 无位置模式降落：贴地判据。比 kLandAltitudeM 略宽，留出融合净空基准
+// 无位置模式降落：贴地判据。比 kLandAltitudeM 略宽，留出融合高度基准
 // 在下降过程中的漂移余量；只用高度、不等速度（下降速率本身就是 0.10 m/s）。
 constexpr double kNoPosTouchdownAltM = 0.12;
 // 硬兜底：读数已经明显低于起飞点（基准漂移或过冲），不再等待，立即收尾上锁。
@@ -135,7 +135,7 @@ struct TestDroneConfig {
     int heartbeat_max_age_ms = 3000;
     int attitude_max_age_ms = 200;
     int local_position_max_age_ms = 200;
-    // ALTITUDE.bottom_clearance 最大允许年龄：test_drone 唯一的高度标准。
+    // ALTITUDE.altitude_local 最大允许年龄：test_drone 唯一的高度标准。
     int altitude_max_age_ms = 200;
     int system_time_max_age_ms = 2000;
     // 【2026-12-11】EKF 收敛标志（ESTIMATOR_STATUS）最大允许年龄。超过即视为没有可信的位置结论。
@@ -478,7 +478,7 @@ struct TestContext {
     Communicator comm;
     Logger log;
     std::uint64_t reconnect_count = 0;
-    double ground_clearance_m = 0.0;  // 起飞点静止时采样的 ALTITUDE.bottom_clearance 基准
+    double ground_altitude_m = 0.0;  // 起飞点静止时采样的 ALTITUDE.altitude_local 基准（上正下负）
     double home_x = 0.0;    // 解锁前的水平坐标 (local NED)
     double home_y = 0.0;
     double launch_x = 0.0;  // 离地前一刻的水平坐标: 返航/降落的目标点
@@ -560,12 +560,12 @@ bool linkAlive(TestContext& ctx, Phase phase, std::string& error) {
 }
 
 bool readAltitude(TestContext& ctx, double& altitude_m, double& climb_mps, std::string& error) {
-    // 高度标准：仅使用 PX4 EKF2 地形估计融合出的离地净空 ALTITUDE.bottom_clearance。
-    // 相对起飞点的爬升高度 = 当前融合净空 - 起飞点采样的融合净空基准。
+    // 高度标准：仅使用主 EKF2 融合的局部高度 ALTITUDE.altitude_local（上正下负）。
+    // 相对起飞点的爬升高度 = 当前 altitude_local - 起飞点采样的 altitude_local 基准。
     // 垂直速度仍取 LOCAL_POSITION_NED.vz（EKF2 垂直速度），只用于阻尼/稳定判据。
-    float bottom_clearance_m = -1.0F;
-    if (!ctx.comm.getBottomClearance(bottom_clearance_m, ctx.cfg.altitude_max_age_ms)) {
-        error = "融合高度无效: ALTITUDE.bottom_clearance 未收到/已过期/为 NaN，altitudeAgeMs=" + std::to_string(ctx.comm.bottomClearanceAgeMs()) + " altitudeCount=" + std::to_string(ctx.comm.getCountAltitude());
+    float altitude_local_m = 0.0F;
+    if (!ctx.comm.getAltitudeLocal(altitude_local_m, ctx.cfg.altitude_max_age_ms)) {
+        error = "融合高度无效: ALTITUDE.altitude_local 未收到/已过期/为 NaN，altitudeAgeMs=" + std::to_string(ctx.comm.altitudeLocalAgeMs()) + " altitudeCount=" + std::to_string(ctx.comm.getCountAltitude());
         return false;
     }
     LocalPosition position;
@@ -577,7 +577,7 @@ bool readAltitude(TestContext& ctx, double& altitude_m, double& climb_mps, std::
         error = "垂直速度出现 NaN/Inf";
         return false;
     }
-    altitude_m = static_cast<double>(bottom_clearance_m) - ctx.ground_clearance_m;
+    altitude_m = static_cast<double>(altitude_local_m) - ctx.ground_altitude_m;
     climb_mps = -static_cast<double>(position.vz);
     return true;
 }
@@ -618,16 +618,16 @@ bool waitLink(TestContext& ctx) {
         const std::int64_t heartbeat_age = ctx.comm.lastHeartbeatAgeMs();
         const std::int64_t attitude_age = ctx.comm.attitudeAgeMs();
         const std::int64_t local_age = ctx.comm.localPositionAgeMs();
-        const std::int64_t altitude_age = ctx.comm.bottomClearanceAgeMs();
+        const std::int64_t altitude_age = ctx.comm.altitudeLocalAgeMs();
         const std::int64_t system_age = ctx.comm.systemTimeAgeMs();
         const bool battery_seen = ctx.comm.getCountBattery() > 0;
-        float bottom_clearance_m = -1.0F;
-        const bool bottom_clearance_ok = ctx.comm.getBottomClearance(bottom_clearance_m, ctx.cfg.altitude_max_age_ms);
+        float altitude_local_m = 0.0F;
+        const bool altitude_local_ok = ctx.comm.getAltitudeLocal(altitude_local_m, ctx.cfg.altitude_max_age_ms);
 
         // --no-pos 不要求 SYSTEM_TIME：它是给 VIO 做时间同步的，台架测起飞用不上；
         // 真机上有些链路配置根本不下发这条消息，硬等会让 WAIT_LINK 10 s 超时退出。
         const bool system_ok = ctx.no_pos ? true : (system_age >= 0 && system_age <= ctx.cfg.system_time_max_age_ms);
-        const bool ready = connected && locked && px4 && heartbeat_age >= 0 && heartbeat_age <= ctx.cfg.heartbeat_max_age_ms && attitude_age >= 0 && attitude_age <= ctx.cfg.attitude_max_age_ms && local_age >= 0 && local_age <= ctx.cfg.local_position_max_age_ms && bottom_clearance_ok && system_ok && battery_seen;
+        const bool ready = connected && locked && px4 && heartbeat_age >= 0 && heartbeat_age <= ctx.cfg.heartbeat_max_age_ms && attitude_age >= 0 && attitude_age <= ctx.cfg.attitude_max_age_ms && local_age >= 0 && local_age <= ctx.cfg.local_position_max_age_ms && altitude_local_ok && system_ok && battery_seen;
         if (ready) {
             ctx.reconnect_count = ctx.comm.reconnectCount();
             ctx.log.info(Phase::kWaitLink, "链路就绪: autopilot=" + std::string(ctx.comm.getAutopilotNameCn()) + " mode=" + modeText(ctx.comm));
@@ -639,7 +639,7 @@ bool waitLink(TestContext& ctx) {
             return false;
         }
 
-        if (!requested_streams && Clock::now() - start > std::chrono::seconds(2) && (attitude_age < 0 || local_age < 0 || system_age < 0 || !bottom_clearance_ok)) {
+        if (!requested_streams && Clock::now() - start > std::chrono::seconds(2) && (attitude_age < 0 || local_age < 0 || system_age < 0 || !altitude_local_ok)) {
             ctx.comm.requestDefaultStreams();
             requested_streams = true;
             ctx.log.warn(Phase::kWaitLink, "遥测流未齐，已重新请求默认消息流");
@@ -649,7 +649,7 @@ bool waitLink(TestContext& ctx) {
             drainStatusText(ctx, Phase::kWaitLink);  // PX4 上电后的自检/传感器告警都在这里
             ctx.log.info(Phase::kWaitLink, "等待中: connected=" + std::to_string(connected) + " locked=" + std::to_string(locked) + " autopilot=" + std::string(ctx.comm.getAutopilotNameCn()) + " heartbeatAgeMs=" + std::to_string(heartbeat_age) + " attitudeAgeMs=" + std::to_string(attitude_age) +
                                                " localAgeMs=" + std::to_string(local_age) + " altitudeAgeMs=" + std::to_string(altitude_age) +
-                                               " bottomClearance=" + (bottom_clearance_ok ? fixed(bottom_clearance_m, 3) + "m" : "invalid") + " systemAgeMs=" + std::to_string(system_age) + " batterySeen=" + std::to_string(battery_seen));
+                                               " altitudeLocal=" + (altitude_local_ok ? fixed(altitude_local_m, 3) + "m" : "invalid") + " systemAgeMs=" + std::to_string(system_age) + " batterySeen=" + std::to_string(battery_seen));
             next_log += std::chrono::milliseconds(kStatusPeriodMs);
         }
 
@@ -657,7 +657,7 @@ bool waitLink(TestContext& ctx) {
     }
 
     ctx.log.error(Phase::kWaitLink, "链路超时: connected=" + std::to_string(ctx.comm.isConnected()) + " locked=" + std::to_string(ctx.comm.targetLocked()) + " autopilot=" + std::string(ctx.comm.getAutopilotNameCn()) + " heartbeatAgeMs=" + std::to_string(ctx.comm.lastHeartbeatAgeMs()) +
-                                        " attitudeAgeMs=" + std::to_string(ctx.comm.attitudeAgeMs()) + " localAgeMs=" + std::to_string(ctx.comm.localPositionAgeMs()) + " altitudeAgeMs=" + std::to_string(ctx.comm.bottomClearanceAgeMs()) + " altitudeCount=" + std::to_string(ctx.comm.getCountAltitude()) +
+                                        " attitudeAgeMs=" + std::to_string(ctx.comm.attitudeAgeMs()) + " localAgeMs=" + std::to_string(ctx.comm.localPositionAgeMs()) + " altitudeAgeMs=" + std::to_string(ctx.comm.altitudeLocalAgeMs()) + " altitudeCount=" + std::to_string(ctx.comm.getCountAltitude()) +
                                         " systemAgeMs=" + std::to_string(ctx.comm.systemTimeAgeMs()) + " batteryCount=" + std::to_string(ctx.comm.getCountBattery()));
     return false;
 }
@@ -688,8 +688,8 @@ bool runPreflight(TestContext& ctx) {
 
     const bool attitude_ok = ctx.comm.getAttitude(attitude, ctx.cfg.attitude_max_age_ms);
     const bool position_ok = ctx.comm.getLocalPosition(position, ctx.cfg.local_position_max_age_ms);
-    float bottom_clearance_m = -1.0F;
-    const bool bottom_clearance_ok = ctx.comm.getBottomClearance(bottom_clearance_m, ctx.cfg.altitude_max_age_ms);
+    float altitude_local_m = 0.0F;
+    const bool altitude_local_ok = ctx.comm.getAltitudeLocal(altitude_local_m, ctx.cfg.altitude_max_age_ms);
     const bool system_time_ok = ctx.comm.getSystemTime(system_time, ctx.cfg.system_time_max_age_ms);
     const bool battery_ok = ctx.comm.getCountBattery() > 0;
     ctx.comm.getBattery(battery);
@@ -794,8 +794,8 @@ bool runPreflight(TestContext& ctx) {
         }
         setCheck(checks, 17, "position_valid", position_valid, reason);
     }
-    setCheck(checks, 18, "bottom_clearance_valid", bottom_clearance_ok,
-             "ALTITUDE.bottom_clearance 未收到/已过期/为 NaN: altitudeAgeMs=" + std::to_string(ctx.comm.bottomClearanceAgeMs()) + " altitudeCount=" + std::to_string(ctx.comm.getCountAltitude()));
+    setCheck(checks, 18, "altitude_local_valid", altitude_local_ok,
+             "ALTITUDE.altitude_local 未收到/已过期/为 NaN: altitudeAgeMs=" + std::to_string(ctx.comm.altitudeLocalAgeMs()) + " altitudeCount=" + std::to_string(ctx.comm.getCountAltitude()));
 
     const bool pass = std::all_of(checks.begin(), checks.end(), [](const CheckItem& item) { return item.ok == 1; });
     if (estimator_converged && !global_valid && !mode_requires_global) {
@@ -828,8 +828,8 @@ bool runPreflight(TestContext& ctx) {
 // ============================================================================
 
 bool captureGroundReference(TestContext& ctx) {
-    // 起飞前先确认 EKF 位置标志可信，再对融合净空 bottom_clearance 连续采样，
-    // 记录起飞点的净空基准。此后所有相对高度都用 当前 bottom_clearance - 该基准。
+    // 起飞前先确认 EKF 位置标志可信，再对 EKF2 融合局部高度 altitude_local 连续采样，
+    // 记录起飞点的高度基准。此后所有相对高度都用 当前 altitude_local - 该基准。
     {
         EstimatorStatus estimator;
         constexpr uint16_t kFull = kEstimatorAttitude | kEstimatorPosHorizAbs | kEstimatorPosVertAbs;
@@ -869,17 +869,17 @@ bool captureGroundReference(TestContext& ctx) {
             return false;
         }
         LocalPosition position;
-        float bottom_clearance_m = -1.0F;
-        if (!ctx.comm.getBottomClearance(bottom_clearance_m, ctx.cfg.altitude_max_age_ms)) {
-            ctx.log.error(Phase::kGroundReference, "融合净空参考读取失败: ALTITUDE.bottom_clearance 无效 altitudeAgeMs=" + std::to_string(ctx.comm.bottomClearanceAgeMs()) + " altitudeCount=" + std::to_string(ctx.comm.getCountAltitude()));
+        float altitude_local_m = 0.0F;
+        if (!ctx.comm.getAltitudeLocal(altitude_local_m, ctx.cfg.altitude_max_age_ms)) {
+            ctx.log.error(Phase::kGroundReference, "融合高度参考读取失败: ALTITUDE.altitude_local 无效 altitudeAgeMs=" + std::to_string(ctx.comm.altitudeLocalAgeMs()) + " altitudeCount=" + std::to_string(ctx.comm.getCountAltitude()));
             return false;
         }
         if (!ctx.comm.getLocalPosition(position, ctx.cfg.local_position_max_age_ms) || !std::isfinite(position.x) || !std::isfinite(position.y)) {
             ctx.log.error(Phase::kGroundReference, "地面参考水平位置读取失败: localPositionAgeMs=" + std::to_string(ctx.comm.localPositionAgeMs()));
             return false;
         }
-        sum += static_cast<double>(bottom_clearance_m);
-        sum_sq += static_cast<double>(bottom_clearance_m) * static_cast<double>(bottom_clearance_m);
+        sum += static_cast<double>(altitude_local_m);
+        sum_sq += static_cast<double>(altitude_local_m) * static_cast<double>(altitude_local_m);
         sum_x += static_cast<double>(position.x);
         sum_y += static_cast<double>(position.y);
         ++count;
@@ -901,10 +901,10 @@ bool captureGroundReference(TestContext& ctx) {
         return false;
     }
 
-    ctx.ground_clearance_m = mean;
+    ctx.ground_altitude_m = mean;
     ctx.home_x = sum_x / static_cast<double>(count);
     ctx.home_y = sum_y / static_cast<double>(count);
-    ctx.log.info(Phase::kGroundReference, "地面参考已锁定: bottom_clearance=" + fixed(ctx.ground_clearance_m, 3) + "m stddev=" + fixed(stddev, 3) + "m 起点=(" + fixed(ctx.home_x, 2) + ", " + fixed(ctx.home_y, 2) + ")");
+    ctx.log.info(Phase::kGroundReference, "地面参考已锁定: altitude_local=" + fixed(ctx.ground_altitude_m, 3) + "m stddev=" + fixed(stddev, 3) + "m 起点=(" + fixed(ctx.home_x, 2) + ", " + fixed(ctx.home_y, 2) + ")");
     return true;
 }
 
@@ -1378,7 +1378,7 @@ bool offboardHoldPosition(TestContext& ctx, OffboardStreamer& streamer) {
         }
         // 位置误差 -> 速度指令 (P 控制, 限幅), 走已验证的速度通道;
         // 纯零速度悬停没有位置反馈, 会随时间漂出 0.59 m 的平台.
-        // 高度误差用融合净空计算；ez = 当前相对高度 - 目标（NED 向上速度为负）。
+        // 高度误差用 EKF2 融合局部高度计算；ez = 当前相对高度 - 目标（NED 向上速度为负）。
         const double ez = altitude_m - static_cast<double>(ctx.cfg.takeoff_altitude_m);
         // dx/dy 是"当前位置 - 目标", 速度要朝反方向, 否则是正反馈会飞走
         const float vx = static_cast<float>(std::clamp(-static_cast<double>(kReturnKp) * dx, -kReturnMaxSpeed, kReturnMaxSpeed));
@@ -1619,8 +1619,8 @@ bool disarm(TestContext& ctx) {
 // PX4 的 NAV_LAND / AUTO_LAND 都挂在 mode_req_local_position 上，没有水平位置估计时
 // 命令会被拒、模式也切不进去（真机实测 result=1 被拒）。所以这里保持 OFFBOARD 速度环
 // 缓慢下降到地面附近，再发强制上锁（param2=21196）。
-// 注意：高度来自 EKF2 地形估计融合出的 ALTITUDE.bottom_clearance（相对起飞点净空基准）。
-// 低空需保证测距被 EKF 融合且 bottom_clearance 有效；台架测试旁边要有人守着 kill switch。
+// 注意：高度来自主 EKF2 融合的 ALTITUDE.altitude_local（相对起飞点高度基准）。
+// 它不依赖 terrain estimator 的 dist_bottom_valid；台架测试旁边要有人守着 kill switch。
 bool descendAndDisarmNoPos(TestContext& ctx, OffboardStreamer& streamer, int timeout_s) {
     std::string start_error;
     if (!streamer.start(start_error)) {
@@ -1671,7 +1671,7 @@ bool descendAndDisarmNoPos(TestContext& ctx, OffboardStreamer& streamer, int tim
             if (!low_since) {
                 low_since = Clock::now();
             }
-            // 高度已经负了说明融合净空基准漂了，别再等 600 ms，直接收尾。
+            // 高度已经负了说明融合高度基准漂了，别再等 600 ms，直接收尾。
             if (altitude_m <= kNoPosHardFloorAltM || Clock::now() - *low_since >= std::chrono::milliseconds(600)) {
                 reached_ground = true;
                 break;

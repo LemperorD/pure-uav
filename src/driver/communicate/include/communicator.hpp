@@ -108,12 +108,13 @@ class Communicator {
     int64_t globalPositionAgeMs() const;
     bool getLocalPosition(LocalPosition& out, int max_age_ms) const;
     bool getLocalPosition(LocalPosition& out, int max_age_ms, int64_t* received_ns) const;
-    // PX4 EKF2 融合的离地净空（MAVLink ALTITUDE.bottom_clearance，单位 m）。
-    // 返回 false = 未收到/超过 max_age_ms/报文里的净空无效（NaN 或 < 0）。
-    // 该值只在 EKF2 地形估计有效时存在，不能用 LOCAL_POSITION_NED.z 代替。
-    bool getBottomClearance(float& out_m) const;
-    bool getBottomClearance(float& out_m, int max_age_ms) const;
-    int64_t bottomClearanceAgeMs() const;
+    // PX4 EKF2 融合的局部高度（MAVLink ALTITUDE.altitude_local，单位 m，向上为正）。
+    // 返回 false = 未收到/超过 max_age_ms/报文里的高度无效（NaN）。
+    // 它来自主 EKF2 的局部垂直估计，不依赖 terrain estimator 的 dist_bottom_valid；
+    // 允许负值（局部原点以下），调用方用起飞点采样值作相对高度基准。
+    bool getAltitudeLocal(float& out_m) const;
+    bool getAltitudeLocal(float& out_m, int max_age_ms) const;
+    int64_t altitudeLocalAgeMs() const;
     bool getImu(ImuData& out) const;            // IMU数据
     // 下视测距原始值（DISTANCE_SENSOR）。PX4 不融合时 EKF 的 dist_bottom_valid 恒 0，
     // 低空（<0.8 m）气压计被旋翼下洗抬起约 0.30 m，只有这一路能给出真实离板高度。
@@ -235,7 +236,7 @@ class Communicator {
     mutable std::mutex attitude_mutex_;
     mutable std::mutex battery_mutex_;
     mutable std::mutex local_position_mutex_;
-    mutable std::mutex bottom_clearance_mutex_;
+    mutable std::mutex altitude_local_mutex_;
     mutable std::mutex imu_mutex_;
     mutable std::mutex system_time_mutex_;
     mutable std::mutex estimator_status_mutex_;
@@ -245,14 +246,14 @@ class Communicator {
     Attitude attitude_;        // roll  pitch  yaw  rad   四元数
     Battery battery_;          // V  百分比剩余电量
     LocalPosition local_pos_;  // 速度与位置 m/s   m
-    float bottom_clearance_m_ = -1.0F;  // ALTITUDE.bottom_clearance，m；NaN/<0 表示 EKF 当前无有效融合净空
+    float altitude_local_m_ = 0.0F;  // ALTITUDE.altitude_local，m（上正下负）；NaN 表示 EKF 当前无有效值
     ImuData imu_;              // 角速度 rad/s  加速度m/s*s  时间戳us 由数量级判断是什么时间戳
     SystemTime system_time_;   // 时间戳  UNIX时间us   飞控开机时间ms
     EstimatorStatus estimator_status_;  // EKF 收敛标志
     GlobalPosition global_pos_;         // 全局位置（是否收到 = 有没有全局位置）
     std::atomic<int64_t> last_attitude_ns_{0};
     std::atomic<int64_t> last_local_position_ns_{0};
-    std::atomic<int64_t> last_bottom_clearance_ns_{0};
+    std::atomic<int64_t> last_altitude_local_ns_{0};
     std::atomic<int64_t> last_system_time_ns_{0};
     std::atomic<int64_t> last_estimator_status_ns_{0};
     std::atomic<int64_t> last_global_position_ns_{0};

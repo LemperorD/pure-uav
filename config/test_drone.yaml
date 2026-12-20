@@ -4,8 +4,8 @@
 # 键名不要改：loadConfig 会做未知键检查，多一个不认识的键就直接报错退出。
 
 test_drone:
-  # 起飞目标高度，相对"起飞点净空基准"（程序解锁前采样的 ALTITUDE.bottom_clearance）。
-  # 高度 = 当前 bottom_clearance - ground_clearance_m，范围 [0.3, 3.0] m。
+  # 起飞目标高度，相对"起飞点高度基准"（程序解锁前采样的 ALTITUDE.altitude_local）。
+  # 高度 = 当前 altitude_local - ground_altitude_m，范围 [0.3, 3.0] m。
   # 到点判据见 takeoff.height_tolerance_m / height_stable_s。
   takeoff_altitude_m: 1.0
   # OFFBOARD 悬停时长。范围 [1, 60] s。
@@ -23,8 +23,8 @@ link:
   # LOCAL_POSITION_NED 消息最大允许年龄。范围 [50, 1000] ms。
   # VIO 断流时通常最先在这里报错（local_position_fresh 预检项）。
   local_position_max_age_ms: 200
-  # ALTITUDE.bottom_clearance 最大允许年龄。范围 [50, 1000] ms。
-  # test_drone 的唯一高度标准；未收到、过期、NaN 或负值都会使高度读取失败。
+  # ALTITUDE.altitude_local 最大允许年龄。范围 [50, 1000] ms。
+  # test_drone 的唯一高度标准；未收到、过期或 NaN 会使高度读取失败（允许局部原点以下的负值）。
   altitude_max_age_ms: 200
   # SYSTEM_TIME 消息最大允许年龄。范围 [500, 5000] ms。
   system_time_max_age_ms: 2000
