@@ -11,6 +11,7 @@ test_drone:
   # OFFBOARD 悬停时长。范围 [1, 60] s。
   # --self-takeoff 路径用 EKF 局部 x/y 做位置保持；--no-pos 在光流局部 x/y 可用时
   # 也会自动用它做相对位置保持（含爬升/降落），不可用时才退化为零速度（会漂）。
+  # --no-pos 降落优先尝试 PX4 NAV_LAND/AUTO_LAND；被拒或不可用时才回退光流保持的 OFFBOARD 降落。
   hover_s: 10
 
 link:

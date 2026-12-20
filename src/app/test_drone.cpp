@@ -1690,9 +1690,8 @@ bool disarm(TestContext& ctx) {
     return false;
 }
 
-// --no-pos 的降落（不依赖 VIO / 绝对位置）。
-// PX4 的 NAV_LAND / AUTO_LAND 在缺少水平位置有效性时会被拒，所以保持 OFFBOARD。
-// 光流局部 x/y/vx/vy 可用时：先用相对位置 PD 保持对中，再边下降边保持水平；
+// --no-pos 的备用降落（正常会优先尝试 PX4 AUTO_LAND；只有自动模式被拒/不可用时才走这里）。
+// 不依赖 VIO / 绝对位置。光流局部 x/y/vx/vy 可用时：先用相对位置 PD 保持对中，再边下降边保持水平；
 // 贴地高度先刹停水平漂移，位置/速度都收住后才强制上锁（param2=21196）。
 // 局部位置不可用时才退化为原来的水平零速度下降。
 // 注意：高度来自光流模块下视测距 DISTANCE_SENSOR.current_distance（cm→m，相对起飞点基准）。
@@ -1891,28 +1890,36 @@ bool descendAndDisarmNoPos(TestContext& ctx, OffboardStreamer& streamer, int tim
     return true;
 }
 
-bool landAndDisarm(TestContext& ctx, OffboardStreamer& streamer) {
+enum class AutoLandEntry {
+    kEntered,
+    kUnavailable,
+};
+
+// 优先尝试把降落交给 PX4：NAV_LAND 正常会进入 AUTO_LAND；被拒时再显式尝试切 AUTO_LAND。
+// 只有确认已经进入 AUTO_LAND 才停止 OFFBOARD 推流；尝试失败时保留推流，方便调用方回退。
+AutoLandEntry tryEnterAutoLand(TestContext& ctx, OffboardStreamer& streamer) {
     std::uint8_t ack = 0;
     bool land_sent = ctx.comm.sendLand(ctx.cfg.ack_timeout_ms, &ack);
     if (!land_sent || ack != MAV_RESULT_ACCEPTED) {
-        ctx.log.warn(Phase::kLand, "NAV_LAND 未被接受，尝试 AUTO_LAND 模式");
+        ctx.log.warn(Phase::kLand, "NAV_LAND 未被接受: sent=" + std::to_string(land_sent) + " result=" + std::to_string(static_cast<int>(ack)) + "，尝试 AUTO_LAND 模式");
         if (!switchMode(ctx, px4_mode::AUTO_LAND, "AUTO_LAND", Phase::kLand)) {
-            ctx.log.error(Phase::kLand, "降落命令与 AUTO_LAND 模式均失败: mode=" + modeText(ctx.comm));
-            streamer.stop();
-            return false;
+            ctx.log.warn(Phase::kLand, "PX4 自动降落不可用: NAV_LAND 与 AUTO_LAND 均未成功 mode=" + modeText(ctx.comm));
+            return AutoLandEntry::kUnavailable;
         }
     } else if (!waitUntil(std::chrono::seconds(ctx.cfg.mode_timeout_s), [&ctx] { return ctx.comm.getCustomMode() == px4_mode::AUTO_LAND; })) {
         ctx.log.warn(Phase::kLand, "NAV_LAND 后模式未变为 AUTO_LAND，尝试再次设置");
         if (!switchMode(ctx, px4_mode::AUTO_LAND, "AUTO_LAND", Phase::kLand)) {
-            ctx.log.error(Phase::kLand, "无法进入 AUTO_LAND: mode=" + modeText(ctx.comm));
-            streamer.stop();
-            return false;
+            ctx.log.warn(Phase::kLand, "PX4 自动降落不可用: 无法进入 AUTO_LAND mode=" + modeText(ctx.comm));
+            return AutoLandEntry::kUnavailable;
         }
     }
 
     streamer.stop();
-    ctx.log.info(Phase::kLand, "已进入自动降落，OFFBOARD 推流停止");
+    ctx.log.info(Phase::kLand, "已进入 PX4 自动降落 AUTO_LAND，OFFBOARD 推流停止");
+    return AutoLandEntry::kEntered;
+}
 
+bool finishAutoLand(TestContext& ctx) {
     if (!waitLanded(ctx, ctx.cfg.land_timeout_s)) {
         return false;
     }
@@ -1923,6 +1930,14 @@ bool landAndDisarm(TestContext& ctx, OffboardStreamer& streamer) {
     ctx.airborne = false;
     ctx.log.info(Phase::kLand, "降落并解除武装完成");
     return true;
+}
+
+bool landAndDisarm(TestContext& ctx, OffboardStreamer& streamer) {
+    if (tryEnterAutoLand(ctx, streamer) != AutoLandEntry::kEntered) {
+        ctx.log.error(Phase::kLand, "降落命令与 AUTO_LAND 模式均失败: mode=" + modeText(ctx.comm));
+        return false;
+    }
+    return finishAutoLand(ctx);
 }
 
 void safeAbort(TestContext& ctx, OffboardStreamer* streamer) {
@@ -1993,8 +2008,10 @@ void usage(const char* program) {
         "  --self-takeoff  OFFBOARD 速度爬升，不依赖 PX4 NAV_TAKEOFF 的绝对高度\n"
         "  --climb-out VX VY  自起飞时叠加的水平速度 m/s (默认 0 0)\n"
         "  --no-pos        无位置模式：不要求 VIO/绝对水平位置；光流局部 x/y 可用时\n"
-        "                  起飞/悬停/降落自动做相对位置保持，不可用时退化为零速度会漂。\n"
-        "                  OFFBOARD 测距下降，贴地并水平稳定后强制上锁。自动隐含 --self-takeoff\n"
+        "                  起飞/悬停自动做相对位置保持，不可用时退化为零速度会漂。\n"
+        "                  降落优先尝试 PX4 NAV_LAND/AUTO_LAND；被拒时回退 OFFBOARD，\n"
+        "                  用光流相对位置保持 + 测距下降，贴地并水平稳定后强制上锁。\n"
+        "                  自动隐含 --self-takeoff\n"
         "  --ignore-battery 台架用：跳过电量百分比判据（电压仍打印），应对 BAT1_* 未配置\n"
         "  -h, --help      查看帮助\n",
         program);
@@ -2139,8 +2156,27 @@ int main(int argc, char** argv) {
         safeAbort(ctx, &streamer);
         return 1;
     }
-    const bool land_ok = ctx.no_pos ? descendAndDisarmNoPos(ctx, streamer, ctx.cfg.land_timeout_s + 20) : landAndDisarm(ctx, streamer);
+    bool land_ok = false;
+    bool auto_land_committed = false;
+    if (ctx.no_pos) {
+        // 光流可用时优先让 PX4 自己自动降落；若 PX4 拒绝 NAV_LAND/AUTO_LAND，再回退到
+        // 光流相对位置 PD 保持的 OFFBOARD 降落，推流在尝试自动模式期间保持不断。
+        ctx.log.info(Phase::kLand, "优先尝试 PX4 自动降落（NAV_LAND / AUTO_LAND），不可用时回退光流水平保持");
+        if (tryEnterAutoLand(ctx, streamer) == AutoLandEntry::kEntered) {
+            auto_land_committed = true;
+            land_ok = finishAutoLand(ctx);
+        } else {
+            ctx.log.warn(Phase::kLand, "PX4 自动降落不可用，回退光流相对位置水平保持 + OFFBOARD 测距降落");
+            land_ok = descendAndDisarmNoPos(ctx, streamer, ctx.cfg.land_timeout_s + 20);
+        }
+    } else {
+        land_ok = landAndDisarm(ctx, streamer);
+    }
     if (!land_ok) {
+        if (auto_land_committed) {
+            ctx.log.error(Phase::kLand, "PX4 已进入 AUTO_LAND 但未在超时内完成落地并上锁，保持交给飞控/操作员处理");
+            return 1;
+        }
         safeAbort(ctx, &streamer);
         return 1;
     }
