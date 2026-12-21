@@ -41,6 +41,9 @@ constexpr int kHardMinOffboardHz = 10;
 constexpr int kHardMaxOffboardHz = 50;
 constexpr int kHardMaxTimeoutSeconds = 120;
 constexpr double kMaxGroundReferenceStddevM = 0.05;
+// 起飞高度可行性校验裕量：相对高度 = current_distance - ground_range_m，
+// 必须保证 takeoff_altitude_m + ground_range_m + 裕量 ≤ 通信层测距接受上限。
+constexpr double kDownRangeFeasibilityMarginM = 0.10;
 constexpr int kGroundReferenceSamples = 20;
 constexpr int kGroundReferenceIntervalMs = 50;
 constexpr int kMainLoopPeriodMs = 50;
@@ -939,10 +942,21 @@ bool captureGroundReference(TestContext& ctx) {
         return false;
     }
 
+    // 起飞高度可行性校验：配置校验上限是静态的 3.0 m（相对高度），真正能拿到的
+    // 最大相对高度 = 通信层测距接受上限 - 地面基准（传感器安装高度）。两者不一致时
+    // 会在爬升/悬停到上限以上后失去高度反馈，这里在地面就把问题提前暴露。
+    const double required_range_m = static_cast<double>(ctx.cfg.takeoff_altitude_m) + mean + kDownRangeFeasibilityMarginM;
+    if (required_range_m > static_cast<double>(Communicator::kDownRangeMaxM)) {
+        ctx.log.error(Phase::kGroundReference, "起飞高度超出下视测距可用上限: takeoff_altitude_m=" + fixed(ctx.cfg.takeoff_altitude_m) + "m + ground_range=" + fixed(mean, 3) + "m + 裕量=" + fixed(kDownRangeFeasibilityMarginM, 3) +
+                                                   "m > 测距上限=" + fixed(static_cast<double>(Communicator::kDownRangeMaxM), 2) + "m；请降低 takeoff_altitude_m");
+        return false;
+    }
+
     ctx.ground_range_m = mean;
     ctx.home_x = sum_x / static_cast<double>(count);
     ctx.home_y = sum_y / static_cast<double>(count);
     ctx.log.info(Phase::kGroundReference, "地面参考已锁定: current_distance=" + fixed(ctx.ground_range_m, 3) + "m stddev=" + fixed(stddev, 3) + "m 起点=(" + fixed(ctx.home_x, 2) + ", " + fixed(ctx.home_y, 2) + ")");
+    ctx.log.info(Phase::kGroundReference, "起飞高度可用: 目标=" + fixed(ctx.cfg.takeoff_altitude_m) + "m + 基准=" + fixed(mean, 3) + "m ≤ 测距上限=" + fixed(static_cast<double>(Communicator::kDownRangeMaxM), 2) + "m");
     return true;
 }
 

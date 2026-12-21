@@ -433,6 +433,7 @@ cmake --build build --target test_drone --parallel 4
 ### 14.3 风险与限制
 
 - **高度基准依赖光流下视测距**：即使没有 VIO，`--no-pos` 也必须有有效、朝下的 `DISTANCE_SENSOR.current_distance`，它不受 terrain estimator 的 `dist_bottom_valid` 影响。测距断流、为 0、方向不符或所视反射面变化时，高度读取会失败或高度读数跳变；台架旁边必须有人守 kill switch。
+- **测距量程与配置起飞高度对齐（2026-12-21）**：通信层 `Communicator::kDownRangeMaxM = 4.0 m`（旧上限 2.0 m）。旧上限与配置允许的最大起飞高度 3.0 m 不一致：相对高度 = `current_distance − ground_range_m`，当 `ground_range_m ≈ 0.10–0.15 m` 时可用相对高度只有约 1.85–1.90 m，配置 1.9–3.0 m 会在爬升/悬停中测距帧被丢弃、高度反馈过期后中止。新上限覆盖 3.0 m + 地面基准 + 裕量；异常大值（如 7.726 m 冻结值）仍被 4.0 m 上限直接拒绝，另外过滤同 `time_boot_ms` 的重复冻结样本和单帧跳变（> `0.15 m + 2.0 m/s × Δt`，间隔 ≥1 s 视为重新捕获）。`captureGroundReference` 锁定 `ground_range_m` 后校验 `takeoff_altitude_m + ground_range_m + 0.10 m ≤ 4.0 m`，不满足时在 `GROUND_REF` 阶段报 `起飞高度超出下视测距可用上限` 并退出（未解锁），日志正常时打印 `起飞高度可用: target=... + 基准=... ≤ 测距上限=4.00m`。
 - **光流水平保持依赖 EKF 相对位置质量**：若 `LOCAL_POSITION_NED.x/y/vx/vy` 不新鲜、为 NaN/Inf，或光流低于最小工作高度（本机模块约 0.08 m）导致速度估计失真，位置保持仍会漂；此时程序不会假装有位置，会在不可用时退化零速度并告警，或在降落位置异常时中止。EKF 健康问题仍需另行解决。
 - **优先自动、失败回退**：`--no-pos` 也优先尝试 PX4 `AUTO_LAND`。只有自动模式被拒/不可用时才走 OFFBOARD 光流水平保持 + 测距垂直下降；回退路径**不自动上锁**（贴地判据触发后切 `ALTCTL`、停流退出，由遥控器确认落地后上锁）。若已经进入 `AUTO_LAND`，程序不会中途切回 OFFBOARD，未在超时内完成则由飞控/操作员接管。
 - 光流相对定位没有全局原点，只适合相对起飞点的悬停/降落；不要用于全局导航或自动返航。
@@ -474,6 +475,7 @@ bash tools/run_test_drone_sim.sh --no-pos --alt 1.0 --hover 6 --climb-out 0 0
 
 | 日期 | 变更 |
 | --- | --- |
+| 2026-12-21 | 修复“配置允许 3.0 m 起飞高度、通信层测距只收 2.0 m”的不一致：`Communicator::kDownRangeMaxM` 设为 4.0 m（覆盖 3.0 m + 地面基准 + 裕量），MAVLink 下视测距分支对同 `time_boot_ms` 重复样本与单帧突变做合理性过滤（不通过不刷新新鲜度），7.7 m 级冻结值仍被上限拒绝；`captureGroundReference` 锁定 `ground_range_m` 后校验 `takeoff_altitude_m + ground_range_m + 0.10 ≤ 4.0 m`，不满足在地面报错退出 |
 | 2026-12-21 | 取消回退降落强制上锁，消除离地提前停桨：`descendAndDisarmNoPos` 重命名为 `descendAndHandoverNoPos`，贴地判据触发后不再发 `MAV_CMD_COMPONENT_ARM_DISARM`（旧 `param2=21196` 会绕过 PX4 落地检测，下视测距单帧野值/基准漂移/落点高差可能在空中直接停桨），改为单次切 `ALTCTL`、停流退出，由遥控器确认落地后上锁；`communicate` 的 `sendArm(force)` 保留参数但注明 `test_drone` 不再使用强制上锁 |
 | 2026-12-21 | 悬停/降落模式切换压缩为单次尝试、避免与遥控器抢模式：`offboardHoverNoPos` 删除悬停入口的第二次 `switchMode(OFFBOARD)`（原在 1 s 预推流后强切，会把遥控器刚切的模式抢回 OFFBOARD），入口模式非 OFFBOARD 直接退出；`tryEnterAutoLand` 只做一次 `switchMode(AUTO_LAND)`，不再 `NAV_LAND` 被拒/超时后重试；`safeAbort` 不再发 `NAV_LAND/AUTO_LAND`，模式已非 OFFBOARD 时只停流退出 |
 | 2026-12-21 | 修复中断退出后遥控器无法切模式并接管：`safeAbort` 入口新增 `clearInterrupted()`，不再被 `g_interrupted` 让 `waitUntil/waitLanded/disarm` 第一行直接返回 false（旧逻辑 Ctrl+C 后什么都没做就退出，飞机留在 armed+OFFBOARD 停流并进入 offboard 失联 failsafe）；仍在 OFFBOARD 且空中时单次切 `ALTCTL` 后停流、把控制权交回遥控器（不自动降落、不强制上锁），地面已解锁未起飞则正常 `disarm` |

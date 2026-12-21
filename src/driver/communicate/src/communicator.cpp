@@ -254,6 +254,12 @@ void Communicator::recvLoop() {
     int read_errors = 0;      // 连续读错误计数（掉线判定）
     int reopen_failures = 0;  // 打印节流
 
+    // 下视测距 MAVLink 分支的合理性过滤状态（只由接收线程读写）。
+    bool down_range_have_prev = false;
+    double down_range_prev_m = 0.0;
+    uint32_t down_range_prev_boot_ms = 0;
+    int64_t down_range_prev_ns = 0;
+
     while (running_.load()) {
         // 心跳超时 → 判定断开
         if (connected_.load() && steady_clock::now() - last_heartbeat > heartbeat_timeout) {
@@ -267,6 +273,7 @@ void Communicator::recvLoop() {
             }
             last_ack_command_.store(0);
             last_ack_result_.store(UINT8_MAX);
+            down_range_have_prev = false;
             reconnects_.fetch_add(1);
             streams_requested_.store(false);  // 掉线重置，飞控恢复后重新请求消息流
             // 清身份锁定，允许飞控重启后重新锁定（sysid 理论上可能变）
@@ -293,6 +300,7 @@ void Communicator::recvLoop() {
                     locked_sysid_.store(0);
                     locked_compid_.store(0);
                     last_heartbeat_ns_.store(0);
+                    down_range_have_prev = false;
                     clearImuQueue();
                     reconnects_.fetch_add(1);
                     last_heartbeat = steady_clock::now();
@@ -324,6 +332,7 @@ void Communicator::recvLoop() {
             streams_requested_.store(false);
             locked_sysid_.store(0);
             locked_compid_.store(0);
+            down_range_have_prev = false;
             clearImuQueue();
             read_errors = 0;
             continue;
@@ -508,17 +517,19 @@ void Communicator::recvLoop() {
                             // current_distance 单位是厘米；上游在无效回波时压根不发，
                             // 所以这里不需要处理"发 0"的哨兵值。
                             //
-                            // 量程上限 200 cm：撞击段要覆盖"standoff 处打地面"这一档。
-                            // 20261207_131003 标定：激光打地面时 range ≈ 机体离地高度
-                            // （wz 1.226 / range 1.261），standoff 高度 1.48 m 对应 range
-                            // 约 1.50，正好卡在原 150 cm 限幅上。抬到 200 cm 后远场也能闭环，
-                            // 不必再退回低空误差 ±0.35 m 的 EKF。
-                            //
-                            // 仍必须过滤"冻结值"：20261207_142215 激光冻结在 7.726 m
-                            // （上游 scans 停止递增，PX4 仍按最后值转发），若照收就会算出
-                            // z_err=-7.46，飞机一直往上爬、14 s 零接触。
-                            // 这里连 last_distance_ns_ 都不推进，让它自然过期。
-                            constexpr uint16_t kDownRangeMaxCm = 200;
+                            // 量程上限与 Communicator::kDownRangeMaxM（4.0 m）保持一致：
+                            // test_drone 的起飞高度配置上限是 3.0 m（相对起飞点），而相对高度 =
+                            // current_distance - ground_range_m（起飞点传感器离地高度），旧上限
+                            // 200 cm 会让 1.9 m 以上的合法配置在运行时失去高度反馈。抬到 400 cm
+                            // 后覆盖 3.0 m + 地面基准 + 裕量；异常大值（如 20261207_142215 激光冻结在
+                            // 7.726 m，上游 scans 停止递增、PX4 仍按最后值转发）仍被上限直接拒绝。
+                            // 另外做两道合理性过滤（不通过时不推进 last_distance_ns_，让它自然过期）：
+                            //   1) 同一 time_boot_ms 且相同读数 = 同一帧重复转发/冻结样本，拒收；
+                            //   2) 单帧跳变超过物理上限（0.15 m 基线 + 2.0 m/s × 间隔）视为野值/遮挡，拒收；
+                            //      若间隔 ≥1 s 视为重新捕获，不做跳变限制。
+                            constexpr uint16_t kDownRangeMaxCm = static_cast<uint16_t>(kDownRangeMaxM * 100.0F);
+                            constexpr double kDownRangeMaxJumpBaseM = 0.15;
+                            constexpr double kDownRangeMaxRateMps = 2.0;
                             constexpr uint8_t kDownOrientationLegacy = 8;
                             constexpr uint8_t kDownOrientationPx4V15 = 25;
                             // 直连生效时这条路径整体停用：PX4 回发的是 EKF 融合量，
@@ -527,11 +538,32 @@ void Communicator::recvLoop() {
                             const bool faces_down = ds.orientation == kDownOrientationPx4V15 || ds.orientation == kDownOrientationLegacy;
                             if (!distance_direct_locked_.load() && faces_down && ds.current_distance > 0 &&
                                 ds.current_distance <= kDownRangeMaxCm) {
-                                std::lock_guard<std::mutex> lk(distance_mutex_);
-                                distance_down_.time_boot_ms = ds.time_boot_ms;
-                                // MAVLink DISTANCE_SENSOR.current_distance 单位是 cm，统一换成 m。
-                                distance_down_.range_m = static_cast<float>(ds.current_distance) * 0.01F;
-                                last_distance_ns_.store(steadyNowNs());
+                                const double range_m = static_cast<double>(ds.current_distance) * 0.01;
+                                const int64_t now_ns = steadyNowNs();
+                                bool plausible = true;
+                                if (down_range_have_prev) {
+                                    const bool same_sample = ds.time_boot_ms != 0 && ds.time_boot_ms == down_range_prev_boot_ms &&
+                                                             std::fabs(range_m - down_range_prev_m) < 1e-6;
+                                    if (same_sample) {
+                                        plausible = false;
+                                    } else {
+                                        const double dt_s = std::max(0.0, static_cast<double>(now_ns - down_range_prev_ns) / 1e9);
+                                        if (dt_s < 1.0 && std::fabs(range_m - down_range_prev_m) > kDownRangeMaxJumpBaseM + kDownRangeMaxRateMps * dt_s) {
+                                            plausible = false;
+                                        }
+                                    }
+                                }
+                                if (plausible) {
+                                    std::lock_guard<std::mutex> lk(distance_mutex_);
+                                    distance_down_.time_boot_ms = ds.time_boot_ms;
+                                    // MAVLink DISTANCE_SENSOR.current_distance 单位是 cm，统一换成 m。
+                                    distance_down_.range_m = static_cast<float>(range_m);
+                                    last_distance_ns_.store(now_ns);
+                                    down_range_have_prev = true;
+                                    down_range_prev_m = range_m;
+                                    down_range_prev_boot_ms = ds.time_boot_ms;
+                                    down_range_prev_ns = now_ns;
+                                }
                             }
                             break;
                         }

@@ -26,6 +26,11 @@ class Communicator {
     Communicator(const Communicator&) = delete;
     Communicator& operator=(const Communicator&) = delete;
 
+    // 下视测距（MAVLink DISTANCE_SENSOR.current_distance，绝对距离）接受上限 m。
+    // 必须覆盖 test_drone 允许的最大起飞高度 3.0 m + 起飞点地面基准（传感器安装高度）+ 裕量；
+    // 超过此上限的帧（如历史 7.726 m 激光冻结值）直接丢弃且不刷新新鲜度。
+    static constexpr float kDownRangeMaxM = 4.0F;
+
     // 打开串口并启动接收线程
     bool start(const std::string& device, int baud);
     bool start(const CommConfig& cfg) {
