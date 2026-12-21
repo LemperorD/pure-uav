@@ -136,6 +136,14 @@ bool interrupted() {
     return g_interrupted != 0;
 }
 
+// 进入安全退出流程后清掉中断标志：一次 Ctrl+C/SIGTERM 只负责触发退出，
+// 不应让清理/交接流程第一行的 interrupted() 直接失败（旧 bug：safeAbort 什么都没做就退出，
+// 飞机被留在 armed + OFFBOARD 且停流，飞控进 offboard 失联 failsafe，遥控器切不回去）。
+// 清理期间再按一次 Ctrl+C 仍会重新置位，可强制中止清理。
+void clearInterrupted() {
+    g_interrupted = 0;
+}
+
 // ============================================================================
 //  配置
 // ============================================================================
@@ -1258,11 +1266,12 @@ bool offboardHoverNoPos(TestContext& ctx, OffboardStreamer& streamer) {
         ctx.log.error(Phase::kHover, start_error);
         return false;
     }
-    if (!sleepInterruptible(static_cast<int>(ctx.cfg.offboard_prestream_s * 1000.0))) {
-        ctx.log.warn(Phase::kHover, "OFFBOARD 预推流时收到中断");
-        return false;
-    }
-    if (!switchMode(ctx, px4_mode::OFFBOARD, "OFFBOARD", Phase::kOffboard)) {
+    // --no-pos 下 selfTakeoff 已经切到 OFFBOARD 并持续推流；这里不再重发
+    // DO_SET_MODE(OFFBOARD)（旧逻辑在 1 s 预推流后又会强切一次，会把飞手刚拨走的
+    // 遥控器模式抢回 OFFBOARD，且飞控不会为“拨回同一档位”再发切换事件）。
+    // 进入悬停时模式不是 OFFBOARD 就直接放弃，把控制权留给遥控器。
+    if (ctx.comm.getCustomMode() != px4_mode::OFFBOARD) {
+        ctx.log.error(Phase::kHover, "进入悬停时模式已不是 OFFBOARD: mode=" + modeText(ctx.comm) + "，不抢模式，直接退出");
         return false;
     }
 
@@ -1869,7 +1878,7 @@ bool descendAndDisarmNoPos(TestContext& ctx, OffboardStreamer& streamer, int tim
 
     streamer.setVelocity(0.0F, 0.0F, 0.0F);
     if (!reached_ground) {
-        ctx.log.error(Phase::kLand, "无位置降落超时: 未确认贴地，保持 OFFBOARD 悬停，请人工切 ALTCTL 收油门");
+        ctx.log.error(Phase::kLand, "无位置降落超时: 未确认贴地，停止推流并交回遥控器（ALTCTL）");
         return false;
     }
 
@@ -1895,23 +1904,14 @@ enum class AutoLandEntry {
     kUnavailable,
 };
 
-// 优先尝试把降落交给 PX4：NAV_LAND 正常会进入 AUTO_LAND；被拒时再显式尝试切 AUTO_LAND。
-// 只有确认已经进入 AUTO_LAND 才停止 OFFBOARD 推流；尝试失败时保留推流，方便调用方回退。
+// 优先尝试把降落交给 PX4：只单次切一次 AUTO_LAND，确认进入后才停止 OFFBOARD 推流；
+// 失败时保留推流，由调用方回退 OFFBOARD 降落或安全退出。
+// PX4 对 MAV_CMD_NAV_LAND 的处理本质也是 _user_mode_intention.change(AUTO_LAND)，
+// 所以不再“NAV_LAND 被拒再来一次 DO_SET_MODE”或超时重发，避免和遥控器抢模式。
 AutoLandEntry tryEnterAutoLand(TestContext& ctx, OffboardStreamer& streamer) {
-    std::uint8_t ack = 0;
-    bool land_sent = ctx.comm.sendLand(ctx.cfg.ack_timeout_ms, &ack);
-    if (!land_sent || ack != MAV_RESULT_ACCEPTED) {
-        ctx.log.warn(Phase::kLand, "NAV_LAND 未被接受: sent=" + std::to_string(land_sent) + " result=" + std::to_string(static_cast<int>(ack)) + "，尝试 AUTO_LAND 模式");
-        if (!switchMode(ctx, px4_mode::AUTO_LAND, "AUTO_LAND", Phase::kLand)) {
-            ctx.log.warn(Phase::kLand, "PX4 自动降落不可用: NAV_LAND 与 AUTO_LAND 均未成功 mode=" + modeText(ctx.comm));
-            return AutoLandEntry::kUnavailable;
-        }
-    } else if (!waitUntil(std::chrono::seconds(ctx.cfg.mode_timeout_s), [&ctx] { return ctx.comm.getCustomMode() == px4_mode::AUTO_LAND; })) {
-        ctx.log.warn(Phase::kLand, "NAV_LAND 后模式未变为 AUTO_LAND，尝试再次设置");
-        if (!switchMode(ctx, px4_mode::AUTO_LAND, "AUTO_LAND", Phase::kLand)) {
-            ctx.log.warn(Phase::kLand, "PX4 自动降落不可用: 无法进入 AUTO_LAND mode=" + modeText(ctx.comm));
-            return AutoLandEntry::kUnavailable;
-        }
+    if (!switchMode(ctx, px4_mode::AUTO_LAND, "AUTO_LAND", Phase::kLand)) {
+        ctx.log.warn(Phase::kLand, "PX4 自动降落不可用（AUTO_LAND 单次尝试失败）: mode=" + modeText(ctx.comm));
+        return AutoLandEntry::kUnavailable;
     }
 
     streamer.stop();
@@ -1934,13 +1934,18 @@ bool finishAutoLand(TestContext& ctx) {
 
 bool landAndDisarm(TestContext& ctx, OffboardStreamer& streamer) {
     if (tryEnterAutoLand(ctx, streamer) != AutoLandEntry::kEntered) {
-        ctx.log.error(Phase::kLand, "降落命令与 AUTO_LAND 模式均失败: mode=" + modeText(ctx.comm));
+        ctx.log.error(Phase::kLand, "进入 AUTO_LAND 失败（单次尝试）: mode=" + modeText(ctx.comm));
         return false;
     }
     return finishAutoLand(ctx);
 }
 
 void safeAbort(TestContext& ctx, OffboardStreamer* streamer) {
+    // 一次 Ctrl+C/SIGTERM 只触发一次安全退出；进入收尾后清掉中断标志，
+    // 否则收尾流程里的 waitUntil/waitLanded/disarm 会因为同一标志第一行就返回 false，
+    // 飞机被留在 armed + OFFBOARD 且停流，飞控进 offboard 失联 failsafe，遥控器切不回去。
+    // 清理期间再按一次 Ctrl+C 会重新置位，可强制中止清理。
+    clearInterrupted();
     ctx.log.warn(Phase::kAbort, "进入安全退出");
 
     if (!ctx.comm.isConnected()) {
@@ -1951,35 +1956,37 @@ void safeAbort(TestContext& ctx, OffboardStreamer* streamer) {
         return;
     }
 
-    bool landed = !ctx.airborne;
-    if (ctx.comm.isArmed() && ctx.airborne) {
-        if (ctx.no_pos) {
-            // 无位置模式下 NAV_LAND/AUTO_LAND 会被拒，直接走 OFFBOARD 下降 + 贴地上锁。
-            if (streamer != nullptr) {
-                landed = descendAndDisarmNoPos(ctx, *streamer, 30);
-            } else {
-                ctx.log.error(Phase::kAbort, "无位置模式中断开安全退出缺少推流器，保持 OFFBOARD 悬停，请人工接管");
-            }
-        } else {
-            std::uint8_t ack = 0;
-            if (!ctx.comm.sendLand(ctx.cfg.ack_timeout_ms, &ack) || ack != MAV_RESULT_ACCEPTED) {
-                ctx.comm.sendSetMode(px4_mode::AUTO_LAND, ctx.cfg.ack_timeout_ms, nullptr);
-            }
-            waitUntil(std::chrono::seconds(ctx.cfg.mode_timeout_s), [&ctx] { return ctx.comm.getCustomMode() == px4_mode::AUTO_LAND; });
-            if (streamer != nullptr) {
-                streamer->stop();
-            }
-            landed = waitLanded(ctx, 10);
+    // 飞手已经把模式切离 OFFBOARD（遥控器接管）：绝不发任何模式/降落/上锁命令，
+    // 只停推流退出，避免把控制权抢回来（旧代码在非 --no-pos 分支会发 NAV_LAND/AUTO_LAND）。
+    if (ctx.airborne && ctx.comm.getCustomMode() != px4_mode::OFFBOARD) {
+        ctx.log.warn(Phase::kAbort, "当前模式已不是 OFFBOARD: mode=" + modeText(ctx.comm) + "，判定为遥控器接管，停止推流并退出");
+        if (streamer != nullptr) {
+            streamer->stop();
         }
+        return;
+    }
+
+    if (ctx.comm.isArmed() && ctx.airborne) {
+        // 仍在 OFFBOARD 且在空中：单次尝试切到遥控器可操控的 ALTCTL（定高），再停流退出。
+        // ALTCTL 不要求 offboard 信号，停流后不会触发 offboard 失联 failsafe，遥控器可以直接接管；
+        // 这里不自动降落、不强制上锁，避免与遥控器抢控制/抢模式。
+        if (switchMode(ctx, px4_mode::ALTCTL, "ALTCTL", Phase::kAbort)) {
+            ctx.log.info(Phase::kAbort, "已切到 ALTCTL，控制权交回遥控器（不自动降落、不上锁）");
+        } else {
+            ctx.log.error(Phase::kAbort, "切 ALTCTL 失败（仅尝试一次），停止推流后交给飞控 failsafe/遥控器: mode=" + modeText(ctx.comm));
+        }
+        if (streamer != nullptr) {
+            streamer->stop();
+        }
+        return;
     }
 
     if (streamer != nullptr) {
         streamer->stop();
     }
-    if (ctx.comm.isArmed() && landed) {
+    if (ctx.comm.isArmed() && !ctx.airborne) {
+        // 地面/未起飞：普通上锁；中断标志已清掉，disarm 的重试可以正常执行。
         disarm(ctx);
-    } else if (ctx.comm.isArmed()) {
-        ctx.log.error(Phase::kAbort, "未确认落地，保持解锁状态，交给飞控/操作员处理");
     }
 }
 
@@ -2009,7 +2016,7 @@ void usage(const char* program) {
         "  --climb-out VX VY  自起飞时叠加的水平速度 m/s (默认 0 0)\n"
         "  --no-pos        无位置模式：不要求 VIO/绝对水平位置；光流局部 x/y 可用时\n"
         "                  起飞/悬停自动做相对位置保持，不可用时退化为零速度会漂。\n"
-        "                  降落优先尝试 PX4 NAV_LAND/AUTO_LAND；被拒时回退 OFFBOARD，\n"
+        "                  降落单次尝试 PX4 AUTO_LAND；失败时回退 OFFBOARD，\n"
         "                  用光流相对位置保持 + 测距下降，贴地并水平稳定后强制上锁。\n"
         "                  自动隐含 --self-takeoff\n"
         "  --ignore-battery 台架用：跳过电量百分比判据（电压仍打印），应对 BAT1_* 未配置\n"
@@ -2159,12 +2166,16 @@ int main(int argc, char** argv) {
     bool land_ok = false;
     bool auto_land_committed = false;
     if (ctx.no_pos) {
-        // 光流可用时优先让 PX4 自己自动降落；若 PX4 拒绝 NAV_LAND/AUTO_LAND，再回退到
-        // 光流相对位置 PD 保持的 OFFBOARD 降落，推流在尝试自动模式期间保持不断。
-        ctx.log.info(Phase::kLand, "优先尝试 PX4 自动降落（NAV_LAND / AUTO_LAND），不可用时回退光流水平保持");
+        // 悬停完成后只单次尝试切 PX4 AUTO_LAND（不重试，避免和遥控器抢模式）；
+        // 被拒/不可用时再回退到光流相对位置 PD 保持的 OFFBOARD 降落。
+        ctx.log.info(Phase::kLand, "优先尝试 PX4 自动降落（单次尝试 AUTO_LAND），不可用时回退光流水平保持");
         if (tryEnterAutoLand(ctx, streamer) == AutoLandEntry::kEntered) {
             auto_land_committed = true;
             land_ok = finishAutoLand(ctx);
+        } else if (ctx.comm.getCustomMode() != px4_mode::OFFBOARD) {
+            ctx.log.warn(Phase::kLand, "尝试 AUTO_LAND 后模式为 " + modeText(ctx.comm) + "（非 OFFBOARD），判定为遥控器接管，不再回退 OFFBOARD 降落");
+            safeAbort(ctx, &streamer);
+            return 1;
         } else {
             ctx.log.warn(Phase::kLand, "PX4 自动降落不可用，回退光流相对位置水平保持 + OFFBOARD 测距降落");
             land_ok = descendAndDisarmNoPos(ctx, streamer, ctx.cfg.land_timeout_s + 20);

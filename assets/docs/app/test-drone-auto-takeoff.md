@@ -385,8 +385,8 @@ cd ~/test_drone_run
 | 预检第 8 项 `mode_safe` | 拒绝 OFFBOARD/AUTO_TAKEOFF/AUTO_LAND/AUTO_MISSION/AUTO_RTL | 同上；**不再强制 ALTCTL**，非 ALTCTL 只打告警 |
 | `captureGroundReference` | 同上 | 同上放宽 |
 | 起飞 | `--self-takeoff` 或 `NAV_TAKEOFF` | 自动启用 `--self-takeoff`；记录光流局部坐标 `(launch_x, launch_y)`，爬升中用 `x/y/vx/vy` PD 保持起飞点，高度仍用 `current_distance` |
-| 悬停 | 位置环钉回起飞点 | `offboardHoverNoPos` 用光流局部 `x/y/vx/vy` 做 PD 保持锚点；光流局部位置不可用时才退化水平零速（会漂） |
-| 降落（优先） | `NAV_LAND` / `AUTO_LAND` | 悬停完成后**优先**发 `NAV_LAND`；若被拒或未进入 `AUTO_LAND` 再尝试显式 `AUTO_LAND`。确认进入后停 OFFBOARD 推流，由 PX4 自动降落并上锁 |
+| 悬停 | 位置环钉回起飞点 | `offboardHoverNoPos` 用光流局部 `x/y/vx/vy` 做 PD 保持锚点；光流局部位置不可用时才退化水平零速（会漂）。进入悬停时不再重发 `OFFBOARD` 切换（`selfTakeoff` 已切过），模式已不是 `OFFBOARD` 直接退出、让权给遥控器 |
+| 降落（优先） | `NAV_LAND` / `AUTO_LAND` | 悬停完成后**单次**尝试切 `AUTO_LAND`（不再 `NAV_LAND` 被拒后再发 `DO_SET_MODE`，也不超时重发，避免与遥控器抢模式）；确认进入后停 OFFBOARD 推流，由 PX4 自动降落并上锁。尝试期间模式被遥控器切走则判定为遥控器接管，直接停流退出 |
 | 降落（回退） | — | 只有自动模式被拒/不可用才回退 `descendAndDisarmNoPos`：保持 OFFBOARD，先悬停对中，再边下降边用光流局部 `x/y/vx/vy` PD 保持；近地降低水平修正速度，到 0.12 m 先停止下降收住水平速度，稳定后才强制上锁（`param2=21196`） |
 
 关键前提：**必须在 ALTCTL（高度）模式解锁**。POSCTL 要求局部位置，没有 VIO 时 PX4 会直接拒解锁。
@@ -443,10 +443,25 @@ bash tools/run_test_drone_sim.sh --no-pos --alt 1.0 --hover 6 --climb-out 0 0
 
 脚本会断言：自检全过、解锁、爬升到位、无位置悬停、贴地上锁、退出码 0。
 
+### 14.5 模式切换与中断交接（2026-12-21）
+
+为避免程序与遥控器抢模式、并修复"中断退出后遥控器切不回 OFFBOARD 以外模式、只能强制停桨"的问题，规则如下：
+
+- **悬停/降落阶段任何模式切换最多只尝试一次**，且只用单条 `DO_SET_MODE`（`switchMode` 单次发送，无重发；`tryEnterAutoLand` 只做一次 `AUTO_LAND` 尝试）。
+- `offboardHoverNoPos` 不再在悬停入口重发 `switchMode(OFFBOARD)`（旧逻辑在 1 s 预推流后强切一次，会把飞手刚拨走的遥控器模式抢回 OFFBOARD，且 PX4 遥控器切模式只在 `mode_slot` 变化时触发，被抢回后必须拨别的档再拨回）；入口发现模式不是 `OFFBOARD` 直接退出，把控制权留给遥控器。
+- `safeAbort` 入口清掉中断标志（`clearInterrupted()`）：一次 Ctrl+C/SIGTERM 触发安全退出，不再被 `interrupted()` 让 `waitUntil/waitLanded/disarm` 第一行直接返回 false；清理期间再按一次 Ctrl+C 可强制中止清理。
+- 安全退出分三种情况：
+  1. 链路已断：只停推流退出，交给飞控 failsafe；
+  2. 飞机已不在 `OFFBOARD`（遥控器已接管）：只停推流退出，**不发**任何模式/降落/上锁命令；
+  3. 仍在 `OFFBOARD` 且空中：**单次尝试**切 `ALTCTL` 后停推流退出，把控制权交回遥控器（不自动降落、不强制上锁）；`ALTCTL` 不要求 offboard 信号，停流后不会触发 offboard 失联 failsafe，遥控器可直接接管并可再切 `POSCTL` 等模式。
+- 地面已解锁但未起飞时中断：停推流后执行普通 `disarm`。
+
 ## 15 变更记录
 
 | 日期 | 变更 |
 | --- | --- |
+| 2026-12-21 | 悬停/降落模式切换压缩为单次尝试、避免与遥控器抢模式：`offboardHoverNoPos` 删除悬停入口的第二次 `switchMode(OFFBOARD)`（原在 1 s 预推流后强切，会把遥控器刚切的模式抢回 OFFBOARD），入口模式非 OFFBOARD 直接退出；`tryEnterAutoLand` 只做一次 `switchMode(AUTO_LAND)`，不再 `NAV_LAND` 被拒/超时后重试；`safeAbort` 不再发 `NAV_LAND/AUTO_LAND`，模式已非 OFFBOARD 时只停流退出 |
+| 2026-12-21 | 修复中断退出后遥控器无法切模式并接管：`safeAbort` 入口新增 `clearInterrupted()`，不再被 `g_interrupted` 让 `waitUntil/waitLanded/disarm` 第一行直接返回 false（旧逻辑 Ctrl+C 后什么都没做就退出，飞机留在 armed+OFFBOARD 停流并进入 offboard 失联 failsafe）；仍在 OFFBOARD 且空中时单次切 `ALTCTL` 后停流、把控制权交回遥控器（不自动降落、不强制上锁），地面已解锁未起飞则正常 `disarm` |
 | 2026-12-20 | 降落改为优先自动：新增 `tryEnterAutoLand`/`finishAutoLand`；`--no-pos` 悬停后先发 `NAV_LAND`，被拒则尝试显式 `AUTO_LAND`，确认模式进入才停 OFFBOARD 推流并等待 PX4 落地/上锁；自动模式不可用时才回退光流相对位置 PD 保持的 OFFBOARD 下降。自动接管后若超时不中途回切，交给人工 |
 | 2026-12-20 | `--no-pos` 不再丢弃光流相对定位：`selfTakeoff` 在 `--no-pos` 下也记录局部 `launch_x/y`，爬升/悬停加入水平 PD（位置误差 + 速度阻尼）；`descendAndDisarmNoPos` 下降前先对中，下降全程保持光流水平位置，近地限幅，贴地前停止下降并确认水平偏差/速度收敛后才强制上锁；光流局部 x/y 不可用时保留旧零速度退化路径 |
 | 2026-12-20 | `test_drone` 高度源改为光流下视测距 `DISTANCE_SENSOR.current_distance`（cm→m）：`communicate` 同时接受 PX4 v1.15 朝下方向 25 和旧方向 8，完善距离遥测断线/过期失效；`GROUND_REF` 采样 `ground_range_m`，预检第 19 项改为 `distance_down_valid`，垂速仍取 `LOCAL_POSITION_NED.vz` |
