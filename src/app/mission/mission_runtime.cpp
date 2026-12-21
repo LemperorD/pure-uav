@@ -19,6 +19,8 @@ bool finiteCommand(const GuidanceCmd& command) {
             return std::isfinite(command.x) && std::isfinite(command.y) && std::isfinite(command.z) && std::isfinite(command.vx) && std::isfinite(command.vy) && std::isfinite(command.vz);
         case GuidanceMode::ACCELERATION:
             return std::isfinite(command.afx) && std::isfinite(command.afy) && std::isfinite(command.afz);
+        case GuidanceMode::POSITION_XY_VELOCITY_Z:
+            return std::isfinite(command.x) && std::isfinite(command.y) && std::isfinite(command.vz);
     }
     return false;
 }

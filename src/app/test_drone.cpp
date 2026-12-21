@@ -63,11 +63,9 @@ constexpr double kReturnMaxSpeed = 0.30;  // 水平限幅 m/s
 constexpr double kReturnMaxClimb = 0.25;  // 垂直限幅 m/s
 constexpr double kReturnDeadband = 0.03;  // 位置死区 m
 // 光流相对位置水平保持：位置误差 -> 速度 + 实测水平速度阻尼。
+// 仅爬升段仍用这套 PD（offboardHover 的非 no-pos 分支也还在用）；
+// --no-pos 的悬停/降落水平保持已改为 x/y 位置 setpoint 交 PX4 原生位置环。
 constexpr double kFlowHoldKd = 0.25;              // 水平速度阻尼
-constexpr double kFlowLandMaxSpeed = 0.15;         // 降落中水平修正限幅 m/s
-constexpr double kFlowLandNearGroundAltM = 0.30;   // 近地水平限幅切换高度
-constexpr double kFlowLandNearGroundSpeed = 0.06;  // 近地水平修正限幅 m/s
-constexpr double kFlowLandAccelMps2 = 0.40;        // 水平速度指令斜坡 m/s²
 constexpr double kFlowLandAlignTolM = 0.05;        // 下降前对中容差 m
 constexpr double kFlowLandAlignSpeedMps = 0.08;    // 下降前水平速度容差 m/s
 constexpr double kFlowLandAlignStableS = 0.30;     // 对中后稳定时间 s
@@ -613,6 +611,24 @@ double horizontalDistance(const LocalPosition& position, double anchor_x, double
     return std::sqrt(dx * dx + dy * dy);
 }
 
+// --no-pos 悬停/降落把水平位置交给 PX4 原生位置环前，确认光流仍在参与 EKF 水平融合。
+// 真机实测 ESTIMATOR_STATUS.flags=302 含 velocity_horiz(bit1)+pos_horiz_rel(bit3)；
+// 光流丢失/被门控时 LOCAL_POSITION_NED 仍可能按惯性外推继续刷新，单看消息新鲜度和
+// x/y 有限性发现不了，必须额外看这两个有效位，失效就中止并切 ALTCTL 交遥控器。
+bool horizontalRelativePositionValid(TestContext& ctx, std::string& error) {
+    EstimatorStatus estimator;
+    if (!ctx.comm.getEstimatorStatus(estimator, ctx.cfg.estimator_max_age_ms)) {
+        error = "EKF 状态不新鲜: estimatorStatusAgeMs=" + std::to_string(ctx.comm.estimatorStatusAgeMs());
+        return false;
+    }
+    constexpr uint16_t kRequired = static_cast<uint16_t>(kEstimatorVelocityHoriz | kEstimatorPosHorizRel);
+    if ((estimator.flags & kRequired) != kRequired) {
+        error = "PX4 水平相对位置无效（光流未参与融合或 EKF 故障）: flags=" + std::to_string(estimator.flags) + "（需要 velocity_horiz+pos_horiz_rel）";
+        return false;
+    }
+    return true;
+}
+
 // 光流相对定位保持：只使用 EKF 局部 x/y/vx/vy，输出 PX4 OFFBOARD 水平速度指令。
 void computeFlowHoldVelocity(const LocalPosition& position, double anchor_x, double anchor_y, double max_speed, float& vx_out, float& vy_out) {
     const double dx = static_cast<double>(position.x) - anchor_x;
@@ -1141,6 +1157,15 @@ class OffboardStreamer {
         mode_.store(kModePosition);
     }
 
+    // 逐轴混合指令：水平位置 (x/y) 交 PX4 原生位置环，垂直速度 vz（NED，负=上升）仍由
+    // 程序侧下视测距闭环控制；z 位置/水平速度在通信层按 type_mask 忽略。
+    void setPositionXYVelocityZ(float x, float y, float vz) {
+        px_.store(x);
+        py_.store(y);
+        vz_.store(vz);
+        mode_.store(kModePositionXYVelocityZ);
+    }
+
     std::uint64_t sent() const {
         return sent_.load();
     }
@@ -1158,11 +1183,17 @@ class OffboardStreamer {
         auto next = Clock::now();
         while (running_.load()) {
             GuidanceCmd cmd;
-            if (mode_.load() == kModePosition) {
+            const int mode = mode_.load();
+            if (mode == kModePosition) {
                 cmd.mode = GuidanceMode::POSITION;
                 cmd.x = px_.load();
                 cmd.y = py_.load();
                 cmd.z = pz_.load();
+            } else if (mode == kModePositionXYVelocityZ) {
+                cmd.mode = GuidanceMode::POSITION_XY_VELOCITY_Z;
+                cmd.x = px_.load();
+                cmd.y = py_.load();
+                cmd.vz = vz_.load();
             } else {
                 cmd.mode = GuidanceMode::VELOCITY;
                 cmd.vx = vx_.load();
@@ -1181,6 +1212,7 @@ class OffboardStreamer {
 
     static constexpr int kModeVelocity = 0;
     static constexpr int kModePosition = 1;
+    static constexpr int kModePositionXYVelocityZ = 2;
     Communicator& comm_;
     std::chrono::microseconds period_us_;
     std::atomic<bool> running_{false};
@@ -1271,8 +1303,9 @@ bool offboardHover(TestContext& ctx, OffboardStreamer& streamer) {
     return true;
 }
 
-// --no-pos 悬停：高度用下视测距闭环；若已记录光流局部坐标起飞点，水平用
-// LocalPosition x/y/vx/vy 做相对位置 PD 保持，避免纯零速度随时间漂走。
+// --no-pos 悬停：高度用下视测距闭环；若已记录光流局部坐标起飞点，水平把
+// launch_x/launch_y 作为位置目标交给 PX4 原生位置环（OFFBOARD 逐轴混合 setpoint：
+// x/y 位置 + z 速度），与 POSCTL 共用同一套 PositionControl，不再用程序侧弱 PD。
 // 只有在光流局部 x/y 不可用（launch_valid=false）时才退化为水平零速度。
 bool offboardHoverNoPos(TestContext& ctx, OffboardStreamer& streamer) {
     std::string start_error;
@@ -1298,7 +1331,7 @@ bool offboardHoverNoPos(TestContext& ctx, OffboardStreamer& streamer) {
     double last_hdist = 0.0;
     double last_hspeed = 0.0;
     if (flow_hold) {
-        ctx.log.info(Phase::kHover, "光流相对位置水平保持: anchor=(" + fixed(ctx.launch_x, 2) + ", " + fixed(ctx.launch_y, 2) + ")");
+        ctx.log.info(Phase::kHover, "光流相对位置水平保持: PX4 原生位置环 x/y + 测距速度环 z, anchor=(" + fixed(ctx.launch_x, 2) + ", " + fixed(ctx.launch_y, 2) + ")");
     }
     while (Clock::now() < deadline) {
         if (interrupted()) {
@@ -1340,9 +1373,12 @@ bool offboardHoverNoPos(TestContext& ctx, OffboardStreamer& streamer) {
         constexpr double kDt = static_cast<double>(kMainLoopPeriodMs) / 1000.0;
         const double max_step = ctx.cfg.climb_accel_mps2 * kDt;
         vz_cmd += std::clamp(target_vz - vz_cmd, -max_step, max_step);
-        float vx_cmd = 0.0F;
-        float vy_cmd = 0.0F;
         if (flow_hold) {
+            std::string xy_error;
+            if (!horizontalRelativePositionValid(ctx, xy_error)) {
+                ctx.log.error(Phase::kHover, xy_error);
+                return false;
+            }
             LocalPosition position;
             if (!ctx.comm.getLocalPosition(position, ctx.cfg.local_position_max_age_ms)) {
                 ctx.log.error(Phase::kHover, "光流水平位置不新鲜: localPositionAgeMs=" + std::to_string(ctx.comm.localPositionAgeMs()));
@@ -1352,11 +1388,13 @@ bool offboardHoverNoPos(TestContext& ctx, OffboardStreamer& streamer) {
                 ctx.log.error(Phase::kHover, "光流水平位置/速度出现 NaN/Inf");
                 return false;
             }
+            // 水平偏差/水平速度只用于日志和后续降落对中判据，不再由程序算水平速度指令。
             last_hdist = horizontalDistance(position, ctx.launch_x, ctx.launch_y);
             last_hspeed = std::hypot(static_cast<double>(position.vx), static_cast<double>(position.vy));
-            computeFlowHoldVelocity(position, ctx.launch_x, ctx.launch_y, kReturnMaxSpeed, vx_cmd, vy_cmd);
+            streamer.setPositionXYVelocityZ(static_cast<float>(ctx.launch_x), static_cast<float>(ctx.launch_y), static_cast<float>(vz_cmd));
+        } else {
+            streamer.setVelocity(0.0F, 0.0F, static_cast<float>(vz_cmd));
         }
-        streamer.setVelocity(vx_cmd, vy_cmd, static_cast<float>(vz_cmd));
 
         Battery battery;
         ctx.comm.getBattery(battery);
@@ -1367,7 +1405,7 @@ bool offboardHoverNoPos(TestContext& ctx, OffboardStreamer& streamer) {
 
         if (Clock::now() >= next_log) {
             if (flow_hold) {
-                ctx.log.info(Phase::kHover, "光流保持悬停 alt=" + fixed(altitude_m) + "m vz=" + fixed(climb_mps) + "m/s cmd=" + fixed(vz_cmd) + "m/s 水平偏差=" + fixed(last_hdist, 2) + "m 水平速度=" + fixed(last_hspeed, 2) + "m/s");
+                ctx.log.info(Phase::kHover, "光流保持悬停(PX4位置环) alt=" + fixed(altitude_m) + "m vz=" + fixed(climb_mps) + "m/s cmd=" + fixed(vz_cmd) + "m/s 水平偏差=" + fixed(last_hdist, 2) + "m 水平速度=" + fixed(last_hspeed, 2) + "m/s");
             } else {
                 ctx.log.warn(Phase::kHover, "无位置悬停 alt=" + fixed(altitude_m) + "m vz=" + fixed(climb_mps) + "m/s cmd=" + fixed(vz_cmd) + "m/s（光流水平位置不可用，仅零速度会漂）");
             }
@@ -1376,7 +1414,11 @@ bool offboardHoverNoPos(TestContext& ctx, OffboardStreamer& streamer) {
         std::this_thread::sleep_for(std::chrono::milliseconds(kMainLoopPeriodMs));
     }
 
-    streamer.setVelocity(0.0F, 0.0F, 0.0F);
+    if (flow_hold) {
+        streamer.setPositionXYVelocityZ(static_cast<float>(ctx.launch_x), static_cast<float>(ctx.launch_y), 0.0F);
+    } else {
+        streamer.setVelocity(0.0F, 0.0F, 0.0F);
+    }
     ctx.log.info(Phase::kHover, "无位置悬停完成: " + std::to_string(ctx.cfg.hover_s) + "s");
     return true;
 }
@@ -1729,7 +1771,7 @@ bool descendAndHandoverNoPos(TestContext& ctx, OffboardStreamer& streamer, int t
     }
     const bool flow_hold = ctx.launch_valid;
     if (flow_hold) {
-        ctx.log.warn(Phase::kLand, "光流水平保持降落: OFFBOARD 相对位置 PD 保持 + 测距下降，贴地判据后不自动上锁、切 ALTCTL 交遥控器 target=(" + fixed(ctx.launch_x, 2) + ", " + fixed(ctx.launch_y, 2) + ")");
+        ctx.log.warn(Phase::kLand, "光流水平保持降落: PX4 原生位置环 x/y + 测距速度环下降，贴地判据后不自动上锁、切 ALTCTL 交遥控器 target=(" + fixed(ctx.launch_x, 2) + ", " + fixed(ctx.launch_y, 2) + ")");
     } else {
         ctx.log.warn(Phase::kLand, "无位置模式降落: 光流局部 x/y 不可用，水平仅零速度（会漂）+ 测距下降，贴地判据后不自动上锁、切 ALTCTL 交遥控器");
     }
@@ -1740,8 +1782,6 @@ bool descendAndHandoverNoPos(TestContext& ctx, OffboardStreamer& streamer, int t
     std::optional<Clock::time_point> aligned_since;
     std::optional<Clock::time_point> touchdown_stable_since;
     double vz_cmd = 0.0;  // NED: 正=下降
-    double vx_cmd = 0.0;
-    double vy_cmd = 0.0;
     bool descending = !flow_hold;
     bool reached_ground = false;
     double last_hdist = -1.0;
@@ -1780,6 +1820,11 @@ bool descendAndHandoverNoPos(TestContext& ctx, OffboardStreamer& streamer, int t
         double hdist = -1.0;
         double hspeed = -1.0;
         if (flow_hold) {
+            std::string xy_error;
+            if (!horizontalRelativePositionValid(ctx, xy_error)) {
+                ctx.log.error(Phase::kLand, xy_error);
+                return false;
+            }
             LocalPosition position;
             if (!ctx.comm.getLocalPosition(position, ctx.cfg.local_position_max_age_ms)) {
                 ctx.log.error(Phase::kLand, "降落中光流水平位置不新鲜: localPositionAgeMs=" + std::to_string(ctx.comm.localPositionAgeMs()));
@@ -1789,17 +1834,11 @@ bool descendAndHandoverNoPos(TestContext& ctx, OffboardStreamer& streamer, int t
                 ctx.log.error(Phase::kLand, "降落中光流水平位置/速度出现 NaN/Inf");
                 return false;
             }
+            // 水平偏差/水平速度用于对中、贴地稳定和超限中止判据；水平修正由 PX4 位置环完成。
             hdist = horizontalDistance(position, ctx.launch_x, ctx.launch_y);
             hspeed = std::hypot(static_cast<double>(position.vx), static_cast<double>(position.vy));
             last_hdist = hdist;
             last_hspeed = hspeed;
-            const double max_xy_speed = altitude_m < kFlowLandNearGroundAltM ? kFlowLandNearGroundSpeed : kFlowLandMaxSpeed;
-            float desired_vx = 0.0F;
-            float desired_vy = 0.0F;
-            computeFlowHoldVelocity(position, ctx.launch_x, ctx.launch_y, max_xy_speed, desired_vx, desired_vy);
-            const double max_xy_step = kFlowLandAccelMps2 * kDt;
-            vx_cmd += std::clamp(static_cast<double>(desired_vx) - vx_cmd, -max_xy_step, max_xy_step);
-            vy_cmd += std::clamp(static_cast<double>(desired_vy) - vy_cmd, -max_xy_step, max_xy_step);
         }
 
         const bool low = altitude_m <= kNoPosTouchdownAltM;
@@ -1876,14 +1915,14 @@ bool descendAndHandoverNoPos(TestContext& ctx, OffboardStreamer& streamer, int t
         const double max_step = ctx.cfg.climb_accel_mps2 * kDt;
         vz_cmd += std::clamp(target_down - vz_cmd, -max_step, max_step);
         if (flow_hold) {
-            streamer.setVelocity(static_cast<float>(vx_cmd), static_cast<float>(vy_cmd), static_cast<float>(vz_cmd));
+            streamer.setPositionXYVelocityZ(static_cast<float>(ctx.launch_x), static_cast<float>(ctx.launch_y), static_cast<float>(vz_cmd));
         } else {
             streamer.setVelocity(0.0F, 0.0F, static_cast<float>(vz_cmd));
         }
 
         if (Clock::now() >= next_log) {
             if (flow_hold) {
-                ctx.log.info(Phase::kLand, std::string(descending ? "下降保持" : "降落前对中") + " alt=" + fixed(altitude_m) + "m vz=" + fixed(climb_mps) + "m/s cmd=" + fixed(vz_cmd) + "m/s 水平偏差=" + fixed(last_hdist, 3) + "m 水平速度=" + fixed(last_hspeed, 3) + "m/s vx_cmd=" + fixed(vx_cmd, 2) + " vy_cmd=" + fixed(vy_cmd, 2));
+                ctx.log.info(Phase::kLand, std::string(descending ? "下降保持(PX4位置环)" : "降落前对中(PX4位置环)") + " alt=" + fixed(altitude_m) + "m vz=" + fixed(climb_mps) + "m/s cmd=" + fixed(vz_cmd) + "m/s 水平偏差=" + fixed(last_hdist, 3) + "m 水平速度=" + fixed(last_hspeed, 3) + "m/s");
             } else {
                 ctx.log.info(Phase::kLand, "下降到地面 alt=" + fixed(altitude_m) + "m vz=" + fixed(climb_mps) + "m/s cmd=" + fixed(vz_cmd) + "m/s");
             }
@@ -1892,7 +1931,12 @@ bool descendAndHandoverNoPos(TestContext& ctx, OffboardStreamer& streamer, int t
         std::this_thread::sleep_for(std::chrono::milliseconds(kMainLoopPeriodMs));
     }
 
-    streamer.setVelocity(0.0F, 0.0F, 0.0F);
+    if (flow_hold) {
+        // 超时/收尾期间仍保持 x/y 位置锚点，vz=0；随后切 ALTCTL，避免短暂纯零速度水平漂移。
+        streamer.setPositionXYVelocityZ(static_cast<float>(ctx.launch_x), static_cast<float>(ctx.launch_y), 0.0F);
+    } else {
+        streamer.setVelocity(0.0F, 0.0F, 0.0F);
+    }
     if (!reached_ground) {
         ctx.log.error(Phase::kLand, "无位置降落超时: 未确认贴地，停止推流并交回遥控器（ALTCTL）");
         return false;
@@ -2159,7 +2203,7 @@ int main(int argc, char** argv) {
     }
     if (ctx.no_pos) {
         if (ctx.launch_valid) {
-            ctx.log.info(Phase::kHover, "无位置模式：光流相对位置水平保持已启用（anchor=" + fixed(ctx.launch_x, 2) + ", " + fixed(ctx.launch_y, 2) + "）");
+            ctx.log.info(Phase::kHover, "无位置模式：光流相对位置水平保持已启用（PX4 原生位置环，anchor=" + fixed(ctx.launch_x, 2) + ", " + fixed(ctx.launch_y, 2) + "）");
         } else {
             ctx.log.warn(Phase::kHover, "无位置模式：光流局部 x/y 不可用，水平零速度会漂移");
         }

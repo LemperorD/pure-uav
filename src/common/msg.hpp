@@ -41,9 +41,11 @@ struct EstimatorStatus {
 };
 
 // ESTIMATOR_STATUS.flags 里本工程用到的位（取值与 MAVLink 标准一致）
-constexpr uint16_t kEstimatorAttitude = 1U << 0;     // 姿态有效
-constexpr uint16_t kEstimatorPosHorizAbs = 1U << 4;  // 水平绝对位置有效（真机=VIO/GPS 融合，仿真=GPS 融合）
-constexpr uint16_t kEstimatorPosVertAbs = 1U << 5;   // 垂直绝对位置有效（气压/测距/视觉高度）
+constexpr uint16_t kEstimatorAttitude = 1U << 0;      // 姿态有效
+constexpr uint16_t kEstimatorVelocityHoriz = 1U << 1; // 水平速度有效（光流/视觉/GPS 等水平融合正常）
+constexpr uint16_t kEstimatorPosHorizRel = 1U << 3;   // 水平相对位置有效（光流/VIO 等相对位置融合；无 GPS 时的局部 x/y）
+constexpr uint16_t kEstimatorPosHorizAbs = 1U << 4;   // 水平绝对位置有效（真机=VIO/GPS 融合，仿真=GPS 融合）
+constexpr uint16_t kEstimatorPosVertAbs = 1U << 5;    // 垂直绝对位置有效（气压/测距/视觉高度）
 
 // 飞控的"全局位置"（MAVLink GLOBAL_POSITION_INT）。
 // 为什么单看 EstimatorStatus 不够：EKF 只有局部位置（VIO 已融合、但没有 GPS/原点）时，
@@ -135,6 +137,7 @@ enum class GuidanceMode : uint8_t {
     VELOCITY = 1,                  // 速度控制（发 vx/vy/vz）
     POS_WITH_VEL_FEEDFORWARD = 2,  // 位置目标 + 速度前馈
     ACCELERATION = 3,              // 加速度（发 afx/afy/afz）
+    POSITION_XY_VELOCITY_Z = 4,    // 水平位置(x/y) + 垂直速度(vz)：水平交 PX4 原生位置环，高度仍由程序测距速度环控制
 };
 
 // 制导指令：期望状态（NED）。制导律（比例导引）只输出加速度，不输出航向。

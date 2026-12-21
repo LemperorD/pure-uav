@@ -826,6 +826,7 @@ bool Communicator::sendGuidanceCmd(const GuidanceCmd& c, std::optional<uint64_t>
     //   VELOCITY：忽略位置 + 加速度，只发速度
     //   POS_WITH_VEL_FEEDFORWARD：忽略加速度，位置 + 速度
     //   ACCELERATION：忽略位置 + 速度，只发加速度
+    //   POSITION_XY_VELOCITY_Z：忽略 z 位置、水平速度 + 全部加速度，发 x/y 位置 + vz 速度
     const bool yaw_valid = c.has_yaw && std::isfinite(c.yaw);
     uint16_t type_mask = POSITION_TARGET_TYPEMASK_YAW_RATE_IGNORE;
     if (!yaw_valid) {
@@ -843,6 +844,10 @@ bool Communicator::sendGuidanceCmd(const GuidanceCmd& c, std::optional<uint64_t>
     } else if (c.mode == GuidanceMode::ACCELERATION) {
         // 加速度 setpoint：忽略位置 + 速度，只保留加速度
         type_mask |= POSITION_TARGET_TYPEMASK_X_IGNORE | POSITION_TARGET_TYPEMASK_Y_IGNORE | POSITION_TARGET_TYPEMASK_Z_IGNORE | POSITION_TARGET_TYPEMASK_VX_IGNORE | POSITION_TARGET_TYPEMASK_VY_IGNORE | POSITION_TARGET_TYPEMASK_VZ_IGNORE;
+    } else if (c.mode == GuidanceMode::POSITION_XY_VELOCITY_Z) {
+        // 逐轴混合 setpoint：x/y 位置交给 PX4 位置环，z 只发速度（忽略 z 位置），
+        // 水平速度在 PX4 mavlink_receiver 里会被置 NAN，PositionControl 按轴跳过速度项。
+        type_mask |= POSITION_TARGET_TYPEMASK_Z_IGNORE | POSITION_TARGET_TYPEMASK_VX_IGNORE | POSITION_TARGET_TYPEMASK_VY_IGNORE | POSITION_TARGET_TYPEMASK_AX_IGNORE | POSITION_TARGET_TYPEMASK_AY_IGNORE | POSITION_TARGET_TYPEMASK_AZ_IGNORE;
     } else {
         return false;  // 未知 mode，拒绝发送
     }
