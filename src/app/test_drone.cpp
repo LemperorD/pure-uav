@@ -51,7 +51,7 @@ constexpr double kLandClimbMps = 0.10;
 // 无位置模式降落：贴地判据。比 kLandAltitudeM 略宽，留出测距高度基准
 // 在下降过程中的漂移余量；只用高度、不等速度（下降速率本身就是 0.10 m/s）。
 constexpr double kNoPosTouchdownAltM = 0.12;
-// 硬兜底：读数已经明显低于起飞点（基准漂移或过冲），不再等待，立即收尾上锁。
+// 硬兜底：读数已经明显低于起飞点（基准漂移或过冲），不再等待，立即结束下降（交遥控器，不自动上锁）。
 constexpr double kNoPosHardFloorAltM = -0.05;
 // 返航到位判据：水平偏差阈值 (机库平台 0.59 m 见方，留出半个体宽的余量)
 constexpr double kReturnToleranceM = 0.10;
@@ -1701,11 +1701,13 @@ bool disarm(TestContext& ctx) {
 
 // --no-pos 的备用降落（正常会优先尝试 PX4 AUTO_LAND；只有自动模式被拒/不可用时才走这里）。
 // 不依赖 VIO / 绝对位置。光流局部 x/y/vx/vy 可用时：先用相对位置 PD 保持对中，再边下降边保持水平；
-// 贴地高度先刹停水平漂移，位置/速度都收住后才强制上锁（param2=21196）。
+// 贴地高度先刹停水平漂移，位置/速度都收住后结束下降。**不自动上锁**：贴地判据只基于单一路
+// 下视测距，可能出现野值/基准漂移/落点高差，强制上锁会绕过 PX4 落地检测在空中停桨；
+// 这里改为单次切 ALTCTL 并停流，由遥控器确认落地后上锁。
 // 局部位置不可用时才退化为原来的水平零速度下降。
 // 注意：高度来自光流模块下视测距 DISTANCE_SENSOR.current_distance（cm→m，相对起飞点基准）。
 // 它不依赖 EKF terrain estimator 的 dist_bottom_valid；台架测试旁边要有人守着 kill switch。
-bool descendAndDisarmNoPos(TestContext& ctx, OffboardStreamer& streamer, int timeout_s) {
+bool descendAndHandoverNoPos(TestContext& ctx, OffboardStreamer& streamer, int timeout_s) {
     std::string start_error;
     if (!streamer.start(start_error)) {
         ctx.log.error(Phase::kLand, start_error);
@@ -1713,9 +1715,9 @@ bool descendAndDisarmNoPos(TestContext& ctx, OffboardStreamer& streamer, int tim
     }
     const bool flow_hold = ctx.launch_valid;
     if (flow_hold) {
-        ctx.log.warn(Phase::kLand, "光流水平保持降落: OFFBOARD 相对位置 PD 保持 + 测距下降 + 贴地稳定后强制上锁 target=(" + fixed(ctx.launch_x, 2) + ", " + fixed(ctx.launch_y, 2) + ")");
+        ctx.log.warn(Phase::kLand, "光流水平保持降落: OFFBOARD 相对位置 PD 保持 + 测距下降，贴地判据后不自动上锁、切 ALTCTL 交遥控器 target=(" + fixed(ctx.launch_x, 2) + ", " + fixed(ctx.launch_y, 2) + ")");
     } else {
-        ctx.log.warn(Phase::kLand, "无位置模式降落: 光流局部 x/y 不可用，水平仅零速度（会漂）+ 测距下降 + 贴地强制上锁");
+        ctx.log.warn(Phase::kLand, "无位置模式降落: 光流局部 x/y 不可用，水平仅零速度（会漂）+ 测距下降，贴地判据后不自动上锁、切 ALTCTL 交遥控器");
     }
 
     const auto deadline = Clock::now() + std::chrono::seconds(timeout_s);
@@ -1818,13 +1820,13 @@ bool descendAndDisarmNoPos(TestContext& ctx, OffboardStreamer& streamer, int tim
                 if (!low_since) {
                     low_since = Clock::now();
                 }
-                // 高度已经负了说明测距高度基准漂了，立即收尾。
+                // 高度已经负了说明测距高度基准漂了，立即结束下降（不自动上锁）。
                 if (altitude_m <= kNoPosHardFloorAltM) {
                     reached_ground = true;
                     break;
                 }
                 if (!flow_hold) {
-                    // 没有光流水平反馈时的旧行为：低空继续慢降，保持 600 ms 后强制上锁。
+                    // 没有光流水平反馈时的旧行为：低空继续慢降，保持 600 ms 后结束下降。
                     if (Clock::now() - *low_since >= std::chrono::milliseconds(600)) {
                         reached_ground = true;
                         break;
@@ -1832,7 +1834,7 @@ bool descendAndDisarmNoPos(TestContext& ctx, OffboardStreamer& streamer, int tim
                     target_down = 0.10;
                 } else {
                     // 光流水平保持：到达贴地高度后先停止下降，保持水平修正；
-                    // 水平偏差与速度都收敛并稳定一小段时间后，才允许强制上锁。
+                    // 水平偏差与速度都收敛并稳定一小段时间后结束下降。
                     const bool xy_ok = hdist <= kFlowLandTouchdownTolM && hspeed <= kFlowLandTouchdownSpeedMps;
                     if (xy_ok) {
                         if (!touchdown_stable_since) {
@@ -1882,20 +1884,16 @@ bool descendAndDisarmNoPos(TestContext& ctx, OffboardStreamer& streamer, int tim
         return false;
     }
 
-    // 贴地后强制上锁：普通上锁会被 PX4 以 "in air" 拒绝（有高度抖动时尤其常见）。
-    std::uint8_t ack = 0;
-    bool sent = ctx.comm.sendArm(false, ctx.cfg.ack_timeout_ms, &ack, true);
-    if (!sent || ack != MAV_RESULT_ACCEPTED) {
-        ctx.log.error(Phase::kLand, "强制上锁未成功: sent=" + std::to_string(sent) + " result=" + std::to_string(static_cast<int>(ack)) + " text=" + std::string(ctx.comm.getLastAck()));
-        return false;
-    }
-    if (!waitUntil(std::chrono::seconds(5), [&ctx] { return !ctx.comm.isArmed(); })) {
-        ctx.log.error(Phase::kLand, "强制上锁 ACK 已接受但仍在解锁状态");
-        return false;
+    // 不自动上锁：强制上锁（param2=21196）会绕过 PX4 落地检测，下视测距单帧野值、
+    // 基准漂移或落点比起飞点高时，会在离地几十厘米处直接停桨。贴地判据触发后只单次
+    // 切 ALTCTL 并停流退出，由遥控器确认落地后上锁（普通 disarm 在空中同样会被 PX4 拒绝）。
+    if (switchMode(ctx, px4_mode::ALTCTL, "ALTCTL", Phase::kLand)) {
+        ctx.log.info(Phase::kLand, "无位置模式降落完成: 已到贴地判据，不自动上锁；已切 ALTCTL，请遥控器确认落地后上锁");
+    } else {
+        ctx.log.warn(Phase::kLand, "无位置模式降落完成: 已到贴地判据，不自动上锁；切 ALTCTL 失败（仅尝试一次），停止推流后交遥控器/飞控 failsafe");
     }
     streamer.stop();
     ctx.airborne = false;
-    ctx.log.info(Phase::kLand, "无位置模式降落完成: 已贴地强制上锁");
     return true;
 }
 
@@ -2017,7 +2015,8 @@ void usage(const char* program) {
         "  --no-pos        无位置模式：不要求 VIO/绝对水平位置；光流局部 x/y 可用时\n"
         "                  起飞/悬停自动做相对位置保持，不可用时退化为零速度会漂。\n"
         "                  降落单次尝试 PX4 AUTO_LAND；失败时回退 OFFBOARD，\n"
-        "                  用光流相对位置保持 + 测距下降，贴地并水平稳定后强制上锁。\n"
+        "                  用光流相对位置保持 + 测距下降，贴地后不自动上锁，\n"
+        "                  切 ALTCTL 并停流交遥控器确认落地后上锁。\n"
         "                  自动隐含 --self-takeoff\n"
         "  --ignore-battery 台架用：跳过电量百分比判据（电压仍打印），应对 BAT1_* 未配置\n"
         "  -h, --help      查看帮助\n",
@@ -2177,8 +2176,8 @@ int main(int argc, char** argv) {
             safeAbort(ctx, &streamer);
             return 1;
         } else {
-            ctx.log.warn(Phase::kLand, "PX4 自动降落不可用，回退光流相对位置水平保持 + OFFBOARD 测距降落");
-            land_ok = descendAndDisarmNoPos(ctx, streamer, ctx.cfg.land_timeout_s + 20);
+            ctx.log.warn(Phase::kLand, "PX4 自动降落不可用，回退光流相对位置水平保持 + OFFBOARD 测距降落（贴地后不自动上锁，交遥控器）");
+            land_ok = descendAndHandoverNoPos(ctx, streamer, ctx.cfg.land_timeout_s + 20);
         }
     } else {
         land_ok = landAndDisarm(ctx, streamer);

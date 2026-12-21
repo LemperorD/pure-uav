@@ -904,7 +904,8 @@ bool Communicator::sendArm(bool arm, int timeout_ms, uint8_t* result, bool force
     last_ack_command_.store(0);
     last_ack_result_.store(UINT8_MAX);
     // 普通解锁/加锁遵守飞控安全检查，默认不使用强制位（21196）。
-    // 只有调用方显式要求时才在空中强制上锁（无位置模式的贴地收尾用）。
+    // 保留显式 force 参数供特殊场景使用；test_drone 已不再调用强制上锁，
+    // 所有上锁都走普通 disarm，由 PX4 落地检测裁决。
     const float force_param = force ? 21196.0f : 0.0f;
     mavlink_message_t msg;
     uint8_t buf[MAVLINK_MAX_PACKET_LEN];

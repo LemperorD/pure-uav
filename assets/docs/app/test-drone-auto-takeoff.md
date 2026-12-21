@@ -387,7 +387,7 @@ cd ~/test_drone_run
 | 起飞 | `--self-takeoff` 或 `NAV_TAKEOFF` | 自动启用 `--self-takeoff`；记录光流局部坐标 `(launch_x, launch_y)`，爬升中用 `x/y/vx/vy` PD 保持起飞点，高度仍用 `current_distance` |
 | 悬停 | 位置环钉回起飞点 | `offboardHoverNoPos` 用光流局部 `x/y/vx/vy` 做 PD 保持锚点；光流局部位置不可用时才退化水平零速（会漂）。进入悬停时不再重发 `OFFBOARD` 切换（`selfTakeoff` 已切过），模式已不是 `OFFBOARD` 直接退出、让权给遥控器 |
 | 降落（优先） | `NAV_LAND` / `AUTO_LAND` | 悬停完成后**单次**尝试切 `AUTO_LAND`（不再 `NAV_LAND` 被拒后再发 `DO_SET_MODE`，也不超时重发，避免与遥控器抢模式）；确认进入后停 OFFBOARD 推流，由 PX4 自动降落并上锁。尝试期间模式被遥控器切走则判定为遥控器接管，直接停流退出 |
-| 降落（回退） | — | 只有自动模式被拒/不可用才回退 `descendAndDisarmNoPos`：保持 OFFBOARD，先悬停对中，再边下降边用光流局部 `x/y/vx/vy` PD 保持；近地降低水平修正速度，到 0.12 m 先停止下降收住水平速度，稳定后才强制上锁（`param2=21196`） |
+| 降落（回退） | — | 只有自动模式被拒/不可用才回退 `descendAndHandoverNoPos`：保持 OFFBOARD，先悬停对中，再边下降边用光流局部 `x/y/vx/vy` PD 保持；近地降低水平修正速度，到 0.12 m 先停止下降收住水平速度，稳定后结束下降。**不自动上锁**：单次切 `ALTCTL` 并停流退出，由遥控器确认落地后上锁 |
 
 关键前提：**必须在 ALTCTL（高度）模式解锁**。POSCTL 要求局部位置，没有 VIO 时 PX4 会直接拒解锁。
 
@@ -409,12 +409,15 @@ cmake --build build --target test_drone --parallel 4
 [OFFBOARD][INFO] 起飞点已记录: (-1.10, -1.10)
 [CLIMB][INFO] 自起飞到位: alt=1.00m vz=0.00m/s
 [HOVER][INFO] 光流保持悬停 alt=1.03m vz=... 水平偏差=0.02m 水平速度=0.03m/s
-[LAND][WARN] 光流水平保持降落: OFFBOARD 相对位置 PD 保持 + 测距下降 + 贴地稳定后强制上锁 target=(...)
+[LAND][WARN] 光流水平保持降落: OFFBOARD 相对位置 PD 保持 + 测距下降，贴地判据后不自动上锁、切 ALTCTL 交遥控器 target=(...)
 [LAND][INFO] 水平已对中: 偏差=...m 速度=...m/s，开始下降
 [LAND][INFO] 贴地判定: alt=...m 水平偏差=...m 水平速度=...m/s
-[LAND][INFO] 无位置模式降落完成: 已贴地强制上锁
+[LAND][INFO] 模式已切换: ALTCTL
+[LAND][INFO] 无位置模式降落完成: 已到贴地判据，不自动上锁；已切 ALTCTL，请遥控器确认落地后上锁
 [DONE][INFO] test_drone 完成
 ```
+
+此时飞机仍处于 **armed + ALTCTL** 状态，程序已停流退出：飞手用遥控器收油落地，确认触地后执行遥控器上锁（或 kill switch）。
 
 若 PX4 接受自动降落，则应看到：
 
@@ -431,7 +434,7 @@ cmake --build build --target test_drone --parallel 4
 
 - **高度基准依赖光流下视测距**：即使没有 VIO，`--no-pos` 也必须有有效、朝下的 `DISTANCE_SENSOR.current_distance`，它不受 terrain estimator 的 `dist_bottom_valid` 影响。测距断流、为 0、方向不符或所视反射面变化时，高度读取会失败或高度读数跳变；台架旁边必须有人守 kill switch。
 - **光流水平保持依赖 EKF 相对位置质量**：若 `LOCAL_POSITION_NED.x/y/vx/vy` 不新鲜、为 NaN/Inf，或光流低于最小工作高度（本机模块约 0.08 m）导致速度估计失真，位置保持仍会漂；此时程序不会假装有位置，会在不可用时退化零速度并告警，或在降落位置异常时中止。EKF 健康问题仍需另行解决。
-- **优先自动、失败回退**：`--no-pos` 也优先尝试 PX4 `AUTO_LAND`。只有自动模式被拒/不可用时才走 OFFBOARD 光流水平保持 + 测距垂直下降；回退路径贴地后用强制上锁，从上锁到停桨会有少量自由落体，务必在软垫上做。若已经进入 `AUTO_LAND`，程序不会中途切回 OFFBOARD，未在超时内完成则由飞控/操作员接管。
+- **优先自动、失败回退**：`--no-pos` 也优先尝试 PX4 `AUTO_LAND`。只有自动模式被拒/不可用时才走 OFFBOARD 光流水平保持 + 测距垂直下降；回退路径**不自动上锁**（贴地判据触发后切 `ALTCTL`、停流退出，由遥控器确认落地后上锁）。若已经进入 `AUTO_LAND`，程序不会中途切回 OFFBOARD，未在超时内完成则由飞控/操作员接管。
 - 光流相对定位没有全局原点，只适合相对起飞点的悬停/降落；不要用于全局导航或自动返航。
 
 ### 14.4 仿真复现
@@ -441,7 +444,7 @@ cd /mnt/d/Users/Desktop/RM无人机仿真
 bash tools/run_test_drone_sim.sh --no-pos --alt 1.0 --hover 6 --climb-out 0 0
 ```
 
-脚本会断言：自检全过、解锁、爬升到位、无位置悬停、贴地上锁、退出码 0。
+脚本会断言：自检全过、解锁、爬升到位、无位置悬停、回退降落贴地判据并交遥控器（不自动上锁）、退出码 0。
 
 ### 14.5 模式切换与中断交接（2026-12-21）
 
@@ -456,10 +459,22 @@ bash tools/run_test_drone_sim.sh --no-pos --alt 1.0 --hover 6 --climb-out 0 0
   3. 仍在 `OFFBOARD` 且空中：**单次尝试**切 `ALTCTL` 后停推流退出，把控制权交回遥控器（不自动降落、不强制上锁）；`ALTCTL` 不要求 offboard 信号，停流后不会触发 offboard 失联 failsafe，遥控器可直接接管并可再切 `POSCTL` 等模式。
 - 地面已解锁但未起飞时中断：停推流后执行普通 `disarm`。
 
+### 14.6 回退降落取消自动上锁（2026-12-21）
+
+`descendAndHandoverNoPos`（原 `descendAndDisarmNoPos`）不再发送强制上锁（旧代码 `sendArm(false, ..., force=true)` → `param2=21196`，会绕过 PX4 落地检测直接停桨）。原因：回退降落的高度只有一路相对起飞点的下视测距 `current_distance − ground_range_m`，贴地判据存在以下会把飞机停在空中就杀桨的路径：
+
+- `kNoPosHardFloorAltM = -0.05` 是**单帧**触发，任意高度一帧异常小测距值（近距饱和/遮挡/起落架回波/反光/错误帧）就能直接 `break` 结束下降并在空中强制上锁；
+- `ground_range_m` 只在解锁前采 20 帧均值，`stddev ≤ 0.05 m` 不防常数偏差；落点比起飞点高或传感器温漂时，真实离地 0.2～0.3 m 就满足 `alt ≤ 0.12 m`；
+- 测距若冻结在低值仍按周期刷新时间戳，会被当作持续贴地；
+- 低空判据不校验垂直速度/测距是否停止下降/EKF 落地状态。
+
+新行为：贴地判据（低空 + 水平收敛，或硬地板/超时）满足后只 `switchMode(ALTCTL)` 一次并 `streamer.stop()` 退出，`ctx.airborne=false`，**不调用 `disarm`、不发 21196**；飞机保持 armed + ALTCTL 由飞手收油落地、遥控器上锁。若 ALTCTL 切换失败则只打告警并停流，由飞控 offboard 失联 failsafe/遥控器兜底。`AUTO_LAND` 优先路径不变（其自动上锁来自 PX4 自身的落地检测 + `COM_DISARM_LAND`，不是程序强制位）。
+
 ## 15 变更记录
 
 | 日期 | 变更 |
 | --- | --- |
+| 2026-12-21 | 取消回退降落强制上锁，消除离地提前停桨：`descendAndDisarmNoPos` 重命名为 `descendAndHandoverNoPos`，贴地判据触发后不再发 `MAV_CMD_COMPONENT_ARM_DISARM`（旧 `param2=21196` 会绕过 PX4 落地检测，下视测距单帧野值/基准漂移/落点高差可能在空中直接停桨），改为单次切 `ALTCTL`、停流退出，由遥控器确认落地后上锁；`communicate` 的 `sendArm(force)` 保留参数但注明 `test_drone` 不再使用强制上锁 |
 | 2026-12-21 | 悬停/降落模式切换压缩为单次尝试、避免与遥控器抢模式：`offboardHoverNoPos` 删除悬停入口的第二次 `switchMode(OFFBOARD)`（原在 1 s 预推流后强切，会把遥控器刚切的模式抢回 OFFBOARD），入口模式非 OFFBOARD 直接退出；`tryEnterAutoLand` 只做一次 `switchMode(AUTO_LAND)`，不再 `NAV_LAND` 被拒/超时后重试；`safeAbort` 不再发 `NAV_LAND/AUTO_LAND`，模式已非 OFFBOARD 时只停流退出 |
 | 2026-12-21 | 修复中断退出后遥控器无法切模式并接管：`safeAbort` 入口新增 `clearInterrupted()`，不再被 `g_interrupted` 让 `waitUntil/waitLanded/disarm` 第一行直接返回 false（旧逻辑 Ctrl+C 后什么都没做就退出，飞机留在 armed+OFFBOARD 停流并进入 offboard 失联 failsafe）；仍在 OFFBOARD 且空中时单次切 `ALTCTL` 后停流、把控制权交回遥控器（不自动降落、不强制上锁），地面已解锁未起飞则正常 `disarm` |
 | 2026-12-20 | 降落改为优先自动：新增 `tryEnterAutoLand`/`finishAutoLand`；`--no-pos` 悬停后先发 `NAV_LAND`，被拒则尝试显式 `AUTO_LAND`，确认模式进入才停 OFFBOARD 推流并等待 PX4 落地/上锁；自动模式不可用时才回退光流相对位置 PD 保持的 OFFBOARD 下降。自动接管后若超时不中途回切，交给人工 |
