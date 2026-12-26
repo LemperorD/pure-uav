@@ -288,12 +288,30 @@ struct DetectionRuntime::Impl {
                     std::scoped_lock lock(mutex);
                     ++counters.roi_frames;
                 }
+                const bool backend_has_range = result.has_range && std::isfinite(result.range_m) && result.range_m > 0.0;
+                const double backend_range_m = backend_has_range ? result.range_m : 0.0;
                 // selectPrimary 的“合理框”过滤使用原图尺寸；框已回映射到原图。
                 selectPrimary(result, primary_track);
                 // 同一任务持有彩色及深度（或同 seq 双目左右目），推理延迟不会换成较新的帧。
                 const auto color_us = frame.host_ns > 0 ? static_cast<uint64_t>(frame.host_ns / 1000) : 0;
-                if (projector.configured()) {
-                    if (result.present && frame.width == range_calibration.color.width && frame.height == range_calibration.color.height) {
+                if (!result.present) {
+                    if (projector.configured()) {
+                        projector.clear();
+                    }
+                    result.has_range = false;
+                    result.range_m = 0.0;
+                } else if (backend_has_range) {
+                    result.has_range = true;
+                    result.range_m = backend_range_m;
+                    static const bool stereo_debug = std::getenv("PURE_DEPTH_DEBUG") != nullptr;
+                    if (stereo_debug && stereo_ranger.configured() && !frame.stereo_left_gray.empty() && !frame.stereo_right_gray.empty()) {
+                        const auto sample = stereo_ranger.measure(frame.stereo_left_gray, frame.stereo_right_gray, result.u_px, result.v_px, result.w_px, result.h_px);
+                        std::fprintf(stderr, "[stereodbg] seq=%llu pnp=%.3fm st_ok=%d st=%.3fm disp=%.2fpx ncc=%.3f margin=%.3f uv=(%.1f,%.1f)\n",
+                                     static_cast<unsigned long long>(frame.seq), backend_range_m, sample.has_range ? 1 : 0, sample.range_m, sample.disparity_px, sample.ncc, sample.peak_margin,
+                                     result.u_px, result.v_px);
+                    }
+                } else if (projector.configured()) {
+                    if (frame.width == range_calibration.color.width && frame.height == range_calibration.color.height) {
                         const uint64_t depth_ts = depthTimestampFromColor(color_us, frame.device_us, frame.depth_device_us);
                         const bool updated = projector.update(frame.depth_mm, depth_ts);
                         static const bool depth_debug = std::getenv("PURE_DEPTH_DEBUG") != nullptr;
@@ -309,7 +327,7 @@ struct DetectionRuntime::Impl {
                         projector.clear();
                     }
                     fillTargetDepthRange(result, projector, color_us);
-                } else if (stereo_ranger.configured() && result.present && !frame.stereo_left_gray.empty() && !frame.stereo_right_gray.empty()) {
+                } else if (stereo_ranger.configured() && !frame.stereo_left_gray.empty() && !frame.stereo_right_gray.empty()) {
                     const auto sample = stereo_ranger.measure(frame.stereo_left_gray, frame.stereo_right_gray, result.u_px, result.v_px, result.w_px, result.h_px);
                     result.has_range = sample.has_range;
                     result.range_m = sample.has_range ? sample.range_m : 0.0;

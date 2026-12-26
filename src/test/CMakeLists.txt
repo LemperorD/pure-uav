@@ -215,6 +215,18 @@ add_test(NAME detection_runtime COMMAND test_detection_runtime)
 set_tests_properties(detection_runtime PROPERTIES TIMEOUT 20)
 
 add_executable(
+  test_marker_backend test_app/test_marker_backend.cpp
+                      ../detection-rt/src/marker_backend.cpp
+                      ../detection-rt/src/detection_runtime.cpp
+)
+target_include_directories(
+  test_marker_backend PRIVATE ../detection-rt/include ../common
+)
+target_link_libraries(test_marker_backend PRIVATE pure_depth_range pthread)
+add_test(NAME marker_backend COMMAND test_marker_backend)
+set_tests_properties(marker_backend PROPERTIES TIMEOUT 20)
+
+add_executable(
   test_target_bridge test_app/test_target_bridge.cpp
                      ../detection-rt/src/target_bridge.cpp
 )

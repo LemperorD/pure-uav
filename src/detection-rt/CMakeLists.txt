@@ -72,6 +72,7 @@ set(_det_sources
     src/target_bridge.cpp
     src/shm_color_frame.cpp
     src/detection_runtime.cpp
+    src/marker_backend.cpp
     src/npu_backend.cpp
     src/input_quantization.cpp
     src/detector_config.cpp

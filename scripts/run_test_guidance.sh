@@ -3,12 +3,15 @@
 #
 # 常用示例：
 #   ./scripts/run_test_guidance.sh --check-config                 # 无硬件配置自检
-#   ./scripts/run_test_guidance.sh --no-send                      # 拆桨台架联调：跑 VIO + 检测 + [VISION] 测距核对（不发控制）
-#   ./scripts/run_test_guidance.sh                                # 实飞（默认忽略电量百分比、仍校验电压）：起飞 → 靠近安全悬停 → 返航降落
+#   ./scripts/run_test_guidance.sh --no-send                      # 拆桨台架联调：YOLO + 方案 B+A 测距核对（不发控制）
+#   ./scripts/run_test_guidance.sh --no-send --aprilgrid --stream # 用 6x6 AprilGrid 标定板替代 YOLO 联调 + 实时带框推流
+#   ./scripts/run_test_guidance.sh --aprilgrid                    # 用 AprilGrid 标定板实飞测试安全靠近（无需 NPU）
+#   ./scripts/run_test_guidance.sh --aruco                        # 用单个 ArUco(4x4, 18cm) 替代 YOLO 实飞测试
+#   ./scripts/run_test_guidance.sh                                # 实飞（YOLO，默认忽略电量百分比、仍校验电压）
 #   ./scripts/run_test_guidance.sh --check-battery                # 实飞并开启电量百分比检查
 #   ./scripts/run_test_guidance.sh --no-pin                       # 关闭自动 CPU 分簇绑核
 #
-# 除 --cpu / --gpu / --no-pin / --no-log 外，其余参数全部原样传给 ./bin/test_guidance。
+# 除 --cpu / --gpu / --no-pin / --no-log / --aprilgrid / --aruco / --stream 外，其余参数全部原样传给 ./bin/test_guidance。
 set -euo pipefail
 
 SCRIPT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
@@ -38,6 +41,15 @@ for ((i=1; i<=$#; i++)); do
     --gpu) GPU=1 ;;
     --no-pin) PIN_CPUS=0 ;;
     --no-log) SAVE_LOG=0 ;;
+    --aprilgrid)
+      PASS_ARGS+=(--detect-arg --aprilgrid)
+      ;;
+    --aruco)
+      PASS_ARGS+=(--detect-arg --aruco)
+      ;;
+    --stream)
+      PASS_ARGS+=(--detect-arg --stream-dir --detect-arg /dev/shm/pure-uav-detect --detect-arg --stream-fps --detect-arg 10)
+      ;;
     --check-config|-h|--help)
       CHECK_ONLY=1
       PASS_ARGS+=("$arg")

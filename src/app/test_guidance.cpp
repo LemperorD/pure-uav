@@ -26,6 +26,8 @@
 using namespace pure_uav::app;
 
 int main(int argc, char** argv) {
+    // 经 run_test_guidance.sh 管道接 tee 时保持行缓冲，避免 [STATUS]/[VISION] 卡在 4KB 缓冲里。
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
     AppOptions options;
     try {
         options = parseAppOptions(argc, argv);

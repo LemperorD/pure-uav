@@ -26,6 +26,7 @@
 #include "detection_types.hpp"
 #include "camera_config.hpp"
 #include "detector_config.hpp"
+#include "marker_backend.hpp"
 #include "mission_roi_channel.hpp"
 #include "mission_target_channel.hpp"
 #include "shm_color_frame.hpp"
@@ -166,8 +167,32 @@ cv::Mat drawAnnotated(const cv::Mat& bgr, const FrameResult& r) {
         cv::rectangle(vis, cv::Point(static_cast<int>(b.x1), static_cast<int>(b.y1)), cv::Point(static_cast<int>(b.x2), static_cast<int>(b.y2)), color, 2);
         char text[64];
         std::snprintf(text, sizeof(text), "c%d %.2f", b.class_id, static_cast<double>(b.conf));
-        cv::putText(vis, text, cv::Point(static_cast<int>(b.x1), static_cast<int>(b.y1) - 4), cv::FONT_HERSHEY_SIMPLEX, 0.5, color, 1);
+        const int ty = std::max(14, static_cast<int>(b.y1) - 4);
+        cv::putText(vis, text, cv::Point(static_cast<int>(b.x1), ty), cv::FONT_HERSHEY_SIMPLEX, 0.5, color, 1);
     }
+    if (r.present) {
+        const int cx = static_cast<int>(std::round(r.u_px));
+        const int cy = static_cast<int>(std::round(r.v_px));
+        const cv::Scalar green(0, 255, 0);
+        cv::line(vis, cv::Point(cx - 10, cy), cv::Point(cx + 10, cy), green, 2);
+        cv::line(vis, cv::Point(cx, cy - 10), cv::Point(cx, cy + 10), green, 2);
+    }
+    char hud[160];
+    if (r.present && r.has_range) {
+        std::snprintf(hud, sizeof(hud), "seq=%llu %.1fms | TARGET uv=(%.0f,%.0f) wh=%.0fx%.0f r=%.2fm",
+                      static_cast<unsigned long long>(r.seq), static_cast<double>(r.infer_ms),
+                      r.u_px, r.v_px, r.w_px, r.h_px, r.range_m);
+    } else if (r.present) {
+        std::snprintf(hud, sizeof(hud), "seq=%llu %.1fms | TARGET uv=(%.0f,%.0f) wh=%.0fx%.0f r=-",
+                      static_cast<unsigned long long>(r.seq), static_cast<double>(r.infer_ms),
+                      r.u_px, r.v_px, r.w_px, r.h_px);
+    } else {
+        std::snprintf(hud, sizeof(hud), "seq=%llu %.1fms | NO TARGET",
+                      static_cast<unsigned long long>(r.seq), static_cast<double>(r.infer_ms));
+    }
+    cv::rectangle(vis, cv::Point(0, 0), cv::Point(std::min(vis.cols, 620), 26), cv::Scalar(0, 0, 0), cv::FILLED);
+    cv::putText(vis, hud, cv::Point(8, 18), cv::FONT_HERSHEY_SIMPLEX, 0.52,
+                r.present ? cv::Scalar(0, 255, 0) : cv::Scalar(180, 180, 180), 1, cv::LINE_AA);
     return vis;
 }
 
@@ -218,23 +243,44 @@ void drawAndSave(const cv::Mat& bgr, const FrameResult& r, const std::string& du
     }
 }
 
-// 离线单图与实时模式共用同一个 RuntimeConfig 与 RuntimeBackend，
+// 离线单图与实时模式共用同一个 RuntimeConfig 与推理后端，
 // 保证阈值、类别过滤和后处理的解释完全一致。
-int runImage(const std::string& image_path, const RuntimeConfig& cfg, bool json, const std::string& dump_dir, const std::string& stream_dir) {
+int runImage(const std::string& image_path, const RuntimeConfig& cfg, bool use_marker, pure_uav::detection::MarkerBackendOptions marker_opts, const std::string& stereo_calib_path, bool json, const std::string& dump_dir, const std::string& stream_dir) {
     cv::Mat bgr = cv::imread(image_path, cv::IMREAD_COLOR);
     if (bgr.empty()) {
         std::fprintf(stderr, "[error] 无法读取图片: %s\n", image_path.c_str());
         return 1;
     }
 
-    RuntimeBackend backend;
+    std::unique_ptr<InferenceBackend> backend;
     std::string error;
-    if (!backend.load(cfg, error)) {
-        std::fprintf(stderr, "[error] 模型加载失败: %s\n", error.c_str());
-        return 1;
+    if (use_marker) {
+        if (!stereo_calib_path.empty()) {
+            pure_uav::StereoCalibration sc;
+            if (pure_uav::loadStereoCalibration(stereo_calib_path, bgr.cols, bgr.rows, sc, nullptr)) {
+                marker_opts.camera = sc.left;
+            }
+        }
+        backend = pure_uav::detection::makeMarkerBackend(marker_opts);
+        if (!backend) {
+            std::fprintf(stderr, "[error] 当前 OpenCV 构建缺少 opencv2/aruco.hpp，无法启用 AprilGrid/ArUco 后端\n");
+            return 1;
+        }
+        if (!backend->load(cfg, error)) {
+            std::fprintf(stderr, "[error] 标记后端初始化失败: %s\n", error.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "[detect_rt] backend=%s\n", pure_uav::detection::describeMarkerBackend(marker_opts).c_str());
+    } else {
+        auto yolo = std::make_unique<RuntimeBackend>();
+        if (!yolo->load(cfg, error)) {
+            std::fprintf(stderr, "[error] 模型加载失败: %s\n", error.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "[detect_rt] model=%s\n", cfg.model_path.c_str());
+        std::fprintf(stderr, "[detect_rt] %s\n", yolo->info().c_str());
+        backend = std::move(yolo);
     }
-    std::fprintf(stderr, "[detect_rt] model=%s\n", cfg.model_path.c_str());
-    std::fprintf(stderr, "[detect_rt] %s\n", backend.info().c_str());
     std::fprintf(stderr, "[detect_rt] image=%s %dx%d\n", image_path.c_str(), bgr.cols, bgr.rows);
 
     FrameResult r{};
@@ -242,7 +288,7 @@ int runImage(const std::string& image_path, const RuntimeConfig& cfg, bool json,
     r.seq = 1;
     r.width = bgr.cols;
     r.height = bgr.rows;
-    if (!backend.infer(bgr, r, error)) {
+    if (!backend->infer(bgr, r, error)) {
         std::fprintf(stderr, "[error] 推理失败: %s\n", error.c_str());
         return 1;
     }
@@ -260,7 +306,7 @@ int runImage(const std::string& image_path, const RuntimeConfig& cfg, bool json,
     return 0;
 }
 
-int runCamera(const RuntimeConfig& cfg, const std::string& shm_name, const std::string& vio_shm_name, const std::string& stereo_calib_path, int shm_timeout_ms, long frames, bool json, const std::string& dump_dir, const std::string& stream_dir, double stream_fps, int mission_target_fd, int mission_roi_fd) {
+int runCamera(const RuntimeConfig& cfg, bool use_marker, pure_uav::detection::MarkerBackendOptions marker_opts, const std::string& shm_name, const std::string& vio_shm_name, const std::string& stereo_calib_path, int shm_timeout_ms, long frames, bool json, const std::string& dump_dir, const std::string& stream_dir, double stream_fps, int mission_target_fd, int mission_roi_fd) {
     ShmChannelReader reader;
     std::string error;
     if (!reader.open(shm_name, pure_uav::camera::ChannelType::color, shm_timeout_ms, &error)) {
@@ -268,16 +314,18 @@ int runCamera(const RuntimeConfig& cfg, const std::string& shm_name, const std::
         return 1;
     }
     const auto& stream = reader.streamMeta();
-    std::fprintf(stderr, "[detect_rt] shm=%s stream=%ux%u@%u model=%s\n", shm_name.c_str(), stream.width, stream.height, stream.fps, cfg.model_path.c_str());
+    std::fprintf(stderr, "[detect_rt] shm=%s stream=%ux%u@%u model=%s\n", shm_name.c_str(), stream.width, stream.height, stream.fps, use_marker ? "(marker)" : cfg.model_path.c_str());
 
     const auto calibration = pure_uav::camera::rangeCalibration(stream);
     std::fprintf(stderr, "[detect_rt] depth_range=%s (native depth -> raw color)\n", calibration.valid() ? "enabled" : "unavailable: incomplete calibration");
 
     pure_uav::StereoCalibration stereo_calib;
+    pure_uav::RangeCameraModel left_camera = calibration.color;
     ShmChannelReader vio_reader;
     if (!calibration.valid() && !stereo_calib_path.empty()) {
         std::string stereo_err;
         if (pure_uav::loadStereoCalibration(stereo_calib_path, static_cast<int>(stream.width), static_cast<int>(stream.height), stereo_calib, &stereo_err)) {
+            left_camera = stereo_calib.left;
             if (!vio_shm_name.empty() && vio_reader.open(vio_shm_name, pure_uav::camera::ChannelType::vio, std::min(shm_timeout_ms, 2000), &stereo_err)) {
                 const auto& vio_stream = vio_reader.streamMeta();
                 if (vio_stream.has_stereo == 1U && vio_stream.width == stream.width && vio_stream.height == stream.height) {
@@ -294,10 +342,26 @@ int runCamera(const RuntimeConfig& cfg, const std::string& shm_name, const std::
             }
         } else {
             std::fprintf(stderr, "[detect_rt] stereo_roi_range=disabled (%s)\n", stereo_err.c_str());
+            pure_uav::loadRangeColorCalibration(stereo_calib_path, static_cast<int>(stream.width), static_cast<int>(stream.height), left_camera, nullptr);
         }
     }
 
-    DetectionRuntime runtime(cfg, std::make_unique<RuntimeBackend>(), calibration, stereo_calib);
+    std::unique_ptr<InferenceBackend> backend;
+    if (use_marker) {
+        marker_opts.camera = left_camera;
+        backend = pure_uav::detection::makeMarkerBackend(marker_opts);
+        if (!backend) {
+            std::fprintf(stderr, "[error] 当前 OpenCV 构建缺少 opencv2/aruco.hpp，无法启用 AprilGrid/ArUco 后端\n");
+            vio_reader.close();
+            reader.close();
+            return 1;
+        }
+        std::fprintf(stderr, "[detect_rt] backend=%s\n", pure_uav::detection::describeMarkerBackend(marker_opts).c_str());
+    } else {
+        backend = std::make_unique<RuntimeBackend>();
+    }
+
+    DetectionRuntime runtime(cfg, std::move(backend), calibration, stereo_calib);
     if (!runtime.start(&error)) {
         std::fprintf(stderr, "[error] 检测运行时启动失败: %s\n", error.c_str());
         vio_reader.close();
@@ -467,6 +531,8 @@ int runCamera(const RuntimeConfig& cfg, const std::string& shm_name, const std::
 void usage() {
     std::fprintf(stderr,
                  "用法: detect_rt [--config FILE] [--check-config]\n"
+                 "                [--aprilgrid] [--aprilgrid-spec C,R,TAG_M,GAP_M[,ID0]]\n"
+                 "                [--aruco] [--aruco-id N] [--aruco-size M] [--marker-box-width M]\n"
                  "                [--image FILE] [--frames N] [--json] [--dump-dir DIR]\n"
                  "                [--stream-dir DIR] [--stream-fps FPS]\n"
                  "                [--shm NAME] [--shm-timeout-ms N] [--verbose]\n"
@@ -475,6 +541,12 @@ void usage() {
                  "config/detector-rt.yaml，不提供对应命令行选项。\n"
                  "  --config FILE     指定配置文件路径（默认 config/detector-rt.yaml）\n"
                  "  --camera-config FILE 相机服务配置（默认 config/camera.yaml）\n"
+                 "  --aprilgrid       用 Kalibr AprilGrid(6x6 36h11, 8.8cm/2.64cm) 替代 YOLO 测制导\n"
+                 "  --aprilgrid-spec  自定义 AprilGrid 参数 COLS,ROWS,TAG_M,SPACING_M[,START_ID]\n"
+                 "  --aruco           用单个 ArUco(DICT_4X4_50, 默认 0.18m) 替代 YOLO 测制导\n"
+                 "  --aruco-id N      锁定特定 ArUco ID（默认 -1 不限）\n"
+                 "  --aruco-size M    ArUco 物理边长 m（默认 0.18）\n"
+                 "  --marker-box-width M 虚拟目标框边长 m（默认 0.135，对齐 test_guidance.yaml）\n"
                  "  --check-config    只校验配置，不加载模型、不连接相机服务\n"
                  "\n默认从 camera_server 的彩色共享内存通道取帧；相机只由 camera_server 打开。\n"
                  "--image 为离线单图模式，不连接相机服务。\n");
@@ -500,6 +572,8 @@ int main(int argc, char** argv) {
     double stream_fps = 20.0;
     bool json = false;
     bool check_config = false;
+    bool use_marker = false;
+    pure_uav::detection::MarkerBackendOptions marker_opts;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -515,6 +589,37 @@ int main(int argc, char** argv) {
             config_path = requireValue("--config");
         } else if (arg == "--check-config") {
             check_config = true;
+        } else if (arg == "--aprilgrid") {
+            use_marker = true;
+            marker_opts.mode = pure_uav::detection::MarkerMode::kAprilGrid;
+        } else if (arg == "--aprilgrid-spec") {
+            use_marker = true;
+            std::string spec_err;
+            if (!pure_uav::detection::parseAprilGridSpec(requireValue("--aprilgrid-spec"), marker_opts, spec_err)) {
+                std::fprintf(stderr, "[error] %s\n", spec_err.c_str());
+                return 2;
+            }
+        } else if (arg == "--aruco") {
+            use_marker = true;
+            marker_opts.mode = pure_uav::detection::MarkerMode::kAruco;
+        } else if (arg == "--aruco-id") {
+            use_marker = true;
+            marker_opts.mode = pure_uav::detection::MarkerMode::kAruco;
+            marker_opts.aruco_id = std::atoi(requireValue("--aruco-id").c_str());
+        } else if (arg == "--aruco-size") {
+            use_marker = true;
+            marker_opts.mode = pure_uav::detection::MarkerMode::kAruco;
+            marker_opts.aruco_size_m = std::atof(requireValue("--aruco-size").c_str());
+            if (!std::isfinite(marker_opts.aruco_size_m) || marker_opts.aruco_size_m <= 0.005 || marker_opts.aruco_size_m > 2.0) {
+                std::fprintf(stderr, "[error] --aruco-size 必须在 (0.005, 2.0] m 内\n");
+                return 2;
+            }
+        } else if (arg == "--marker-box-width") {
+            marker_opts.virtual_box_width_m = std::atof(requireValue("--marker-box-width").c_str());
+            if (!std::isfinite(marker_opts.virtual_box_width_m) || marker_opts.virtual_box_width_m < 0.0 || marker_opts.virtual_box_width_m > 2.0) {
+                std::fprintf(stderr, "[error] --marker-box-width 必须在 [0, 2.0] m 内\n");
+                return 2;
+            }
         } else if (arg == "--image") {
             image_path = requireValue("--image");
         } else if (arg == "--mission-target-fd") {
@@ -593,16 +698,26 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "[detect_rt] %s\n", pure_uav::detection::describeDetectorConfig(cfg).c_str());
     std::string vio_shm_name = pure_uav::camera::kVioChannel;
     std::string stereo_calib_path;
-    if (image_path.empty()) {
+    {
         pure_uav::camera::CaptureConfig capture;
-        if (!pure_uav::camera::loadCaptureConfig(camera_config, capture, config_error)) {
+        if (pure_uav::camera::loadCaptureConfig(camera_config, capture, config_error)) {
+            if (!override_timeout) shm_timeout_ms = capture.ready_timeout_ms;
+            vio_shm_name = capture.vio_channel;
+            stereo_calib_path = capture.color_calibration_path;
+            if (image_path.empty()) {
+                std::fprintf(stderr, "[detect_rt] ready_timeout_ms=%d\n", shm_timeout_ms);
+            }
+        } else if (image_path.empty()) {
             std::fprintf(stderr, "[error] %s\n", config_error.c_str());
             return 2;
         }
-        if (!override_timeout) shm_timeout_ms = capture.ready_timeout_ms;
-        vio_shm_name = capture.vio_channel;
-        stereo_calib_path = capture.color_calibration_path;
-        std::fprintf(stderr, "[detect_rt] ready_timeout_ms=%d\n", shm_timeout_ms);
+    }
+    if (use_marker) {
+        if (!pure_uav::detection::markerBackendAvailable()) {
+            std::fprintf(stderr, "[error] 当前 OpenCV 构建缺少 opencv2/aruco.hpp，无法使用 --aprilgrid/--aruco\n");
+            return 2;
+        }
+        std::fprintf(stderr, "[detect_rt] marker=%s\n", pure_uav::detection::describeMarkerBackend(marker_opts).c_str());
     }
     if (check_config) {
         std::fprintf(stderr, "[detect_rt] 配置有效（未加载模型、未连接相机服务）\n");
@@ -635,7 +750,7 @@ int main(int argc, char** argv) {
     }
 
     if (!image_path.empty()) {
-        return runImage(image_path, cfg, json, dump_dir, stream_dir);
+        return runImage(image_path, cfg, use_marker, marker_opts, stereo_calib_path, json, dump_dir, stream_dir);
     }
-    return runCamera(cfg, shm_name, vio_shm_name, stereo_calib_path, shm_timeout_ms, frames, json, dump_dir, stream_dir, stream_fps, mission_target_fd, mission_roi_fd);
+    return runCamera(cfg, use_marker, marker_opts, shm_name, vio_shm_name, stereo_calib_path, shm_timeout_ms, frames, json, dump_dir, stream_dir, stream_fps, mission_target_fd, mission_roi_fd);
 }
