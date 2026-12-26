@@ -38,6 +38,7 @@
 #include "camera_server_process.hpp"
 #include "comm_config.hpp"
 #include "cpu_affinity.hpp"
+#include "device_clock.hpp"
 #include "fcu_clock.hpp"
 #include "live_options.hpp"
 #include "live_timing.hpp"
@@ -63,17 +64,21 @@ int64_t steadyNowNs() {
 
 struct FrameItem {
     cv::Mat gray;
+    cv::Mat gray_right;  // V3 双目右目；单目为空
     int64_t host_ns = 0;
     uint64_t mapped_fcu_us = 0;  // 等待 IMU 时固定本帧时间，不重复加入相机平滑窗口
     int64_t system_us = 0;       // SDK systemTimeStampUs，保持既有 --cam-ts device 平滑时基
     int64_t device_us = 0;       // 彩色设备时间戳，用于保留深度与彩色的时间差。
     int64_t depth_dev_us = 0;    // 深度设备时间戳，与彩色使用同一设备时钟。
+    int64_t exposure_mid_us = 0; // V3：曝光中点（相机内置 IMU 硬件时基）
+    std::vector<pure_uav::CameraImuSample> imu;  // V3：帧内嵌 IMU 样本
     cv::Mat depth;               // 原生深度相机坐标下的毫米深度（CV_16UC1），未启用时为空。
 };
 
-// 灰度、深度和估计器实际使用的 Unix 时间戳一起入队，保持录制配对。
+// 灰度、右目、深度和估计器实际使用的 Unix 时间戳一起入队，保持录制配对。
 struct RecordedFrame {
     cv::Mat gray;
+    cv::Mat gray_right;
     cv::Mat depth;
     uint64_t timestamp_us = 0;
 };
@@ -178,41 +183,46 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
     }
 
-    // 2. 飞控 MAVLink
-    pure_uav::MavlinkLink::Config link_cfg;
-    link_cfg.device = serial_dev;
-    link_cfg.baudrate = serial_baud;
-    link_cfg.highres_imu_interval_us = driver.highres_imu_interval_us;
+    // 2. --dump-params：只读查询飞控参数后退出（不打开相机）
     pure_uav::MavlinkLink link;
-    if (!link.start(link_cfg, &err)) {
-        std::fprintf(stderr, "MAVLink 链路启动失败: %s\n", err.c_str());
-        return 1;
-    }
-    std::printf("等待飞控心跳（%s @ %d）…\n", serial_dev.c_str(), serial_baud);
-    for (int i = 0; i < 50 && !link.connected() && !g_stop.load(); ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    }
-    if (!link.connected()) {
-        std::fprintf(stderr, "[WARN] 5 秒内没收到飞控心跳，继续等待…\n");
-        if (opt.dump_params) {
+    bool link_started = false;
+    auto startMavlink = [&]() -> bool {
+        pure_uav::MavlinkLink::Config link_cfg;
+        link_cfg.device = serial_dev;
+        link_cfg.baudrate = serial_baud;
+        link_cfg.highres_imu_interval_us = driver.highres_imu_interval_us;
+        if (!link.start(link_cfg, &err)) {
+            std::fprintf(stderr, "MAVLink 链路启动失败: %s\n", err.c_str());
+            return false;
+        }
+        link_started = true;
+        std::printf("等待飞控心跳（%s @ %d）…\n", serial_dev.c_str(), serial_baud);
+        std::fflush(stdout);
+        for (int i = 0; i < 50 && !link.connected() && !g_stop.load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        if (!link.connected()) {
+            std::fprintf(stderr, "[WARN] 5 秒内没收到飞控心跳，继续等待…\n");
+        } else {
+            std::printf("飞控已连接 sysid=%u\n", static_cast<unsigned>(link.fcuSysId()));
+            std::fflush(stdout);
+        }
+        return true;
+    };
+
+    if (opt.dump_params) {
+        if (!startMavlink() || !link.connected()) {
             link.stop();
             return 1;
         }
-    } else {
-        std::printf("飞控已连接 sysid=%u\n", static_cast<unsigned>(link.fcuSysId()));
-    }
-
-    // --dump-params：只读查询，然后退出（不打开相机）
-    if (opt.dump_params) {
         dumpFcuParams(link);
         link.stop();
         return 0;
     }
 
-    // 3. camera_server VIO 通道、相机诊断和有界帧队列（容量收敛为 2，消费端始终取最新帧防延迟堆积）
+    // 3. camera_server VIO 通道、相机诊断和有界帧队列
     std::mutex frame_mtx;
     std::deque<FrameItem> frame_q;
-    constexpr size_t kMaxFrameQueue = 2;
     std::atomic<uint64_t> dropped_frames{0};
 
     pure_uav::ShmCameraSource camera;
@@ -224,6 +234,46 @@ int main(int argc, char** argv) {
     cam_cfg.height = capture.height;
     cam_cfg.fps = capture.fps;
     cam_cfg.use_depth = capture.use_depth;
+
+    if (g_stop.load()) {
+        return 0;
+    }
+
+    pure_uav::camera::CameraServerProcess camera_server;
+    if (!opt.external_camera) {
+        const auto resolved_camera_config = pure_uav::camera::locateCameraConfig(opt.camera_config);
+        if (!camera_server.start(resolved_camera_config, opt.shm_vio, ready_timeout_ms, g_stop, err)) {
+            if (!g_stop.load()) {
+                std::fprintf(stderr, "启动 camera_server 失败: %s\n", err.c_str());
+            }
+            return g_stop.load() ? 0 : 1;
+        }
+        cam_cfg.timeout_ms = 0;
+    }
+
+    if (!camera.start(cam_cfg, &err)) {
+        std::fprintf(stderr, "连接 camera_server 失败: %s\n", err.c_str());
+        camera_server.stop();
+        return 1;
+    }
+    const auto cam_stream = camera.streamMeta();
+    const bool use_camera_imu = camera.cameraImu();
+    const size_t max_frame_queue = use_camera_imu ? 16U : 2U;
+    std::printf("[VIO] 相机通道已连接: %ux%u@%u stereo=%u imu=%u（IMU源=%s）\n", cam_stream.width, cam_stream.height, cam_stream.fps, cam_stream.has_stereo, cam_stream.has_imu,
+                use_camera_imu ? "相机内置IMU" : "飞控MAVLink");
+    std::fflush(stdout);
+
+    // 仅在需要发送 ODOMETRY 或相机不带内置 IMU 时打开飞控串口。
+    if (opt.send || !use_camera_imu) {
+        if (!startMavlink()) {
+            camera.stop();
+            camera_server.stop();
+            return 1;
+        }
+    } else {
+        std::printf("[VIO] --no-send 且使用相机内置 IMU：跳过飞控串口\n");
+        std::fflush(stdout);
+    }
 
     // 图像诊断：每秒打一行亮度和 FAST 特征数。
     // VIO 出问题时，"场景太暗/没纹理" 和 "滤波器不更新" 从日志上分不出来，这两个数能分开。
@@ -252,7 +302,13 @@ int main(int argc, char** argv) {
     long long n_frame_total = 0;
     int64_t prev_host_ns = 0;
     int64_t prev_device_us = 0;
-    auto onCameraFrame = [&](cv::Mat&& gray, cv::Mat&& depth_mm, int64_t host_ns, int64_t device_us, int64_t depth_dev_us, int64_t system_us) {
+    auto onCameraFrame = [&](pure_uav::VioFrame&& frame) {
+        cv::Mat& gray = frame.gray;
+        cv::Mat& depth_mm = frame.depth_mm;
+        const int64_t host_ns = frame.host_ns;
+        const int64_t device_us = frame.device_us;
+        const int64_t depth_dev_us = frame.depth_device_us;
+        const int64_t system_us = frame.system_us;
         stats_cam_rx.fetch_add(1);
         // --- 图像诊断（只在相机线程调用，不需要加锁）---
         {
@@ -378,17 +434,22 @@ int main(int argc, char** argv) {
 
         FrameItem item;
         // ShmCameraSource::pop() 已经为每帧分配了独立 Mat，直接移动归属权，避免二次深拷贝
-        item.gray = std::move(gray);
-        if (!depth_mm.empty()) {
-            item.depth = std::move(depth_mm);
+        item.gray = std::move(frame.gray);
+        if (!frame.gray_right.empty()) {
+            item.gray_right = std::move(frame.gray_right);
+        }
+        if (!frame.depth_mm.empty()) {
+            item.depth = std::move(frame.depth_mm);
         }
         item.host_ns = host_ns;
         item.device_us = device_us;
         item.system_us = system_us;
         item.depth_dev_us = depth_dev_us;
+        item.exposure_mid_us = frame.exposure_mid_us;
+        item.imu = std::move(frame.imu);
         {
             std::scoped_lock lk(frame_mtx);
-            if (frame_q.size() >= kMaxFrameQueue) {
+            if (frame_q.size() >= max_frame_queue) {
                 frame_q.pop_front();
                 dropped_frames.fetch_add(1, std::memory_order_relaxed);
             }
@@ -397,29 +458,14 @@ int main(int argc, char** argv) {
     };
 
     if (g_stop.load()) {
-        link.stop();
+        camera.stop();
+        camera_server.stop();
+        if (link_started) {
+            link.stop();
+        }
         return 0;
     }
 
-    pure_uav::camera::CameraServerProcess camera_server;
-    if (!opt.external_camera) {
-        const auto resolved_camera_config = pure_uav::camera::locateCameraConfig(opt.camera_config);
-        if (!camera_server.start(resolved_camera_config, opt.shm_vio, ready_timeout_ms, g_stop, err)) {
-            if (!g_stop.load()) {
-                std::fprintf(stderr, "启动 camera_server 失败: %s\n", err.c_str());
-            }
-            link.stop();
-            return g_stop.load() ? 0 : 1;
-        }
-        cam_cfg.timeout_ms = 0;
-    }
-
-    if (!camera.start(cam_cfg, &err)) {
-        std::fprintf(stderr, "连接 camera_server 失败: %s\n", err.c_str());
-        camera_server.stop();
-        link.stop();
-        return 1;
-    }
     const auto cam_depth = camera.depthInfo();
     const double depth_t_m[3] = {cam_depth.t_c2d_m[0], cam_depth.t_c2d_m[1], cam_depth.t_c2d_m[2]};
     if (opt.use_depth_init && !cam_depth.valid()) {
@@ -436,7 +482,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "无法打开输出文件\n");
         camera.stop();
         camera_server.stop();
-        link.stop();
+        if (link_started) {
+            link.stop();
+        }
         return 1;
     }
 
@@ -486,11 +534,16 @@ int main(int argc, char** argv) {
                          opt.rec_dir.c_str(), opt.rec_dir.c_str());
             camera.stop();
             camera_server.stop();
-            link.stop();
+            if (link_started) {
+                link.stop();
+            }
             return 2;
         }
         std::error_code ec;
         std::filesystem::create_directories(opt.rec_dir + "/cam0", ec);
+        if (cam_stream.has_stereo != 0U) {
+            std::filesystem::create_directories(opt.rec_dir + "/cam1", ec);
+        }
         std::filesystem::create_directories(opt.rec_dir + "/depth", ec);
         rec_images_csv = std::fopen((opt.rec_dir + "/images.csv").c_str(), "w");
         rec_imu_csv = std::fopen((opt.rec_dir + "/imu.csv").c_str(), "w");
@@ -555,6 +608,9 @@ int main(int argc, char** argv) {
                         std::snprintf(name, sizeof(name), "%llu.png", static_cast<unsigned long long>(ts) * 1000ULL);
                         const std::string rel = std::string("cam0/") + name;
                         cv::imwrite(opt.rec_dir + "/" + rel, gray_item, png_params);
+                        if (!item_frame.gray_right.empty()) {
+                            cv::imwrite(opt.rec_dir + "/cam1/" + name, item_frame.gray_right, png_params);
+                        }
                         std::fprintf(rec_images_csv, "%llu,%s\n", static_cast<unsigned long long>(ts), rel.c_str());
                         std::fflush(rec_images_csv);
                         // 保存毫米单位的 16 位深度，供离线验证深度初始化。
@@ -580,7 +636,7 @@ int main(int argc, char** argv) {
             while (!g_stop.load()) {
                 pure_uav::VioFrame frame;
                 if (camera.pop(frame, 20)) {
-                    onCameraFrame(std::move(frame.gray), std::move(frame.depth_mm), frame.host_ns, frame.device_us, frame.depth_device_us, frame.system_us);
+                    onCameraFrame(std::move(frame));
                 } else if (!camera.running()) {
                     break;
                 }
@@ -593,10 +649,15 @@ int main(int argc, char** argv) {
 
     std::thread vio_thread([&] {
         pure_uav::FcuClock clock;
+        pure_uav::DeviceClock camera_clock;
         std::optional<FrameItem> pending;
+        std::optional<FrameItem> camera_pending;
         pure_uav::ImuTimestampFilter imu_timestamp_filter;
         uint64_t last_raw_imu_us = 0;
         uint64_t last_fed_imu_us = 0;
+        uint64_t first_cam_imu_us = 0;
+        uint64_t last_cam_imu_us = 0;
+        uint64_t stats_cam_imu = 0;
         bool imu_stream_ok = false;      // IMU 时间戳流是否已稳定（预热闸门）
         int imu_warmup_left = 150;       // 预热计数初值，实际跳过数由下方预递减判据决定。
         long long imu_warmup_total = 0;  // 预热累计（用于日志）
@@ -606,9 +667,9 @@ int main(int argc, char** argv) {
         std::deque<int64_t> cam_off_us;
         uint64_t prev_fed_us = 0;
         std::deque<double> fed_dt_ms;
-        std::deque<double> vio_compute_ms;  // feedImage only, including GPU synchronization/readback.
+        std::deque<double> vio_compute_ms;  // feedImage/feedStereo only, including GPU sync/readback.
         int64_t last_status_ns = steadyNowNs();
-        uint64_t last_received_imu = link.receivedImu();
+        uint64_t last_received_imu = use_camera_imu ? 0ULL : link.receivedImu();
         int64_t last_status_sent = stats_sent.load();
         uint64_t last_status_cam = stats_cam_rx.load();
 
@@ -682,6 +743,93 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
         };
 
+        auto feedAndPublish = [&](const FrameItem& item, uint64_t image_unix_us) {
+            const int64_t compute_start_ns = steadyNowNs();
+            if (item.gray_right.empty()) {
+                estimator.feedImage(item.gray, image_unix_us);
+            } else {
+                estimator.feedStereo(item.gray, item.gray_right, image_unix_us);
+            }
+            vio_compute_ms.push_back(static_cast<double>(steadyNowNs() - compute_start_ns) * 1e-6);
+            if (vio_compute_ms.size() > 600) vio_compute_ms.pop_front();
+            if (rec_images_csv) {
+                std::scoped_lock lk(rec_mtx);
+                if (rec_q.size() < 300) {
+                    rec_q.push_back({item.gray, item.gray_right, item.depth, image_unix_us});
+                }
+            }
+            const int64_t frame_host_ns = item.host_ns;  // 位姿年龄统计用
+            last_gray = item.gray;                       // 浅拷贝（引用计数），给查看器画
+            frame_times.push_back(steadyNowNs());
+
+            pure_uav::VisionPose pose;
+            if (estimator.initialized() && estimator.getLatestPose(pose) && pose.timestamp_us != last_sent_ts) {
+                last_sent_ts = pose.timestamp_us;
+                // 纯诊断：记录处理延迟及 VIO/飞控速率差，不参与发送门控。
+                pose_age_ms.push_back(static_cast<double>(steadyNowNs() - frame_host_ns) * 1e-6);
+                if (pose_age_ms.size() > 600) {
+                    pose_age_ms.pop_front();
+                }
+                if (link_started) {
+                    const auto ekf3 = link.ekf3Velocity();
+                    if (ekf3.valid) {
+                        const double vio_sp = std::sqrt((static_cast<double>(pose.vx) * pose.vx) + (static_cast<double>(pose.vy) * pose.vy) + (static_cast<double>(pose.vz) * pose.vz));
+                        const double fcu_sp = std::sqrt((ekf3.vx * ekf3.vx) + (ekf3.vy * ekf3.vy) + (ekf3.vz * ekf3.vz));
+                        vio_vs_ekf3_ms.push_back((vio_sp - fcu_sp) * 1e3);  // 单位 mm/s
+                        if (vio_vs_ekf3_ms.size() > 600) {
+                            vio_vs_ekf3_ms.pop_front();
+                        }
+                    }
+                }
+                logger.log(pose);
+                stats_poses.fetch_add(1);
+                // 当前速率供状态行与经验模糊上限对照。
+                {
+                    const double sp = std::sqrt((static_cast<double>(pose.vx) * pose.vx) + (static_cast<double>(pose.vy) * pose.vy) + (static_cast<double>(pose.vz) * pose.vz));
+                    cur_speed_mps.store(sp);
+                }
+                // 健康门控始终生效；实际发送还要求链路、会话和时间基均就绪。
+                // 相机内置 IMU 模式下飞控重连不改变 VIO 时基，只需链路在线即可恢复发送。
+                const bool gate_ok = !opt.send || (link_started && link.connected() && (use_camera_imu || (!timebase_recovering && link.reconnectCount() == last_reconnect_count)));
+                if (!estimator.publishable() || !gate_ok) {
+                    stats_blocked.fetch_add(1);
+                    if (!was_blocked) {
+                        was_blocked = true;
+                        if (!estimator.publishable()) {
+                            const auto h = estimator.healthReport();
+                            std::printf(
+                                "[VIO] ⛔ 视觉失效（%s）：特征 %d，距上次更新 %.2fs"
+                                " → 停止发送位姿\n",
+                                pure_uav::toString(h.state), h.features, h.since_update_s);
+                        } else {
+                            std::printf("[VIO] ⏸ 暂停发送位姿：%s\n", (!link_started || !link.connected()) ? "飞控链路未连接" : "飞控时间基重建中");
+                        }
+                        std::fflush(stdout);
+                    }
+                } else {
+                    if (was_blocked) {
+                        was_blocked = false;
+                        const auto h = estimator.healthReport();
+                        std::printf("[VIO] ✅ 恢复发送位姿（健康 %s，特征 %d，重建 %d 次）\n", pure_uav::toString(h.state), h.features, h.recoveries);
+                        std::fflush(stdout);
+                    }
+                    // 发送质量、重建计数与经验协方差：
+                    //   OK -> 质量 90 / 位置 σ 0.15 m / 速度 σ 0.25 m/s
+                    //   DEGRADED -> 质量 50 / 位置 σ 0.5 m / 速度 σ 0.8 m/s
+                    //   reset_counter 用估计器重建次数，飞控据此处理重锚定跳变
+                    const auto hs = estimator.healthState();
+                    const int q = (hs == pure_uav::VioHealthState::OK) ? 90 : 50;
+                    const float ps = (hs == pure_uav::VioHealthState::OK) ? 0.15F : 0.5F;
+                    const float vs = (hs == pure_uav::VioHealthState::OK) ? 0.25F : 0.8F;
+                    const uint8_t rc = pure_uav::odometryResetCounter(estimator.rebuildCount());
+                    if (opt.send && link_started && link.sendVisionPose(pose, q, rc, ps, vs)) {
+                        safe_logger.log(pose);
+                        stats_sent.fetch_add(1);
+                    }
+                }
+            }
+        };
+
         while (!g_stop.load()) {
             bool did_work = false;
 
@@ -689,7 +837,7 @@ int main(int argc, char** argv) {
             // 尚无心跳时 armed=false，沿用地面行为。
             {
                 static int zupt_state = -1;  // -1 未定 / 0 关 / 1 开
-                const int want = link.armed() ? 0 : 1;
+                const int want = (link_started && link.armed()) ? 0 : 1;
                 if (want != zupt_state) {
                     zupt_state = want;
                     estimator.setZuptEnabled(want == 1);
@@ -698,7 +846,90 @@ int main(int argc, char** argv) {
                 }
             }
 
-            // B. 排空 IMU 队列：检查会话 → 预热 → 更新时间映射 → 去抖 → 喂入/记录。
+            if (use_camera_imu) {
+                // 相机内置 IMU 模式（AR0234）：飞控串口若已打开只清空队列不喂估计算法，防止队列积压。
+                if (link_started) {
+                    pure_uav::MavlinkLink::TimedImu discard_imu;
+                    while (link.popImu(discard_imu)) {
+                    }
+                }
+                std::optional<FrameItem> cam_item;
+                {
+                    std::scoped_lock lk(frame_mtx);
+                    if (!frame_q.empty()) {
+                        cam_item = std::move(frame_q.front());
+                        frame_q.pop_front();
+                    }
+                }
+                if (cam_item) {
+                    did_work = true;
+                    if (cam_item->exposure_mid_us > 0) {
+                        camera_clock.addSample(cam_item->host_ns, static_cast<uint64_t>(cam_item->exposure_mid_us));
+                    }
+                    const bool clock_ready = camera_clock.valid();
+                    if (clock_ready) {
+                        for (const auto& sample_in : cam_item->imu) {
+                            const uint64_t dev_us = sample_in.device_us;
+                            if (dev_us <= last_cam_imu_us) {
+                                continue;
+                            }
+                            uint64_t unix_us = 0;
+                            if (!camera_clock.deviceToUnixUs(dev_us, unix_us)) {
+                                continue;
+                            }
+                            pure_uav::ImuSample imu_feed;
+                            imu_feed.timestamp_us = unix_us;
+                            imu_feed.gx = sample_in.gx;
+                            imu_feed.gy = sample_in.gy;
+                            imu_feed.gz = sample_in.gz;
+                            imu_feed.ax = sample_in.ax;
+                            imu_feed.ay = sample_in.ay;
+                            imu_feed.az = sample_in.az;
+                            estimator.feedImu(imu_feed);
+                            ++stats_cam_imu;
+                            updateImuRate(dev_us);
+                            last_cam_imu_us = dev_us;
+                            if (first_cam_imu_us == 0) {
+                                first_cam_imu_us = dev_us;
+                            }
+                            if (rec_imu_csv) {
+                                std::fprintf(rec_imu_csv, "%llu,%.9f,%.9f,%.9f,%.9f,%.9f,%.9f\n", static_cast<unsigned long long>(imu_feed.timestamp_us), imu_feed.gx, imu_feed.gy, imu_feed.gz, imu_feed.ax, imu_feed.ay, imu_feed.az);
+                            }
+                            if (imu_log) {
+                                std::fprintf(imu_log, "%llu,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f\n", static_cast<unsigned long long>(imu_feed.timestamp_us), imu_feed.ax, imu_feed.ay, imu_feed.az, imu_feed.gx, imu_feed.gy, imu_feed.gz);
+                            }
+                        }
+                    }
+                    cam_item->imu.clear();
+
+                    // 释放上一帧缓冲的图像：本帧 IMU 到达后已覆盖 exposure_mid_us + timeshift_cam_imu。
+                    if (camera_pending) {
+                        uint64_t prev_unix_us = 0;
+                        const uint64_t prev_dev_us = camera_pending->exposure_mid_us > 0 ? static_cast<uint64_t>(camera_pending->exposure_mid_us) : 0;
+                        if (!clock_ready || prev_dev_us == 0 || !camera_clock.deviceToUnixUs(prev_dev_us, prev_unix_us) ||
+                            (first_cam_imu_us != 0 && static_cast<double>(prev_dev_us) + estimator.cameraTimeOffsetSec() * 1e6 < static_cast<double>(first_cam_imu_us)) ||
+                            !pure_uav::imuCoversImage(last_cam_imu_us, prev_dev_us, estimator.cameraTimeOffsetSec())) {
+                            stats_drop_no_clock.fetch_add(1);
+                        } else {
+                            feedAndPublish(*camera_pending, prev_unix_us);
+                        }
+                        camera_pending.reset();
+                    }
+
+                    uint64_t image_unix_us = 0;
+                    const uint64_t cur_dev_us = cam_item->exposure_mid_us > 0 ? static_cast<uint64_t>(cam_item->exposure_mid_us) : 0;
+                    if (!clock_ready || cur_dev_us == 0 || !camera_clock.deviceToUnixUs(cur_dev_us, image_unix_us)) {
+                        stats_drop_no_clock.fetch_add(1);
+                    } else if (first_cam_imu_us != 0 && static_cast<double>(cur_dev_us) + estimator.cameraTimeOffsetSec() * 1e6 < static_cast<double>(first_cam_imu_us)) {
+                        stats_drop_no_clock.fetch_add(1);
+                    } else if (pure_uav::imuCoversImage(last_cam_imu_us, cur_dev_us, estimator.cameraTimeOffsetSec())) {
+                        feedAndPublish(*cam_item, image_unix_us);
+                    } else {
+                        camera_pending = std::move(*cam_item);
+                    }
+                }
+            } else {
+            // B. 排空飞控 IMU 队列：检查会话 → 预热 → 更新时间映射 → 去抖 → 喂入/记录。
             pure_uav::MavlinkLink::TimedImu imu_item;
             while (link.popImu(imu_item)) {
                 // 超时/重连可能发生在出队同时，旧会话样本不再进入估计器。
@@ -859,85 +1090,8 @@ int main(int argc, char** argv) {
                         if (opt.use_depth_init && depth_time_valid && !pending->depth.empty() && cam_depth.valid()) {
                             estimator.setDepthImage(pending->depth, depth_unix_us, cam_depth.fx, cam_depth.fy, cam_depth.cx, cam_depth.cy, cam_depth.R_c2d, depth_t_m);
                         }
-                        const int64_t compute_start_ns = steadyNowNs();
-                        estimator.feedImage(pending->gray, image_unix_us);
-                        vio_compute_ms.push_back(static_cast<double>(steadyNowNs() - compute_start_ns) * 1e-6);
-                        if (vio_compute_ms.size() > 600) vio_compute_ms.pop_front();
-                        if (rec_images_csv) {
-                            std::scoped_lock lk(rec_mtx);
-                            if (rec_q.size() < 300) {
-                                rec_q.push_back({pending->gray, pending->depth, image_unix_us});
-                            }
-                        }
-                        const int64_t frame_host_ns = pending->host_ns;  // 位姿年龄统计用
-                        last_gray = pending->gray;                       // 浅拷贝（引用计数），给查看器画
+                        feedAndPublish(*pending, image_unix_us);
                         pending.reset();
-                        frame_times.push_back(steadyNowNs());
-
-                        pure_uav::VisionPose pose;
-                        if (estimator.initialized() && estimator.getLatestPose(pose) && pose.timestamp_us != last_sent_ts) {
-                            last_sent_ts = pose.timestamp_us;
-                            // 纯诊断：记录处理延迟及 VIO/飞控速率差，不参与发送门控。
-                            pose_age_ms.push_back(static_cast<double>(steadyNowNs() - frame_host_ns) * 1e-6);
-                            if (pose_age_ms.size() > 600) {
-                                pose_age_ms.pop_front();
-                            }
-                            const auto ekf3 = link.ekf3Velocity();
-                            if (ekf3.valid) {
-                                const double vio_sp = std::sqrt((static_cast<double>(pose.vx) * pose.vx) + (static_cast<double>(pose.vy) * pose.vy) + (static_cast<double>(pose.vz) * pose.vz));
-                                const double fcu_sp = std::sqrt((ekf3.vx * ekf3.vx) + (ekf3.vy * ekf3.vy) + (ekf3.vz * ekf3.vz));
-                                vio_vs_ekf3_ms.push_back((vio_sp - fcu_sp) * 1e3);  // 单位 mm/s
-                                if (vio_vs_ekf3_ms.size() > 600) {
-                                    vio_vs_ekf3_ms.pop_front();
-                                }
-                            }
-                            logger.log(pose);
-                            stats_poses.fetch_add(1);
-                            // 当前速率供状态行与经验模糊上限对照。
-                            {
-                                const double sp = std::sqrt((static_cast<double>(pose.vx) * pose.vx) + (static_cast<double>(pose.vy) * pose.vy) + (static_cast<double>(pose.vz) * pose.vz));
-                                cur_speed_mps.store(sp);
-                            }
-                            // 健康门控始终生效；实际发送还要求链路、会话和时间基均就绪。
-                            // no-send 只记录结果，沿用原来的链路门控豁免。
-                            const bool gate_ok = !opt.send || (link.connected() && !timebase_recovering && link.reconnectCount() == last_reconnect_count);
-                            if (!estimator.publishable() || !gate_ok) {
-                                stats_blocked.fetch_add(1);
-                                if (!was_blocked) {
-                                    was_blocked = true;
-                                    if (!estimator.publishable()) {
-                                        const auto h = estimator.healthReport();
-                                        std::printf(
-                                            "[VIO] ⛔ 视觉失效（%s）：特征 %d，距上次更新 %.2fs"
-                                            " → 停止发送位姿\n",
-                                            pure_uav::toString(h.state), h.features, h.since_update_s);
-                                    } else {
-                                        std::printf("[VIO] ⏸ 暂停发送位姿：%s\n", !link.connected() ? "飞控链路未连接" : "飞控时间基重建中");
-                                    }
-                                    std::fflush(stdout);
-                                }
-                            } else {
-                                if (was_blocked) {
-                                    was_blocked = false;
-                                    const auto h = estimator.healthReport();
-                                    std::printf("[VIO] ✅ 恢复发送位姿（健康 %s，特征 %d，重建 %d 次）\n", pure_uav::toString(h.state), h.features, h.recoveries);
-                                    std::fflush(stdout);
-                                }
-                                // 发送质量、重建计数与经验协方差：
-                                //   OK -> 质量 90 / 位置 σ 0.15 m / 速度 σ 0.25 m/s
-                                //   DEGRADED -> 质量 50 / 位置 σ 0.5 m / 速度 σ 0.8 m/s
-                                //   reset_counter 用估计器重建次数，飞控据此处理重锚定跳变
-                                const auto hs = estimator.healthState();
-                                const int q = (hs == pure_uav::VioHealthState::OK) ? 90 : 50;
-                                const float ps = (hs == pure_uav::VioHealthState::OK) ? 0.15F : 0.5F;
-                                const float vs = (hs == pure_uav::VioHealthState::OK) ? 0.25F : 0.8F;
-                                const uint8_t rc = pure_uav::odometryResetCounter(estimator.rebuildCount());
-                                if (opt.send && link.sendVisionPose(pose, q, rc, ps, vs)) {
-                                    safe_logger.log(pose);
-                                    stats_sent.fetch_add(1);
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -948,13 +1102,14 @@ int main(int argc, char** argv) {
                 std::printf("[VIO] ✅ 已按新时间基重新初始化（时钟样本 %zu）→ 恢复发送位姿\n", clock.sampleCount());
                 std::fflush(stdout);
             }
+            }
 
             // E. 控制台诊断（每 2 秒）；保持各项统计与提示的原有算法。
             const int64_t now = steadyNowNs();
             if (!opt.quiet && now - last_status_ns > 2000000000LL) {
                 const double status_dt_s = static_cast<double>(now - last_status_ns) * 1e-9;
                 last_status_ns = now;
-                const uint64_t rx = link.receivedImu();
+                const uint64_t rx = use_camera_imu ? stats_cam_imu : link.receivedImu();
                 const int64_t sent_now = stats_sent.load();
                 const uint64_t cam_now = stats_cam_rx.load();
                 const double vio_out_hz = status_dt_s > 0.0 ? static_cast<double>(sent_now - last_status_sent) / status_dt_s : 0.0;
@@ -977,7 +1132,7 @@ int main(int argc, char** argv) {
                     std::snprintf(tiltBuf, sizeof(tiltBuf), "-");
                 }
                 const std::string tiltStr(tiltBuf);
-                const double off_ms = clock.valid() ? clock.offsetNs() / 1e6 : 0.0;
+                const double off_ms = use_camera_imu ? (camera_clock.valid() ? camera_clock.offsetNs() / 1e6 : 0.0) : (clock.valid() ? clock.offsetNs() / 1e6 : 0.0);
                 // 端到端位姿年龄与 VIO/EKF3 速率差。
                 double age_p50 = 0.0;
                 double age_p95 = 0.0;
@@ -1193,7 +1348,9 @@ int main(int argc, char** argv) {
     vio_thread.join();
     camera.stop();
     camera_server.stop();
-    link.stop();
+    if (link_started) {
+        link.stop();
+    }
     logger.close();
     safe_logger.close();
     if (imu_log != nullptr) {

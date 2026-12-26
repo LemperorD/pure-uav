@@ -32,7 +32,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   enable_testing()
 endif()
 
-# AUTO: 能找到 Orbbec SDK 和 MAVLink 头文件才编译实时程序
+# AUTO: 能找到 MAVLink 头文件才编译实时程序
 set(PURE_VIO_BUILD_LIVE
     "AUTO"
     CACHE STRING "Build live app: AUTO / ON / OFF"
@@ -226,12 +226,10 @@ target_compile_options(vio_offline PRIVATE ${PURE_VIO_PERF_FLAGS})
 target_include_directories(vio_offline PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(vio_offline PRIVATE pure_vio_core)
 
-# 实时（Orbbec + MAVLink） 自动探测同一仓库的驱动；独立拷贝时通过
+# 实时（AR0234 UVC 共享内存 + MAVLink） 自动探测同一仓库的驱动；独立拷贝时通过
 # -DPURE_UAV_DRIVER_DIR/-DPURE_UAV_MAVLINK_DIR 指定。
 if(NOT PURE_UAV_DRIVER_DIR)
-  if(EXISTS
-     "${_pure_uav_repo_root}/src/driver/orbbec/include/libobsensor/ObSensor.hpp"
-  )
+  if(EXISTS "${_pure_uav_repo_root}/src/driver/communicate/include/comm_config.hpp")
     set(PURE_UAV_DRIVER_DIR "${_pure_uav_repo_root}/src/driver")
   endif()
 endif()
@@ -246,9 +244,7 @@ if(NOT PURE_UAV_MAVLINK_DIR)
 endif()
 
 set(_have_live_prereqs FALSE)
-if(EXISTS "${PURE_UAV_DRIVER_DIR}/orbbec/include/libobsensor/ObSensor.hpp"
-   AND EXISTS "${PURE_UAV_MAVLINK_DIR}/common/mavlink.h"
-)
+if(EXISTS "${PURE_UAV_MAVLINK_DIR}/common/mavlink.h")
   set(_have_live_prereqs TRUE)
 endif()
 
@@ -262,55 +258,13 @@ endif()
 if(PURE_VIO_BUILD_LIVE STREQUAL "ON" AND NOT _have_live_prereqs)
   message(
     FATAL_ERROR
-      "PURE_VIO_BUILD_LIVE=ON，但找不到 Orbbec SDK 或 MAVLink 头文件：\n"
-      "  driver   = ${PURE_UAV_DRIVER_DIR}\n"
+      "PURE_VIO_BUILD_LIVE=ON，但找不到 MAVLink 头文件：\n"
       "  mavlink  = ${PURE_UAV_MAVLINK_DIR}"
   )
 endif()
 
 if(_build_live)
-  message(STATUS "实时程序: 启用 (driver=${PURE_UAV_DRIVER_DIR})")
-  # 仓库整体构建复用 driver 提供的目标；独立构建才需要查找并导入 SDK。
-  if(NOT TARGET OrbbecSDK)
-    find_library(
-      ORBBEC_SDK_LIB
-      NAMES OrbbecSDK
-      PATHS "${PURE_UAV_DRIVER_DIR}/orbbec/lib/${CMAKE_SYSTEM_PROCESSOR}"
-            "${PURE_UAV_DRIVER_DIR}/orbbec/lib/x86_64"
-            "${PURE_UAV_DRIVER_DIR}/orbbec/lib"
-      NO_DEFAULT_PATH
-    )
-    if(NOT ORBBEC_SDK_LIB)
-      message(
-        FATAL_ERROR "找不到 libOrbbecSDK.so（${PURE_UAV_DRIVER_DIR}/orbbec/lib）"
-      )
-    endif()
-    add_library(OrbbecSDK SHARED IMPORTED GLOBAL)
-    set_property(
-      TARGET OrbbecSDK PROPERTY IMPORTED_LOCATION "${ORBBEC_SDK_LIB}"
-    )
-    target_include_directories(
-      OrbbecSDK INTERFACE "${PURE_UAV_DRIVER_DIR}/orbbec/include"
-    )
-  endif()
-  # 检查真正参与链接的文件，而不是另行查找到但未使用的 SDK 路径。
-  get_target_property(_orbbec_sdk_lib OrbbecSDK IMPORTED_LOCATION)
-  if(NOT EXISTS "${_orbbec_sdk_lib}")
-    message(FATAL_ERROR "OrbbecSDK 导入目标的库文件不存在：${_orbbec_sdk_lib}")
-  endif()
-
-  add_library(vio_camera STATIC src/orbbec_camera.cpp)
-  target_compile_options(vio_camera PRIVATE ${PURE_VIO_PERF_FLAGS})
-  target_include_directories(vio_camera PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  # orbbec_camera.cpp 内部起 std::thread；glibc < 2.34（Debian 11）里 pthread_create 不在 libc，
-  # 必须显式带上 Threads::Threads，否则 camera_server / depth_range_probe 链接时报 DSO missing。
-  target_link_libraries(vio_camera PUBLIC pure_depth_range OrbbecSDK
-                                         Threads::Threads)
-  target_include_directories(
-    vio_camera PUBLIC "${_pure_uav_repo_root}/src/common"
-  )
-  add_executable(depth_range_probe tools/depth_range_probe.cpp)
-  target_link_libraries(depth_range_probe PRIVATE vio_camera pure_camera_config)
+  message(STATUS "实时程序: 启用 (mavlink=${PURE_UAV_MAVLINK_DIR})")
 
   # VIO 独立构建时也使用仓库里的同一份 camera_server 协议。
   if(NOT TARGET pure_camera_ipc)
@@ -327,7 +281,7 @@ if(_build_live)
   endif()
   add_library(
     pure_vio_runtime STATIC src/vio_runtime.cpp src/fcu_clock.cpp
-                            src/shm_camera_source.cpp
+                            src/device_clock.cpp src/shm_camera_source.cpp
   )
   target_compile_options(pure_vio_runtime PRIVATE ${PURE_VIO_PERF_FLAGS})
   target_include_directories(
@@ -349,12 +303,20 @@ if(_build_live)
   target_link_libraries(
     vio_live PRIVATE pure_vio_runtime pure_camera_config pure_camera_process
   )
+
+  # 台架/电脑直连入口：只吃 AR0234 双目与相机内置 IMU，不依赖飞控串口。
+  add_executable(vio_bench apps/vio_bench_main.cpp)
+  target_compile_options(vio_bench PRIVATE ${PURE_VIO_PERF_FLAGS})
+  target_include_directories(
+    vio_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include
+  )
+  target_link_libraries(
+    vio_bench PRIVATE pure_vio_runtime pure_camera_config pure_camera_process
+  )
 elseif(PURE_VIO_BUILD_LIVE STREQUAL "OFF")
   message(STATUS "实时程序: 已禁用（PURE_VIO_BUILD_LIVE=OFF）")
 else()
-  message(STATUS "实时程序: 跳过（找不到 Orbbec SDK / MAVLink，"
-                 "可手动设 -DPURE_UAV_DRIVER_DIR / -DPURE_UAV_MAVLINK_DIR）"
-  )
+  message(STATUS "实时程序: 跳过（找不到 MAVLink，可手动设 -DPURE_UAV_MAVLINK_DIR）")
 endif()
 
 # ------------------------------------------------------------------------------
@@ -410,7 +372,7 @@ endif()
 
 # 离线"飞控时间基变化"恢复测试：需要已录数据集，没给 --dataset 时返回 77（ctest=skip）。 手动跑：
 # ./bin/test_timebase_recovery --dataset datasets/loop5 --config-dir
-# config/gemini_1920x1080
+# config/ar0234_stereo
 add_executable(
   test_timebase_recovery tests/test_timebase_recovery_offline.cpp
                          src/offline_dataset.cpp
@@ -494,7 +456,7 @@ endif()
 
 set(_zupt_fixture "${CMAKE_CURRENT_BINARY_DIR}/test_config/zupt")
 file(MAKE_DIRECTORY "${_zupt_fixture}")
-file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/config/gemini_1920x1080/"
+file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/config/ar0234_stereo/"
      DESTINATION "${_zupt_fixture}"
 )
 file(READ "${_zupt_fixture}/estimator_config.yaml" _zupt_yaml)
@@ -525,7 +487,7 @@ if(PURE_VIO_TEST_DATASET AND TARGET test_timebase_recovery)
     NAME timebase_recovery
     COMMAND
       test_timebase_recovery --dataset ${PURE_VIO_TEST_DATASET} --config-dir
-      ${CMAKE_CURRENT_SOURCE_DIR}/config/gemini_1920x1080 --warmup-frames 100
+      ${CMAKE_CURRENT_SOURCE_DIR}/config/ar0234_stereo --warmup-frames 100
       --max-after 200 --quiet
   )
   set_tests_properties(timebase_recovery PROPERTIES TIMEOUT 900)
@@ -563,7 +525,7 @@ set(_vio_runtime_test
 if(EXISTS "${_vio_runtime_test}")
   add_executable(
     test_vio_runtime "${_vio_runtime_test}" src/vio_runtime.cpp
-                     src/fcu_clock.cpp
+                     src/fcu_clock.cpp src/device_clock.cpp
   )
   target_include_directories(
     test_vio_runtime PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src

@@ -1,10 +1,10 @@
 # VIO
 
-基于仓库内的 OpenVINS，用单目图像、飞控 IMU 和可选深度估计位姿；运行不依赖 ROS。
-机载 `main` 集成 VIO，`vio_live` 用于实时调试和录制，`vio_offline` 用于回放。
+基于仓库内的 OpenVINS，用 **AR0234 UVC 全局快门双目图像 + 帧内嵌 ICM-42688-P IMU** 估计位姿；运行不依赖 ROS。
+机载 `main` 集成 VIO，`vio_bench` 用于纯相机台架测试与录制回放（不依赖飞控），`vio_live` 用于实时联调并向飞控发送位姿，`vio_offline` 用于离线数据集回放。
 
-- `apps/`：实时、离线入口；`src/` 和 `include/`：估计器与运行时。
-- `config/`：运行参数和相机／IMU 标定链，包含 `gemini_640x480/` 和 `gemini_1920x1080/`。
+- `apps/`：实时（`vio_live`）、纯相机台架（`vio_bench`）、离线（`vio_offline`）入口；`src/` 和 `include/`：估计器与运行时。
+- `config/`：运行参数和相机／IMU 标定链，默认使用 `ar0234_stereo/`（`960×600@30` 双目 + 301 Hz 内嵌 IMU）。
 - `scripts/`、`tools/`、`tests/`：启动、分析和测试；`third_party/open_vins/` 为构建依赖。
 
 相机内参、相机–IMU 外参、IMU 噪声和加速度标定工具已迁至 `calibration_for_vio`。
@@ -12,12 +12,12 @@
 
 ## 编译
 
-依赖 C++17、Eigen3、OpenCV 4、Boost filesystem/date_time、Ceres；实时构建使用仓库内的 Orbbec SDK 和 MAVLink。
+依赖 C++17、Eigen3、OpenCV 4、Boost filesystem/date_time、Ceres；实时构建使用仓库内的 MAVLink 头文件（不再依赖 Orbbec SDK 或 librealsense2）。
 从仓库根目录运行：
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j2 --target main camera_server vio_live vio_offline
+cmake --build build -j2 --target main camera_server vio_bench vio_live vio_offline
 ```
 
 产物位于 `bin/`。只构建 VIO 时也可用 `cmake -S src/vio -B build/vio`，产物位于 `build/vio/bin/`。
@@ -26,18 +26,19 @@ cmake --build build -j2 --target main camera_server vio_live vio_offline
 
 ## 运行
 
-机载启动与相机参数见 [相机服务接入](../../assets/docs/app/camera-ipc.md)。单独调试时，先启动相机服务，再从仓库根目录运行：
+机载启动与相机参数见 [相机服务接入](../../assets/docs/app/camera-ipc.md)。从仓库根目录运行：
 
 ```bash
-bash scripts/run_vio_live.sh --cpu         # 纯 CPU（默认），向飞控发送位姿
-bash scripts/run_vio_live.sh --gpu         # GPU 金字塔 + 双向光流，CLAHE 保持 CPU
-bash scripts/run_vio_live.sh --gpu-clahe   # GPU 光流 + GPU CLAHE，供额外对比
-bash scripts/run_vio_live.sh --demo --out out/run1 -- --record src/vio/datasets/run1
-bash scripts/run_vio_live.sh --debug        # 默认飞行模式 + 同步录制 out/rec_<时间戳> + 全量参数快照
-bash scripts/run_vio_live.sh --demo --debug # 手持演示 + 录制 + 参数快照
-./bin/vio_offline --dataset src/vio/datasets/run1 \
-  --config-dir src/vio/config/gemini_1920x1080 --init-threads 1 \
-  --tum-out out/run1/replay.tum
+# 纯相机台架测试（不依赖飞控串口，直接吃 AR0234 双目 + 内置 IMU）
+./bin/vio_bench --static-init
+./bin/vio_bench --static-init --record     # 同步录制到 out/rec_<时间戳>
+./bin/vio_bench --replay out/rec_<时间戳>  # 离线回放录制数据
+
+# 实时 VIO（默认使用 AR0234 双目 + 内置 IMU，自动启停 camera_server）
+bash scripts/run_vio_live.sh --cpu -- --no-send  # 纯测 VIO，不发飞控也不占串口
+bash scripts/run_vio_live.sh --cpu               # 飞行模式，向飞控发送 ODOMETRY
+bash scripts/run_vio_live.sh --gpu               # GPU 金字塔 + 双向光流（双目时自动回退 CPU）
+bash scripts/run_vio_live.sh --debug             # 飞行模式 + 同步录制 out/rec_<时间戳> + 全量参数快照
 ```
 
 实时脚本默认向飞控发送位姿且不开预览窗口（等同 `--fly`；手持演示请加 `--demo`），输出和录制路径相对仓库根目录。按时间戳命名的 `out/live_*` 和 `out/rec_*` 共享 5 GB 磁盘预算，超限按日期清理，详见[日志磁盘预算](../../assets/docs/vio.md#日志磁盘预算)。
@@ -54,8 +55,8 @@ GPU 模式优先使用环境变量 `OPENCV_OPENCL_RUNTIME` 指定的运行库，
 
 GPU 数值回归可在已配置好 PowerVR 运行库的板端执行：`cmake --build build --target test_opencl_klt -j2` 后运行 `./bin/test_opencl_klt`。该测试检查奇数尺寸的金字塔、Scharr、已知位移、较大位移的预测初值、缓存复用、遮挡和越界剔除；无 OpenCL GPU 时返回 77（CTest 标记为跳过）。
 
-在线默认使用 `config/camera.yaml` 的 640×480 配置。切换到 1920×1080 时，给脚本传入 `-- --camera-config config/camera_1920x1080.yaml`。
-在所选相机配置中调整帧率、深度开关或在线标定。在 `config/driver.yaml` 中修改 IMU 请求间隔。
+在线默认使用 `config/camera.yaml`（AR0234 UVC 双目 `960×600@30` + 内置 ICM-42688-P IMU，标定目录 `src/vio/config/ar0234_stereo`）。
+在 `config/camera.yaml` 中调整设备路径、帧率或 `color_max_hz`（纯 VIO 设 `0` 省 CPU，开启目标检测时设为 `5~10`）。在 `config/driver.yaml` 中配置飞控串口。
 实时入口可分别用 `--camera-config` 和 `--driver-config` 指定其他配置文件；离线回放仍按数据集选择 `--config-dir`。
 分析工具的 Python 依赖见 [requirements.txt](requirements.txt)；RViz 另需 ROS 2。
 使用直采曝光诊断时，将 `VIO_CALIBRATION_REPO` 指向 `calibration_for_vio` 的仓库根目录，并先停止相机服务。

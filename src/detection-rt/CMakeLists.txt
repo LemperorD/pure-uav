@@ -1,5 +1,5 @@
 # detection-rt：先探测 VIPLite，齐全则用 NPU，否则用 ONNX Runtime target。 产物：detection_rt
-# 静态库、detect_rt 命令行调试程序。 公共依赖：OpenCV 4 与仓库内按架构分目录的 OrbbecSDK。
+# 静态库、detect_rt 命令行调试程序。 公共依赖：OpenCV 4。
 find_package(OpenCV 4 QUIET)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
   set(_det_arch x86_64)
@@ -8,13 +8,8 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
 else()
   set(_det_arch "${CMAKE_SYSTEM_PROCESSOR}")
 endif()
-set(_det_orb_root "${CMAKE_SOURCE_DIR}/src/driver/orbbec")
-set(_det_orb_lib "${_det_orb_root}/lib/${_det_arch}")
-if(NOT OpenCV_FOUND
-   OR NOT EXISTS "${_det_orb_root}/include/libobsensor/ObSensor.hpp"
-   OR NOT EXISTS "${_det_orb_lib}/libOrbbecSDK.so"
-)
-  message(STATUS "detection-rt: 缺少 OpenCV / OrbbecSDK，跳过")
+if(NOT OpenCV_FOUND)
+  message(STATUS "detection-rt: 缺少 OpenCV，跳过")
   return()
 endif()
 
@@ -69,13 +64,11 @@ endif()
 
 message(STATUS "detection-rt: backend=${_det_backend}")
 
-# 后端无关源文件，再按后端追加推理实现。 detection_runtime 是 detect_rt 消费者使用的新运行时；npu_backend 提供
+# 后端无关源文件，再按后端追加推理实现。 detection_runtime 是 detect_rt 消费者使用的运行时；npu_backend 提供
 # npuBackendAvailable()/makeNpuBackend()（CPU 构建下走 #else 分支）， input_quantization
-# 是配套的量化纯函数。camera_source/detector 仅为遗留测试保留。
+# 是配套的量化纯函数。
 set(_det_sources
-    src/camera_source.cpp
     src/yolo_postprocess.cpp
-    src/detector.cpp
     src/target_bridge.cpp
     src/shm_color_frame.cpp
     src/detection_runtime.cpp
@@ -131,22 +124,24 @@ endif()
 target_link_libraries(
   detection_rt
   PUBLIC ${OpenCV_LIBS} pure_depth_range
-  PRIVATE OrbbecSDK pthread m yaml-cpp
+  PRIVATE pthread m yaml-cpp
 )
 
 add_executable(detect_rt src/detect_rt_main.cpp)
-# detect_rt 现在是 camera_server 彩色通道的只读消费者，不再打开 Orbbec 设备。
+# detect_rt 是 camera_server 彩色通道的只读消费者。
 target_link_libraries(detect_rt PRIVATE detection_rt pure_camera_ipc pure_camera_config)
 
 # 把 .so 目录写进可执行程序，运行时不必设置 LD_LIBRARY_PATH。
-set(_det_rpath "${_det_orb_lib}")
+set(_det_rpath "")
 if(_det_backend STREQUAL "CPU")
   get_filename_component(_det_ort_lib_dir "${ORT_LIBRARY}" DIRECTORY)
   list(APPEND _det_rpath "${_det_ort_lib_dir}")
 endif()
-set_target_properties(
-  detect_rt
-  PROPERTIES BUILD_RPATH "${_det_rpath}"
-             INSTALL_RPATH "${_det_rpath}"
-             INSTALL_RPATH_USE_LINK_PATH TRUE
-)
+if(_det_rpath)
+  set_target_properties(
+    detect_rt
+    PROPERTIES BUILD_RPATH "${_det_rpath}"
+               INSTALL_RPATH "${_det_rpath}"
+               INSTALL_RPATH_USE_LINK_PATH TRUE
+  )
+endif()
