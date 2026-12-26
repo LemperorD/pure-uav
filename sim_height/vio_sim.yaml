@@ -1,0 +1,17 @@
+# 仿真双目 VIO 配置（配合 sim_camera_server + RMUC2025 赛场停机坪静态初始化）
+vio:
+  use_depth_init: false
+  init_vel_zero: true
+  static_init: true
+  online_timeoffset: true
+  input:
+    shm_vio: /pure_uav_camera_vio
+    shm_vio_right: /pure_uav_camera_vio_right
+  pose:
+    max_age_ms: 250
+    quality_ok: 80
+    quality_degraded: 40
+    pos_sigma_ok_m: 0.20
+    vel_sigma_ok_mps: 0.35
+    pos_sigma_degraded_m: 0.60
+    vel_sigma_degraded_mps: 1.00

@@ -44,3 +44,10 @@ build*/
 # Local markdownlint configuration
 .markdownlint.json
 .markdownlint-cli2.jsonc
+
+# --- sim_height 仿真编译产物与运行日志 ---
+sim_height/gz_lidar_bridge
+sim_height/sim_camera_server
+sim_height/logs/
+sim_height/logs_rmuc/
+sim_height/logs_strike/

@@ -1,0 +1,311 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<sdf version="1.9">
+  <world name="rmuc2025_strike">
+    <physics type="ode">
+      <max_step_size>0.004</max_step_size>
+      <real_time_factor>1.0</real_time_factor>
+      <real_time_update_rate>250</real_time_update_rate>
+    </physics>
+
+    <plugin name="gz::sim::systems::Physics" filename="gz-sim-physics-system"/>
+    <plugin name="gz::sim::systems::UserCommands" filename="gz-sim-user-commands-system"/>
+    <plugin name="gz::sim::systems::SceneBroadcaster" filename="gz-sim-scene-broadcaster-system"/>
+    <plugin name="gz::sim::systems::Contact" filename="gz-sim-contact-system"/>
+    <plugin name="gz::sim::systems::Imu" filename="gz-sim-imu-system"/>
+    <plugin name="gz::sim::systems::AirPressure" filename="gz-sim-air-pressure-system"/>
+    <plugin name="gz::sim::systems::ApplyLinkWrench" filename="gz-sim-apply-link-wrench-system"/>
+    <plugin name="gz::sim::systems::NavSat" filename="gz-sim-navsat-system"/>
+    <plugin name="gz::sim::systems::Sensors" filename="gz-sim-sensors-system">
+      <render_engine>ogre2</render_engine>
+    </plugin>
+
+    <gui fullscreen="false">
+      <plugin filename="MinimalScene" name="3D View">
+        <gz-gui>
+          <title>3D View</title>
+          <property type="bool" key="showTitleBar">false</property>
+          <property type="string" key="state">docked</property>
+        </gz-gui>
+        <engine>ogre2</engine>
+        <scene>scene</scene>
+        <ambient_light>0.55 0.55 0.55</ambient_light>
+        <background_color>0.22 0.28 0.37</background_color>
+        <!-- Wide overview of NW Dock -> 3.45m Center Tower -> Red Outpost Armor Plate -->
+        <camera_pose>11.5 -3.0 12.0 0 0.58 1.57</camera_pose>
+        <camera_clip>
+          <near>0.2</near>
+          <far>5000</far>
+        </camera_clip>
+      </plugin>
+      <plugin filename="GzSceneManager" name="Scene Manager">
+        <gz-gui><property type="bool" key="showTitleBar">false</property></gz-gui>
+      </plugin>
+      <plugin filename="InteractiveViewControl" name="Interactive view control">
+        <gz-gui><property type="bool" key="showTitleBar">false</property></gz-gui>
+      </plugin>
+      <plugin filename="CameraTracking" name="Camera Tracking">
+        <gz-gui><property type="bool" key="showTitleBar">false</property></gz-gui>
+      </plugin>
+      <plugin name="World control" filename="WorldControl">
+        <gz-gui>
+          <title>World control</title>
+          <property type="bool" key="showTitleBar">0</property>
+          <property type="bool" key="resizable">0</property>
+          <property type="double" key="height">72</property>
+          <property type="double" key="width">121</property>
+          <property type="double" key="z">1</property>
+          <property type="string" key="state">floating</property>
+          <anchors target="3D View">
+            <line own="left" target="left"/>
+            <line own="bottom" target="bottom"/>
+          </anchors>
+        </gz-gui>
+        <play_pause>1</play_pause>
+        <step>1</step>
+        <start_paused>0</start_paused>
+      </plugin>
+      <plugin name="World stats" filename="WorldStats">
+        <gz-gui>
+          <title>World stats</title>
+          <property type="bool" key="showTitleBar">0</property>
+          <property type="bool" key="resizable">0</property>
+          <property type="double" key="height">110</property>
+          <property type="double" key="width">290</property>
+          <property type="double" key="z">1</property>
+          <property type="string" key="state">floating</property>
+          <anchors target="3D View">
+            <line own="right" target="right"/>
+            <line own="bottom" target="bottom"/>
+          </anchors>
+        </gz-gui>
+        <sim_time>1</sim_time>
+        <real_time>1</real_time>
+        <real_time_factor>1</real_time_factor>
+        <iterations>1</iterations>
+      </plugin>
+    </gui>
+
+    <gravity>0 0 -9.81</gravity>
+    <magnetic_field>6e-06 2.3e-05 -4.2e-05</magnetic_field>
+    <atmosphere type="adiabatic"/>
+
+    <scene>
+      <ambient>0.60 0.60 0.60 1</ambient>
+      <background>0.22 0.28 0.37</background>
+      <grid>false</grid>
+      <shadows>false</shadows>
+    </scene>
+
+    <light name="arena_light" type="directional">
+      <cast_shadows>false</cast_shadows>
+      <diffuse>0.95 0.95 0.95 1</diffuse>
+      <specular>0.15 0.15 0.15 1</specular>
+      <direction>-0.08 0.05 -0.995</direction>
+    </light>
+    <light name="arena_fill" type="directional">
+      <cast_shadows>false</cast_shadows>
+      <diffuse>0.42 0.44 0.48 1</diffuse>
+      <specular>0 0 0 1</specular>
+      <direction>0.5 -0.4 -0.6</direction>
+    </light>
+
+    <spherical_coordinates>
+      <surface_model>EARTH_WGS84</surface_model>
+      <world_frame_orientation>ENU</world_frame_orientation>
+      <latitude_deg>47.397971057728974</latitude_deg>
+      <longitude_deg>8.546163739800146</longitude_deg>
+      <elevation>0</elevation>
+    </spherical_coordinates>
+
+    <!-- Official RMUC2025 arena mesh (visual + full physical collision) -->
+    <include>
+      <uri>model://rmuc_2025</uri>
+    </include>
+
+    <!-- ================================================================== -->
+    <!-- Physical Red Outpost Armor Plate with Gazebo Contact Sensor        -->
+    <!-- Positioned at (21.0, 5.5), plate center Z = 1.35 m, facing NW dock -->
+    <!-- Approach vector: (2.0,13.3) -> (21.0,5.5), yaw_drone = -0.38954    -->
+    <!-- Outward plate normal faces (-0.9251, +0.3798): yaw = +2.75205 rad  -->
+    <!-- ================================================================== -->
+    <model name="red_outpost_armor">
+      <static>true</static>
+      <pose>21.0 5.5 0.20 0 0 2.75205</pose>
+
+      <!-- Dark structural pedestal resting on Z=0.20 m floor up to Z=1.10 m (recessed behind plate) -->
+      <link name="pedestal_link">
+        <pose>-0.06 0 0.45 0 0 0</pose>
+        <collision name="pedestal_collision">
+          <geometry><box><size>0.24 0.36 0.90</size></box></geometry>
+        </collision>
+        <visual name="pedestal_visual">
+          <geometry><box><size>0.24 0.36 0.90</size></box></geometry>
+          <material>
+            <ambient>0.18 0.19 0.22 1</ambient>
+            <diffuse>0.22 0.23 0.26 1</diffuse>
+          </material>
+        </visual>
+      </link>
+
+      <!-- Impact Armor Plate link: vertical compliant spring-mounted RMUC armor plate, center World Z=1.35 m -->
+      <link name="plate_link">
+        <pose>0.18 0 1.15 0 0 0</pose>
+
+        <!-- Physical collision volume of the armor plate (damped compliant mount like real RMUC impact sensor) -->
+        <collision name="plate_collision">
+          <geometry><box><size>0.08 0.62 0.48</size></box></geometry>
+          <surface>
+            <friction><ode><mu>0.05</mu><mu2>0.05</mu2></ode></friction>
+            <contact><ode><kp>5000.0</kp><kd>300.0</kd><max_vel>0.5</max_vel></ode></contact>
+            <bounce><restitution_coefficient>0.01</restitution_coefficient></bounce>
+          </surface>
+        </collision>
+
+        <!-- Dark outer armor bezel (0.64 x 0.50 m) -->
+        <visual name="plate_bezel">
+          <pose>-0.015 0 0 0 0 0</pose>
+          <geometry><box><size>0.05 0.64 0.50</size></box></geometry>
+          <material>
+            <ambient>0.08 0.08 0.10 1</ambient>
+            <diffuse>0.10 0.10 0.12 1</diffuse>
+          </material>
+        </visual>
+
+        <!-- Glowing solid red strike target face (0.52 x 0.40 m) recognized by yolo26n.onnx class 1 -->
+        <visual name="plate_red_face">
+          <pose>0.025 0 0 0 0 0</pose>
+          <geometry><box><size>0.025 0.52 0.40</size></box></geometry>
+          <material>
+            <ambient>0.95 0.06 0.06 1</ambient>
+            <diffuse>1.00 0.08 0.08 1</diffuse>
+            <emissive>0.85 0.04 0.04 1</emissive>
+            <specular>0.05 0.05 0.05 1</specular>
+          </material>
+        </visual>
+
+        <!-- Gazebo physical rigid-body contact sensor -->
+        <sensor name="armor_contact" type="contact">
+          <always_on>true</always_on>
+          <update_rate>250</update_rate>
+          <contact>
+            <collision>plate_collision</collision>
+          </contact>
+        </sensor>
+      </link>
+    </model>
+
+    <!-- ================================================================== -->
+    <!-- Visual-only high-contrast feature panels along diagonal corridor   -->
+    <!-- (ZERO collision -> pure RMUC2025 physics/lidar + rich stereo VIO)  -->
+    <!-- ================================================================== -->
+    <model name="vio_feature_panels">
+      <static>true</static>
+      <link name="panels">
+        <!-- Stadium truss / corridor visual-only stereo banners (+/-2.7m lateral, Z=0.4..5.8m) -->
+        <!-- Gives crisp 12-15 px disparity for 75 mm stereo VIO from dock up to Z=4.8m over tower -->
+        <visual name="diag_l1">
+          <pose>6.73 14.28 3.1 0 0 -0.3895</pose>
+          <geometry><box><size>4.2 0.02 5.4</size></box></geometry>
+          <material>
+            <ambient>1 1 1 1</ambient><diffuse>1 1 1 1</diffuse>
+            <pbr><metal><albedo_map>model://rm_features_tex/rm_features.png</albedo_map></metal></pbr>
+          </material>
+        </visual>
+        <visual name="diag_r1">
+          <pose>4.67 9.28 3.1 0 0 -0.3895</pose>
+          <geometry><box><size>4.2 0.02 5.4</size></box></geometry>
+          <material>
+            <ambient>1 1 1 1</ambient><diffuse>1 1 1 1</diffuse>
+            <pbr><metal><albedo_map>model://rm_features_tex/rm_features.png</albedo_map></metal></pbr>
+          </material>
+        </visual>
+
+        <visual name="diag_l2">
+          <pose>10.89 12.57 3.1 0 0 -0.3895</pose>
+          <geometry><box><size>4.2 0.02 5.4</size></box></geometry>
+          <material>
+            <ambient>1 1 1 1</ambient><diffuse>1 1 1 1</diffuse>
+            <pbr><metal><albedo_map>model://rm_features_tex/rm_features.png</albedo_map></metal></pbr>
+          </material>
+        </visual>
+        <visual name="diag_r2">
+          <pose>8.84 7.57 3.1 0 0 -0.3895</pose>
+          <geometry><box><size>4.2 0.02 5.4</size></box></geometry>
+          <material>
+            <ambient>1 1 1 1</ambient><diffuse>1 1 1 1</diffuse>
+            <pbr><metal><albedo_map>model://rm_features_tex/rm_features.png</albedo_map></metal></pbr>
+          </material>
+        </visual>
+
+        <visual name="diag_l3">
+          <pose>15.05 10.86 3.1 0 0 -0.3895</pose>
+          <geometry><box><size>4.2 0.02 5.4</size></box></geometry>
+          <material>
+            <ambient>1 1 1 1</ambient><diffuse>1 1 1 1</diffuse>
+            <pbr><metal><albedo_map>model://rm_features_tex/rm_features.png</albedo_map></metal></pbr>
+          </material>
+        </visual>
+        <visual name="diag_r3">
+          <pose>13.00 5.87 3.1 0 0 -0.3895</pose>
+          <geometry><box><size>4.2 0.02 5.4</size></box></geometry>
+          <material>
+            <ambient>1 1 1 1</ambient><diffuse>1 1 1 1</diffuse>
+            <pbr><metal><albedo_map>model://rm_features_tex/rm_features.png</albedo_map></metal></pbr>
+          </material>
+        </visual>
+
+        <visual name="diag_l4">
+          <pose>19.21 9.15 3.1 0 0 -0.3895</pose>
+          <geometry><box><size>4.2 0.02 5.4</size></box></geometry>
+          <material>
+            <ambient>1 1 1 1</ambient><diffuse>1 1 1 1</diffuse>
+            <pbr><metal><albedo_map>model://rm_features_tex/rm_features.png</albedo_map></metal></pbr>
+          </material>
+        </visual>
+        <visual name="diag_r4">
+          <pose>17.16 4.16 3.1 0 0 -0.3895</pose>
+          <geometry><box><size>4.2 0.02 5.4</size></box></geometry>
+          <material>
+            <ambient>1 1 1 1</ambient><diffuse>1 1 1 1</diffuse>
+            <pbr><metal><albedo_map>model://rm_features_tex/rm_features.png</albedo_map></metal></pbr>
+          </material>
+        </visual>
+
+        <!-- Far background wall behind Red Outpost (muted neutral-textured so red plate pops!) -->
+        <visual name="east_far_wall">
+          <pose>25.0 3.8 3.2 0 0 -0.3895</pose>
+          <geometry><box><size>0.02 8.0 6.0</size></box></geometry>
+          <material>
+            <ambient>0.75 0.75 0.75 1</ambient><diffuse>0.75 0.75 0.75 1</diffuse>
+            <pbr><metal><albedo_map>model://rm_features_tex/rm_features.png</albedo_map></metal></pbr>
+          </material>
+        </visual>
+
+        <!-- Visual floor decals on flat arena floor (Z=0.205, flush, zero collision) -->
+        <visual name="floor_diag_1">
+          <pose>8.2 10.5 0.208 0 0 -0.39</pose>
+          <geometry><box><size>4.5 3.2 0.004</size></box></geometry>
+          <material>
+            <ambient>1 1 1 1</ambient><diffuse>1 1 1 1</diffuse>
+            <pbr><metal><albedo_map>model://rm_features_tex/rm_features.png</albedo_map></metal></pbr>
+          </material>
+        </visual>
+        <visual name="floor_diag_2">
+          <pose>19.5 6.0 0.208 0 0 -0.39</pose>
+          <geometry><box><size>4.0 3.2 0.004</size></box></geometry>
+          <material>
+            <ambient>1 1 1 1</ambient><diffuse>1 1 1 1</diffuse>
+            <pbr><metal><albedo_map>model://rm_features_tex/rm_features.png</albedo_map></metal></pbr>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- Drone spawned on NW RMUC2025 Dock (2.0, 13.3, top Z=1.30m), facing diagonal (-22.32 deg) toward Tower & Red Outpost -->
+    <include>
+      <uri>model://x500_rm_full</uri>
+      <name>x500_0</name>
+      <pose>2.0 13.3 1.30 0 0 -0.38954</pose>
+    </include>
+  </world>
+</sdf>

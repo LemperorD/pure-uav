@@ -1,0 +1,217 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<sdf version="1.9">
+  <model name="x500_rm_full">
+    <include merge="true">
+      <uri>model://x500</uri>
+    </include>
+
+    <!-- ================================================================== -->
+    <!-- 1. Forward Stereo + Depth + Color camera rig (matches sim_640x360) -->
+    <!--    FRD T_imu_cam: x=+0.04130, y_left=-0.03750, y_right=+0.03750,   -->
+    <!--                   z=-0.08139 -> Gazebo FLU (+0.04130, +-0.03750, +0.08139) -->
+    <!-- ================================================================== -->
+    <link name="camera_rig_link">
+      <pose relative_to="base_link">0.04130 0.0 0.08139 0 0 0</pose>
+      <inertial>
+        <mass>0.03</mass>
+        <inertia>
+          <ixx>1e-5</ixx>
+          <iyy>1e-5</iyy>
+          <izz>1e-5</izz>
+        </inertia>
+      </inertial>
+      <visual name="camera_bar_visual">
+        <geometry><box><size>0.025 0.095 0.025</size></box></geometry>
+        <material>
+          <ambient>0.12 0.12 0.15 1</ambient>
+          <diffuse>0.12 0.12 0.15 1</diffuse>
+        </material>
+      </visual>
+
+      <!-- Left stereo camera (cam0): FLU y = +0.03750, HFOV = 1.274 rad -> fx = 432.496 -->
+      <sensor name="stereo_left" type="camera">
+        <pose>0 0.03750 0 0 0 0</pose>
+        <always_on>true</always_on>
+        <update_rate>30</update_rate>
+        <topic>/camera_left</topic>
+        <camera>
+          <horizontal_fov>1.274</horizontal_fov>
+          <image>
+            <width>640</width>
+            <height>360</height>
+            <format>R8G8B8</format>
+          </image>
+          <clip>
+            <near>0.10</near>
+            <far>40.0</far>
+          </clip>
+        </camera>
+      </sensor>
+
+      <!-- Right stereo camera (cam1): FLU y = -0.03750, baseline = 75 mm -->
+      <sensor name="stereo_right" type="camera">
+        <pose>0 -0.03750 0 0 0 0</pose>
+        <always_on>true</always_on>
+        <update_rate>30</update_rate>
+        <topic>/camera_right</topic>
+        <camera>
+          <horizontal_fov>1.274</horizontal_fov>
+          <image>
+            <width>640</width>
+            <height>360</height>
+            <format>R8G8B8</format>
+          </image>
+          <clip>
+            <near>0.10</near>
+            <far>40.0</far>
+          </clip>
+        </camera>
+      </sensor>
+
+      <!-- Depth camera aligned with left stereo (sim_camera_server /depth_camera) -->
+      <sensor name="depth_cam" type="depth_camera">
+        <pose>0 0.03750 0 0 0 0</pose>
+        <always_on>true</always_on>
+        <update_rate>15</update_rate>
+        <topic>/depth_camera</topic>
+        <camera>
+          <horizontal_fov>1.274</horizontal_fov>
+          <image>
+            <width>640</width>
+            <height>360</height>
+            <format>R_FLOAT32</format>
+          </image>
+          <clip>
+            <near>0.20</near>
+            <far>20.0</far>
+          </clip>
+        </camera>
+      </sensor>
+
+      <!-- Color camera (sim_camera_server /camera, HFOV = 1.204 rad -> fx = 465.741) -->
+      <sensor name="color_cam" type="camera">
+        <pose>0 0 0 0 0 0</pose>
+        <always_on>true</always_on>
+        <update_rate>15</update_rate>
+        <topic>/camera</topic>
+        <camera>
+          <horizontal_fov>1.204</horizontal_fov>
+          <image>
+            <width>640</width>
+            <height>360</height>
+            <format>R8G8B8</format>
+          </image>
+          <clip>
+            <near>0.10</near>
+            <far>40.0</far>
+          </clip>
+        </camera>
+      </sensor>
+    </link>
+
+    <joint name="camera_rig_joint" type="fixed">
+      <parent>base_link</parent>
+      <child>camera_rig_link</child>
+    </joint>
+
+    <!-- ================================================================== -->
+    <!-- 2. Downward 1D laser rangefinder (50 Hz, clear of fuselage/skids)  -->
+    <!-- ================================================================== -->
+    <link name="lidar_down_link">
+      <pose relative_to="base_link">0 0 -0.03 0 1.57079632679 0</pose>
+      <inertial>
+        <mass>0.015</mass>
+        <inertia>
+          <ixx>1e-5</ixx>
+          <iyy>1e-5</iyy>
+          <izz>1e-5</izz>
+        </inertia>
+      </inertial>
+      <visual name="lidar_down_visual">
+        <geometry>
+          <cylinder>
+            <radius>0.014</radius>
+            <length>0.02</length>
+          </cylinder>
+        </geometry>
+        <pose>0 0 0 0 1.57079632679 0</pose>
+        <material>
+          <ambient>0.1 0.85 0.25 1</ambient>
+          <diffuse>0.1 0.85 0.25 1</diffuse>
+        </material>
+      </visual>
+      <sensor name="lidar_down" type="gpu_lidar">
+        <always_on>true</always_on>
+        <update_rate>50</update_rate>
+        <visualize>true</visualize>
+        <lidar>
+          <scan>
+            <horizontal>
+              <samples>3</samples>
+              <resolution>1</resolution>
+              <min_angle>-0.01</min_angle>
+              <max_angle>0.01</max_angle>
+            </horizontal>
+            <vertical>
+              <samples>1</samples>
+              <resolution>1</resolution>
+              <min_angle>0</min_angle>
+              <max_angle>0</max_angle>
+            </vertical>
+          </scan>
+          <range>
+            <min>0.05</min>
+            <max>15.0</max>
+            <resolution>0.005</resolution>
+          </range>
+          <noise>
+            <type>gaussian</type>
+            <mean>0.0</mean>
+            <stddev>0.008</stddev>
+          </noise>
+        </lidar>
+      </sensor>
+    </link>
+
+    <joint name="lidar_down_joint" type="fixed">
+      <parent>base_link</parent>
+      <child>lidar_down_link</child>
+    </joint>
+
+    <!-- ================================================================== -->
+    <!-- 3. Symmetric TPU Nose Strike Bumper (forward of front rotor tips)  -->
+    <!--    Protects rotors & channels contact force cleanly through CG     -->
+    <!-- ================================================================== -->
+    <link name="strike_bumper_link">
+      <pose relative_to="base_link">0.34 0.0 -0.04 0 0 0</pose>
+      <inertial>
+        <mass>0.025</mass>
+        <inertia>
+          <ixx>1e-5</ixx>
+          <iyy>1e-5</iyy>
+          <izz>1e-5</izz>
+        </inertia>
+      </inertial>
+      <collision name="bumper_collision">
+        <geometry><box><size>0.03 0.20 0.04</size></box></geometry>
+        <surface>
+          <friction><ode><mu>0.05</mu><mu2>0.05</mu2></ode></friction>
+          <contact><ode><kp>4000.0</kp><kd>250.0</kd><max_vel>0.4</max_vel></ode></contact>
+          <bounce><restitution_coefficient>0.01</restitution_coefficient></bounce>
+        </surface>
+      </collision>
+      <visual name="bumper_visual">
+        <geometry><box><size>0.03 0.20 0.04</size></box></geometry>
+        <material>
+          <ambient>0.15 0.16 0.18 1</ambient>
+          <diffuse>0.22 0.24 0.28 1</diffuse>
+        </material>
+      </visual>
+    </link>
+
+    <joint name="strike_bumper_joint" type="fixed">
+      <parent>base_link</parent>
+      <child>strike_bumper_link</child>
+    </joint>
+  </model>
+</sdf>
