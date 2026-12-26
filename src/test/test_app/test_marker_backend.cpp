@@ -65,14 +65,14 @@ RuntimeConfig defaultRuntimeConfig() {
 cv::Mat renderKalibrAprilGridFrame(double dist_m, int center_u, int center_v, bool occlude_left_half) {
     auto dict = cv::aruco::getPredefinedDictionary(cv::aruco::DICT_APRILTAG_36h11);
     const int cols = 6, rows = 6;
-    // 2000 px/m => tag=8.8cm -> 176 px, gap=2.64cm -> 53 px
-    const int tag_px = 176, gap_px = 53, pitch_px = tag_px + gap_px, margin = 120;
+    // 2000 px/m => tag=8.8cm -> 176 px (Kalibr tag36h11 是 10x10 格、2 格黑边), gap=2.64cm -> 53 px
+    const int tag_px = 180, gap_px = 54, pitch_px = tag_px + gap_px, margin = 120;
     const int bw = cols * tag_px + (cols - 1) * gap_px + 2 * margin;
     cv::Mat hi(bw, bw, CV_8UC1, cv::Scalar(235));
     for (int r = 0; r < rows; ++r) {
         for (int c = 0; c < cols; ++c) {
             cv::Mat m, m180;
-            cv::aruco::drawMarker(dict, r * cols + c, tag_px, m, 1);
+            cv::aruco::drawMarker(dict, r * cols + c, tag_px, m, 2);
             cv::rotate(m, m180, cv::ROTATE_180);
             m180.copyTo(hi(cv::Rect(margin + c * pitch_px, margin + (rows - 1 - r) * pitch_px, tag_px, tag_px)));
         }
@@ -84,7 +84,7 @@ cv::Mat renderKalibrAprilGridFrame(double dist_m, int center_u, int center_v, bo
     }
 
     const RangeCameraModel cam = ar0234Model();
-    const double board_render_m = bw / 2000.0;
+    const double board_render_m = static_cast<double>(bw) * (0.088 / static_cast<double>(tag_px));
     const int proj_w = static_cast<int>(std::round(cam.fx * board_render_m / dist_m));
     cv::Mat gray(cam.height, cam.width, CV_8UC1, cv::Scalar(160));
     cv::Mat scaled;

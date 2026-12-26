@@ -223,8 +223,10 @@ class MarkerBackend final : public InferenceBackend {
             }
             dict_ = cv::aruco::getPredefinedDictionary(cv::aruco::DICT_APRILTAG_36h11);
             params_ = cv::aruco::DetectorParameters::create();
-            // Kalibr AprilGrid 四角带黑色连接方格，必须使用 CORNER_REFINE_APRILTAG 才能稳定检出。
+            // Kalibr AprilGrid 四角带黑色连接方格且每个 tag36h11 外框是 2 格黑边（10x10 格，非 OpenCV 默认 1 格），
+            // 必须同时设 markerBorderBits=2 与 CORNER_REFINE_APRILTAG 才能稳定检出。
             // 降采样倍率（默认 2.0）只作用于粗找四边形阶段，大幅降低 ARM 耗时并避免抢占 camera_server。
+            params_->markerBorderBits = 2;
             params_->cornerRefinementMethod = cv::aruco::CORNER_REFINE_APRILTAG;
             params_->aprilTagQuadDecimate = std::clamp(options_.aprilgrid_decimate, 1.0F, 4.0F);
             params_->aprilTagQuadSigma = 0.0F;
