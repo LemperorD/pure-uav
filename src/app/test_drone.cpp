@@ -1303,8 +1303,8 @@ bool offboardHover(TestContext& ctx, OffboardStreamer& streamer) {
 
         Battery battery;
         ctx.comm.getBattery(battery);
-        if (battery.remaining >= 0 && battery.remaining < kBatteryAlarmPercent) {
-            ctx.log.error(Phase::kHover, "电量过低: remaining=" + std::to_string(static_cast<int>(battery.remaining)) + "%");
+        if (!ctx.ignore_battery && battery.remaining >= 0 && battery.remaining < kBatteryAlarmPercent) {
+            ctx.log.error(Phase::kHover, "电量过低: remaining=" + std::to_string(static_cast<int>(battery.remaining)) + "% voltage=" + fixed(battery.voltage) + "V");
             return false;
         }
 
@@ -1415,8 +1415,8 @@ bool offboardHoverNoPos(TestContext& ctx, OffboardStreamer& streamer) {
 
         Battery battery;
         ctx.comm.getBattery(battery);
-        if (battery.remaining >= 0 && battery.remaining < kBatteryAlarmPercent) {
-            ctx.log.error(Phase::kHover, "电量过低: remaining=" + std::to_string(static_cast<int>(battery.remaining)) + "%");
+        if (!ctx.ignore_battery && battery.remaining >= 0 && battery.remaining < kBatteryAlarmPercent) {
+            ctx.log.error(Phase::kHover, "电量过低: remaining=" + std::to_string(static_cast<int>(battery.remaining)) + "% voltage=" + fixed(battery.voltage) + "V");
             return false;
         }
 
@@ -1530,8 +1530,8 @@ bool offboardHoldPosition(TestContext& ctx, OffboardStreamer& streamer) {
 
         Battery battery;
         ctx.comm.getBattery(battery);
-        if (battery.remaining >= 0 && battery.remaining < kBatteryAlarmPercent) {
-            ctx.log.error(Phase::kHover, "电量过低: remaining=" + std::to_string(static_cast<int>(battery.remaining)) + "%");
+        if (!ctx.ignore_battery && battery.remaining >= 0 && battery.remaining < kBatteryAlarmPercent) {
+            ctx.log.error(Phase::kHover, "电量过低: remaining=" + std::to_string(static_cast<int>(battery.remaining)) + "% voltage=" + fixed(battery.voltage) + "V");
             return false;
         }
 
