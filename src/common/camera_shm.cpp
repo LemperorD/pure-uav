@@ -439,6 +439,60 @@ bool ShmChannelReader::readNext(FrameMeta& meta, std::vector<uint8_t>& payload, 
     return false;
 }
 
+bool ShmChannelReader::readBySeq(uint64_t target_seq, FrameMeta& meta, std::vector<uint8_t>& payload, uint64_t& session, uint64_t& generation) noexcept {
+    if (header_ == nullptr || target_seq == 0) {
+        return false;
+    }
+    session = header_->session.load(std::memory_order_acquire);
+    generation = header_->generation.load(std::memory_order_acquire);
+
+    int matched_slot = -1;
+    for (int index = 0; index < slot_count_; ++index) {
+        const auto* candidate = slot(index);
+        const uint64_t before = candidate->seq_lock.load(std::memory_order_acquire);
+        if ((before & 1U) != 0U) {
+            continue;
+        }
+        const uint64_t seq = candidate->meta.seq;
+        if (candidate->seq_lock.load(std::memory_order_acquire) != before) {
+            continue;
+        }
+        if (seq == target_seq) {
+            matched_slot = index;
+            break;
+        }
+    }
+    if (matched_slot < 0) {
+        return false;
+    }
+
+    const auto* chosen = slot(matched_slot);
+    for (int attempt = 0; attempt < kMaxReadAttempts; ++attempt) {
+        const uint64_t before = chosen->seq_lock.load(std::memory_order_acquire);
+        if ((before & 1U) != 0U) {
+            continue;
+        }
+        const FrameMeta candidate = chosen->meta;
+        const uint64_t total = static_cast<uint64_t>(candidate.gray_bytes) + candidate.right_bytes + candidate.imu_bytes + candidate.depth_bytes + candidate.color_bytes;
+        if (candidate.seq != target_seq || total == 0 || total > header_->slot_payload_bytes) {
+            return false;
+        }
+        const auto* source = reinterpret_cast<const uint8_t*>(chosen) + kSlotHeaderBytes;
+        try {
+            payload.resize(static_cast<size_t>(total));
+        } catch (...) {
+            return false;
+        }
+        std::memcpy(payload.data(), source, static_cast<size_t>(total));
+        if (chosen->seq_lock.load(std::memory_order_acquire) != before) {
+            continue;
+        }
+        meta = candidate;
+        return true;
+    }
+    return false;
+}
+
 const StreamMeta& ShmChannelReader::streamMeta() const noexcept {
     static const StreamMeta empty{};
     return header_ != nullptr ? header_->stream : empty;

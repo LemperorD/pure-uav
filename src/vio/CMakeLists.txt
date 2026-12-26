@@ -118,7 +118,7 @@ file(GLOB_RECURSE OPENVINS_SOURCES ${OPENVINS_DIR}/ov_core/src/*.cpp
 list(LENGTH OPENVINS_SOURCES OPENVINS_SOURCE_COUNT)
 
 # 相机与检测共用的投影/测距库，不链接 OpenVINS、IMU 或通信模块。
-add_library(pure_depth_range STATIC src/depth_range.cpp)
+add_library(pure_depth_range STATIC src/depth_range.cpp src/stereo_roi_range.cpp)
 target_compile_options(pure_depth_range PRIVATE ${PURE_VIO_PERF_FLAGS})
 target_include_directories(
   pure_depth_range PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -127,6 +127,10 @@ target_link_libraries(pure_depth_range PUBLIC ${OpenCV_LIBS})
 add_executable(test_depth_range tests/test_depth_range.cpp)
 target_link_libraries(test_depth_range PRIVATE pure_depth_range)
 add_test(NAME depth_range COMMAND test_depth_range)
+
+add_executable(test_stereo_roi_range tests/test_stereo_roi_range.cpp)
+target_link_libraries(test_stereo_roi_range PRIVATE pure_depth_range)
+add_test(NAME stereo_roi_range COMMAND test_stereo_roi_range)
 
 add_library(openvins_core STATIC ${OPENVINS_SOURCES})
 set_target_properties(

@@ -14,7 +14,7 @@ class CameraServerProcess {
     CameraServerProcess(const CameraServerProcess&) = delete;
     CameraServerProcess& operator=(const CameraServerProcess&) = delete;
 
-    bool start(const std::string& config, const std::string& channel, int timeout_ms, const std::atomic<bool>& interrupted, std::string& error);
+    bool start(const std::string& config, const std::string& channel, int timeout_ms, const std::atomic<bool>& interrupted, std::string& error, int color_max_hz = -1);
     void stop() noexcept;
 
   private:

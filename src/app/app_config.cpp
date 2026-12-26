@@ -104,6 +104,7 @@ bool loadAppConfig(const std::string& app_name, const ConfigOverrides& overrides
         c.camera.fps = capture.fps;
         c.camera.use_depth = capture.use_depth;
         c.camera.timeout_ms = capture.ready_timeout_ms;
+        c.camera_color_max_hz = capture.color_max_hz;
         c.color = capture.color;
         const auto vio_top = YAML::LoadFile(c.vio_path);
         keys(vio_top, {"vio"}, "root");
@@ -117,6 +118,9 @@ bool loadAppConfig(const std::string& app_name, const ConfigOverrides& overrides
         c.vio.use_depth_init = c.camera.use_depth && c.vio.use_depth_init;
         read(vio, "init_vel_zero", c.vio.init_vel_zero);
         read(vio, "static_init", c.vio.static_init);
+        if (overrides.static_init.has_value()) {
+            c.vio.static_init = *overrides.static_init;
+        }
         read(vio, "online_timeoffset", c.vio.estimate_camera_timeoffset);
         // IMU 焊在 AR0234 相机板上，IMU 系到机体系的安装旋转可显式给出（度，ZYX 顺序）。
         if (vio["imu_to_body_rpy"]) {
@@ -168,6 +172,8 @@ bool loadAppConfig(const std::string& app_name, const ConfigOverrides& overrides
         c.camera.config_dir = c.vio.config_dir;
         c.camera.estimator_config = c.vio.estimator_config;
         require(loadCommConfig(c.driver_path, c.comm), "Failed to load driver configuration: " + c.driver_path);
+        if (!overrides.serial_device.empty()) c.comm.device = overrides.serial_device;
+        if (overrides.baudrate > 0) c.comm.baudrate = overrides.baudrate;
         require(!c.comm.device.empty(), "communicate.file must not be empty");
         require(c.comm.baudrate == 57600 || c.comm.baudrate == 115200 || c.comm.baudrate == 230400 || c.comm.baudrate == 460800 || c.comm.baudrate == 921600 || c.comm.baudrate == 1500000, "Unsupported communicate.baudrate");
         range(c.comm.heartbeat_timeout_ms, 100, 30000, "heartbeat_timeout_ms");

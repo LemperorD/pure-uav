@@ -29,6 +29,13 @@ struct PreflightInput {
     Battery battery;
     bool system_time_seen = false;
     std::int64_t system_time_age_ms = -1;
+    // 真机兼容开关（默认全为 false，保持既有严格预检与单测语义不变）。
+    bool ignore_battery = false;
+    bool skip_system_time = false;
+    bool require_ekf_pos = false;
+    bool estimator_seen = false;
+    std::int64_t estimator_age_ms = -1;
+    std::uint16_t estimator_flags = 0;
 };
 
 struct PreflightResult {

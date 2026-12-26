@@ -19,7 +19,8 @@ int poseMaxAgeMs(double age_s) {
 }
 }  // namespace
 
-MavlinkMissionPort::MavlinkMissionPort(Communicator& comm, double pose_max_age_s, int heartbeat_max_age_ms, PreflightConfig preflight) : comm_(comm), pose_max_age_ms_(poseMaxAgeMs(pose_max_age_s)), heartbeat_max_age_ms_(heartbeat_max_age_ms), preflight_(preflight) {
+MavlinkMissionPort::MavlinkMissionPort(Communicator& comm, double pose_max_age_s, int heartbeat_max_age_ms, PreflightConfig preflight, MissionPortOptions options)
+    : comm_(comm), pose_max_age_ms_(poseMaxAgeMs(pose_max_age_s)), heartbeat_max_age_ms_(heartbeat_max_age_ms), preflight_(preflight), options_(options) {
 }
 
 mission::FlightFeedback MavlinkMissionPort::feedback(double now_s) {
@@ -77,6 +78,8 @@ mission::FlightFeedback MavlinkMissionPort::feedback(double now_s) {
 
     SystemTime system_time;
     const bool system_time_ok = comm_.getSystemTime(system_time, preflight_.config().system_time_max_age_ms);
+    EstimatorStatus estimator;
+    const bool estimator_ok = comm_.getEstimatorStatus(estimator, 1000);
     Battery battery;
     const bool battery_seen = comm_.getCountBattery() > 0 && comm_.getBattery(battery);
 
@@ -99,6 +102,12 @@ mission::FlightFeedback MavlinkMissionPort::feedback(double now_s) {
     preflight_input.battery = battery;
     preflight_input.system_time_seen = system_time_ok;
     preflight_input.system_time_age_ms = comm_.systemTimeAgeMs();
+    preflight_input.ignore_battery = options_.ignore_battery;
+    preflight_input.skip_system_time = options_.skip_system_time;
+    preflight_input.require_ekf_pos = options_.require_ekf_pos;
+    preflight_input.estimator_seen = estimator_ok;
+    preflight_input.estimator_age_ms = comm_.estimatorStatusAgeMs();
+    preflight_input.estimator_flags = estimator.flags;
 
     const PreflightResult preflight = preflight_.evaluate(preflight_input);
     input.preflight_ready = preflight.ok;

@@ -1,103 +1,96 @@
 # =============================================================================
-#  test_guidance.yaml —— 制导撞板专项测试（单次撞击）
+#  test_guidance.yaml —— 真机 AR0234 双目 VIO + 装甲板安全靠近测试（不撞板）
 #
-#  流程：
-#    起飞（takeoff_height_m）
-#      → 前飞到接近点（search_north/east，板前 2.5 m、板心高度）
-#      → YOLO 确认装甲板 → 对正 → 制导压入
-#      → 撞一次（multi_hit_count=1 / multi_hit_window_s=0 / press_duration_s=0）
-#      → 回起飞点 → 降落
+#  实飞流程：
+#    1. 地面静止等待 AR0234 VIO 初始化并向 PX4 发 ODOMETRY，等待 PX4 EKF 收敛；
+#    2. 预检通过 → 切 OFFBOARD → 解锁 → 垂直起飞到 takeoff_height_m（默认 1.0 m）；
+#    3. 在起飞点上方原地搜索/偏航对准装甲板（不依赖预填场地坐标）；
+#    4. YOLO 连续确认装甲板 → 按标定内参 + visual_plate_width_m 估算距离；
+#    5. 沿视线缓慢靠近到板前 approach_standoff_m（默认 1.20 m）安全悬停 approach_hover_s（5 s）；
+#       - 若距离过近（< standoff - 0.10 m）会主动缓慢后退；
+#       - 目标丢失立即原地定点悬停，超时退回搜索；
+#       - 全程受水平最大活动半径（approach_max_travel_m）与高度包线保护；
+#    6. 安全悬停达标（或超时 / 收到 SIGUSR1）→ 自动返航回起飞点上方 → 降落上锁。
 #
-#  坐标全部相对起飞点（NED：x=北 y=东 z=下）。
-#  默认场地 rm_field_rough 红方前哨站 plate_2：
-#    板面中心世界 (2.958178, 3.643151, 1.480437)，外法向 (-0.410342, -0.911932, 0)
-#    起飞点世界 (-1.100, -1.100, 1.660)
-#  这几个数与 config/mission_sim.yaml 一致（该配置在本场地打出过 45~57 mm 的接触中心误差）。
+#  【上飞前必须核对的 6 项场地/装甲板参数】已标出 ★：
 # =============================================================================
 mission:
-  # ---- 起飞 ----
-  takeoff_height_m: 2.00
+  # ---- ★ 1. 起飞高度（相对平地起飞点，必须为正数，单位 m）----
+  takeoff_height_m: 0.50
   position_tolerance_m: 0.20
   settled_speed_mps: 0.20
   settle_time_s: 0.50
 
-  # ---- 视觉 / 目标门限 ----
-  pose_max_age_s: 2.00
-  target_max_age_s: 0.35
-  target_max_range_m: 5.0
-  target_lost_timeout_s: 2.00
-  min_target_confidence: 0.20
+  # ---- 导航与模式：真机使用 VIO + 方案 B+A（双目 ROI 视差为主 + 框宽校验兜底）----
+  navigation_px4_fallback: false     # 真机必须 false：等待 VIO 与 PX4 EKF 融合收敛
+  target_mode: visual                # 纯视觉 YOLO 发现装甲板
+  engage_mode: safe_approach         # 只靠近到板前安全距离悬停，绝不撞板
+  allow_bbox_range: true             # 双目视差为主；临时失配时用框宽兜底，两者严重不一致时拒帧保护
+
+  # ---- ★ 2. 装甲板物理宽度与检测类别 ----
+  # 小装甲板填 0.135 m，大装甲板填 0.230 m（建议先 --no-send 拿真板在 2.0 m 处核对 [VISION] r_est）
+  visual_plate_width_m: 0.135
+  # 0=蓝装甲板，1=红装甲板，-1=不限颜色（注意同步核对 config/detector-rt.yaml 的 target_class！）
   target_class: 1
+  min_target_confidence: 0.35
+
+  # ---- ★ 3. 安全靠近距离、速度与悬停时长 ----
+  approach_standoff_m: 1.20          # 停在装甲板前的安全距离 (m)，程序硬下限 0.50 m
+  approach_hover_s: 5.0              # 在安全距离前稳停多久后返航降落 (s)
+  approach_speed_mps: 0.20           # 向前靠近的最大速度 (m/s)
+  approach_backoff_speed_mps: 0.20   # 过近时主动后退的最大速度 (m/s)
+  approach_tolerance_m: 0.20         # 距离在 standoff ± tolerance 内计入稳定悬停
+
+  # ---- ★ 4. 安全电子围栏（相对起飞点）----
+  approach_max_travel_m: 4.0         # 最大水平活动半径 (m)，按你的测试场地净空修改
+  approach_min_height_m: 0.40        # 最低允许高度 (m)，防擦地
+  approach_max_height_m: 2.00        # 最高允许高度 (m)，室内请低于天花板至少 0.8 m
+  approach_track_altitude: true      # true=缓慢对齐板高（限在上面区间内）；false=严格保持 takeoff_height_m
+
+  # ---- ★ 5. 目标门限与相机中心（对齐 AR0234 cam0 960x600 主点 cx=475.63）----
+  pose_max_age_s: 0.50
+  target_max_age_s: 0.40
+  target_max_range_m: 5.0            # 只接受 5 m 内的装甲板，过滤远处误检
+  target_lost_timeout_s: 2.50        # 靠近中丢目标：原地悬停 2.5 s 后退回搜索
   target_confirm_frames: 3
-  target_confirm_window_s: 0.70
-  navigation_px4_fallback: true
-  target_mode: visual
-  # standoff：检测→对正→沿板法向压入。low_visual 在 6 m 外会吃全帧误检，这里不用。
-  engage_mode: standoff
+  target_confirm_window_s: 0.80
 
-  # ---- 接近点：板前 2.5 m、板心高度 ----
-  search_north_m: 2.463321
-  search_east_m: 3.032323
-  search_altitude_m: -0.180000
-
-  # ---- 撞点：plate_2 板心 ----
-  strike_north_m: 4.743151
-  strike_east_m: 4.058178
-  strike_altitude_m: -0.180000
-  strike_speed_mps: 0.30
-  strike_press_boost: 0.05
-  strike_normal_north_m: 0.911932
-  strike_normal_east_m: 0.410342
+  # ---- 搜索点：默认 (0,0,0) = 起飞点正上方，无需预填场地坐标 ----
+  # 若希望起飞后先平飞到某个起始点再找板，可改为相对起飞点的 NED 偏移（x=北, y=东）
+  search_north_m: 0.0
+  search_east_m: 0.0
+  search_altitude_m: 0.0
+  strike_north_m: 0.0
+  strike_east_m: 0.0
+  strike_altitude_m: 0.0
+  strike_normal_north_m: 0.0
+  strike_normal_east_m: 0.0
   strike_normal_down_m: 0.0
-  strike_standoff_m: 0.80
+  strike_standoff_m: 1.20
 
-  # ---- 只撞一次 ----
-  multi_hit_count: 1
-  multi_hit_window_s: 0.0
-  press_duration_s: 0.0
-  press_depth_m: 0.02
-  press_forward_speed_mps: 0.12
-  press_exit_backoff_m: 1.50
-  press_exit_climb_m: 0.55
-  impact_hold_s: 0.30
-  retreat_distance_m: 1.00
-  retreat_speed_mps: 0.80
-
-  # ---- 相机安装偏置（0.30 m 过渡机）----
-  camera_height_above_body_m: 0.1188
-  camera_forward_offset_m: 0.06195
-  camera_lateral_offset_m: 0.0
-
-  # ---- ROI：已知板位姿投影，detect_rt 只在这个窗口里跑 ----
-  roi_size_px: 200.0
+  # 关闭先验 ROI，让 detect_rt 跑整帧 960x600 YOLO 检测
+  roi_size_px: 0.0
   roi_max_range_m: 6.0
 
-  strike_align_u_offset_px: 0.0
-  strike_vertical_gain_m_per_px: 0.000140
-  strike_altitude_trim_limit_m: 0.012
-  strike_lateral_gain_m_per_px: 0.000800
-  strike_lateral_bias_m: 0.0
-  strike_lateral_trim_limit_m: 0.08
-
-  # ---- 搜索 yaw ----
-  search_yaw_rate_rps: 0.25
-  search_yaw_gain_rps_per_px: 0.0012
-  search_yaw_deadband_px: 40.0
-  search_yaw_center_u_px: 320.0
-  search_yaw_sweep_rad: 0.90
+  # ---- ★ 6. 搜索原地偏航扫描（默认起飞前机头大致朝向装甲板，小幅左右扫 ±34°）----
+  search_yaw_center_u_px: 475.63     # AR0234 960x600 左目主点 cx
+  search_yaw_deadband_px: 60.0       # 像素偏离中心 <=60 px（约 ±11°）即允许锁定进入靠近
+  search_yaw_rate_rps: 0.15          # 搜索慢速转向 (rad/s ≈ 8.6°/s)
+  search_yaw_gain_rps_per_px: 0.0010
+  search_yaw_sweep_rad: 0.60         # 未看到板时左右来回扫 ±0.60 rad（约 ±34°）
   search_yaw_candidate_hold_s: 0.50
-  search_yaw_candidate_rate_rps: 0.12
+  search_yaw_candidate_rate_rps: 0.10
 
-  # ---- 超时 ----
-  preflight_timeout_s: 10.0
+  # ---- 超时与 Offboard 预热 ----
+  preflight_timeout_s: 30.0          # 给 PX4 EKF 融合 VIO 留足时间
   setup_timeout_s: 10.0
-  takeoff_timeout_s: 25.0
-  cruise_timeout_s: 25.0
+  takeoff_timeout_s: 20.0
+  cruise_timeout_s: 20.0
   search_timeout_s: 30.0
-  strike_timeout_s: 30.0
-  return_timeout_s: 40.0
-  landing_timeout_s: 45.0
-  mission_timeout_s: 150.0
+  strike_timeout_s: 30.0             # 靠近+悬停总限时，超时自动安全返航
+  return_timeout_s: 30.0
+  landing_timeout_s: 35.0
+  mission_timeout_s: 120.0
 
   request_retry_s: 1.0
   prestream_s: 1.5

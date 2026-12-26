@@ -94,6 +94,14 @@ bool loadRuntimeConfig(const std::string& path, RuntimeConfig& out, std::string&
                                                            {"press_exit_timeout_s", &m.press_exit_timeout_s},
                                                            {"press_exit_climb_hold_s", &m.press_exit_climb_hold_s},
                                                            {"press_exit_climb_speed_mps", &m.press_exit_climb_speed_mps},
+                                                           {"approach_standoff_m", &m.approach_standoff_m},
+                                                           {"approach_hover_s", &m.approach_hover_s},
+                                                           {"approach_speed_mps", &m.approach_speed_mps},
+                                                           {"approach_backoff_speed_mps", &m.approach_backoff_speed_mps},
+                                                           {"approach_tolerance_m", &m.approach_tolerance_m},
+                                                           {"approach_max_travel_m", &m.approach_max_travel_m},
+                                                           {"approach_min_height_m", &m.approach_min_height_m},
+                                                           {"approach_max_height_m", &m.approach_max_height_m},
                                                            {"max_setpoint_gap_s", &config.max_setpoint_gap_s}};
         for (const auto& entry : root["mission"]) {
             const auto key = entry.first.as<std::string>();
@@ -126,8 +134,10 @@ bool loadRuntimeConfig(const std::string& path, RuntimeConfig& out, std::string&
                     m.engage_mode = EngageMode::kStandoff;
                 } else if (mode == "low_visual") {
                     m.engage_mode = EngageMode::kLowVisual;
+                } else if (mode == "safe_approach") {
+                    m.engage_mode = EngageMode::kSafeApproach;
                 } else {
-                    throw std::invalid_argument("engage_mode must be standoff or low_visual");
+                    throw std::invalid_argument("engage_mode must be standoff, low_visual or safe_approach");
                 }
                 known = true;
             }
@@ -239,6 +249,14 @@ bool loadRuntimeConfig(const std::string& path, RuntimeConfig& out, std::string&
             }
             if (key == "navigation_px4_fallback") {
                 m.navigation_px4_fallback = entry.second.as<bool>();
+                known = true;
+            }
+            if (key == "allow_bbox_range") {
+                m.allow_bbox_range = entry.second.as<bool>();
+                known = true;
+            }
+            if (key == "approach_track_altitude") {
+                m.approach_track_altitude = entry.second.as<bool>();
                 known = true;
             }
             if (!known) {

@@ -260,7 +260,7 @@ int runImage(const std::string& image_path, const RuntimeConfig& cfg, bool json,
     return 0;
 }
 
-int runCamera(const RuntimeConfig& cfg, const std::string& shm_name, int shm_timeout_ms, long frames, bool json, const std::string& dump_dir, const std::string& stream_dir, double stream_fps, int mission_target_fd, int mission_roi_fd) {
+int runCamera(const RuntimeConfig& cfg, const std::string& shm_name, const std::string& vio_shm_name, const std::string& stereo_calib_path, int shm_timeout_ms, long frames, bool json, const std::string& dump_dir, const std::string& stream_dir, double stream_fps, int mission_target_fd, int mission_roi_fd) {
     ShmChannelReader reader;
     std::string error;
     if (!reader.open(shm_name, pure_uav::camera::ChannelType::color, shm_timeout_ms, &error)) {
@@ -272,9 +272,35 @@ int runCamera(const RuntimeConfig& cfg, const std::string& shm_name, int shm_tim
 
     const auto calibration = pure_uav::camera::rangeCalibration(stream);
     std::fprintf(stderr, "[detect_rt] depth_range=%s (native depth -> raw color)\n", calibration.valid() ? "enabled" : "unavailable: incomplete calibration");
-    DetectionRuntime runtime(cfg, std::make_unique<RuntimeBackend>(), calibration);
+
+    pure_uav::StereoCalibration stereo_calib;
+    ShmChannelReader vio_reader;
+    if (!calibration.valid() && !stereo_calib_path.empty()) {
+        std::string stereo_err;
+        if (pure_uav::loadStereoCalibration(stereo_calib_path, static_cast<int>(stream.width), static_cast<int>(stream.height), stereo_calib, &stereo_err)) {
+            if (!vio_shm_name.empty() && vio_reader.open(vio_shm_name, pure_uav::camera::ChannelType::vio, std::min(shm_timeout_ms, 2000), &stereo_err)) {
+                const auto& vio_stream = vio_reader.streamMeta();
+                if (vio_stream.has_stereo == 1U && vio_stream.width == stream.width && vio_stream.height == stream.height) {
+                    std::fprintf(stderr, "[detect_rt] stereo_roi_range=enabled (vio_shm=%s baseline=%.2fmm)\n",
+                                 vio_shm_name.c_str(), stereo_calib.baselineMeters() * 1000.0);
+                } else {
+                    std::fprintf(stderr, "[detect_rt] stereo_roi_range=disabled (vio_shm 无双目流或分辨率不匹配)\n");
+                    vio_reader.close();
+                    stereo_calib = {};
+                }
+            } else {
+                std::fprintf(stderr, "[detect_rt] stereo_roi_range=disabled (%s)\n", stereo_err.empty() ? "无法打开 VIO 双目通道" : stereo_err.c_str());
+                stereo_calib = {};
+            }
+        } else {
+            std::fprintf(stderr, "[detect_rt] stereo_roi_range=disabled (%s)\n", stereo_err.c_str());
+        }
+    }
+
+    DetectionRuntime runtime(cfg, std::make_unique<RuntimeBackend>(), calibration, stereo_calib);
     if (!runtime.start(&error)) {
         std::fprintf(stderr, "[error] 检测运行时启动失败: %s\n", error.c_str());
+        vio_reader.close();
         reader.close();
         return 1;
     }
@@ -297,6 +323,7 @@ int runCamera(const RuntimeConfig& cfg, const std::string& shm_name, int shm_tim
     const std::chrono::duration<double> stream_period(1.0 / std::max(1.0, stream_fps));
     std::chrono::steady_clock::time_point last_stream{};
 
+    std::vector<uint8_t> vio_payload;
     while (!g_sigint.load()) {
         FrameMeta meta;
         std::vector<uint8_t> payload;
@@ -327,7 +354,23 @@ int runCamera(const RuntimeConfig& cfg, const std::string& shm_name, int shm_tim
                 if (!pure_uav::detection::unpackColorFrame(stream, meta, payload, encoded, error)) {
                     std::fprintf(stderr, "[error] %s\n", error.c_str());
                     runtime.stop();
+                    vio_reader.close();
                     return 1;
+                }
+                if (vio_reader.valid()) {
+                    FrameMeta vio_meta;
+                    uint64_t vio_session = 0;
+                    uint64_t vio_generation = 0;
+                    if (vio_reader.readBySeq(meta.seq, vio_meta, vio_payload, vio_session, vio_generation)) {
+                        const uint64_t pixels = static_cast<uint64_t>(stream.width) * stream.height;
+                        if (vio_session == session && vio_generation == generation &&
+                            vio_meta.width == stream.width && vio_meta.height == stream.height &&
+                            vio_meta.gray_bytes == pixels && vio_meta.right_bytes == pixels &&
+                            vio_payload.size() >= pixels * 2U) {
+                            encoded.stereo_left_gray = cv::Mat(static_cast<int>(stream.height), static_cast<int>(stream.width), CV_8UC1, vio_payload.data());
+                            encoded.stereo_right_gray = cv::Mat(static_cast<int>(stream.height), static_cast<int>(stream.width), CV_8UC1, vio_payload.data() + vio_meta.gray_bytes);
+                        }
+                    }
                 }
                 runtime.submit(encoded, roi);
 
@@ -410,6 +453,7 @@ int runCamera(const RuntimeConfig& cfg, const std::string& shm_name, int shm_tim
 
     const auto stats = runtime.stats();
     runtime.stop();
+    vio_reader.close();
     reader.close();
 
     std::fprintf(json ? stderr : stdout,
@@ -547,6 +591,8 @@ int main(int argc, char** argv) {
         return 2;
     }
     std::fprintf(stderr, "[detect_rt] %s\n", pure_uav::detection::describeDetectorConfig(cfg).c_str());
+    std::string vio_shm_name = pure_uav::camera::kVioChannel;
+    std::string stereo_calib_path;
     if (image_path.empty()) {
         pure_uav::camera::CaptureConfig capture;
         if (!pure_uav::camera::loadCaptureConfig(camera_config, capture, config_error)) {
@@ -554,6 +600,8 @@ int main(int argc, char** argv) {
             return 2;
         }
         if (!override_timeout) shm_timeout_ms = capture.ready_timeout_ms;
+        vio_shm_name = capture.vio_channel;
+        stereo_calib_path = capture.color_calibration_path;
         std::fprintf(stderr, "[detect_rt] ready_timeout_ms=%d\n", shm_timeout_ms);
     }
     if (check_config) {
@@ -589,5 +637,5 @@ int main(int argc, char** argv) {
     if (!image_path.empty()) {
         return runImage(image_path, cfg, json, dump_dir, stream_dir);
     }
-    return runCamera(cfg, shm_name, shm_timeout_ms, frames, json, dump_dir, stream_dir, stream_fps, mission_target_fd, mission_roi_fd);
+    return runCamera(cfg, shm_name, vio_shm_name, stereo_calib_path, shm_timeout_ms, frames, json, dump_dir, stream_dir, stream_fps, mission_target_fd, mission_roi_fd);
 }

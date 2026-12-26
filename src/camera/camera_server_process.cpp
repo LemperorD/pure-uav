@@ -8,13 +8,13 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <thread>
+#include <vector>
 
 namespace pure_uav::camera {
 namespace {
@@ -53,12 +53,16 @@ CameraServerProcess::~CameraServerProcess() {
     stop();
 }
 
-bool CameraServerProcess::start(const std::string& config, const std::string& channel, int timeout_ms, const std::atomic<bool>& interrupted, std::string& error) {
+bool CameraServerProcess::start(const std::string& config, const std::string& channel, int timeout_ms, const std::atomic<bool>& interrupted, std::string& error, int color_max_hz) {
     stop();
     constexpr int child_ready_fd = STDERR_FILENO + 1;
     const auto executable = (std::filesystem::read_symlink("/proc/self/exe").parent_path() / "camera_server").string();
-    std::array<std::string, 7> args{executable, "--config", config, "--vio-channel", channel, "--ready-fd", std::to_string(child_ready_fd)};
-    std::array<char*, args.size() + 1> argv{};
+    std::vector<std::string> args{executable, "--config", config, "--vio-channel", channel, "--ready-fd", std::to_string(child_ready_fd)};
+    if (color_max_hz >= 0) {
+        args.emplace_back("--color-max-hz");
+        args.push_back(std::to_string(color_max_hz));
+    }
+    std::vector<char*> argv(args.size() + 1, nullptr);
     for (size_t index = 0; index < args.size(); ++index) {
         argv[index] = args[index].data();
     }

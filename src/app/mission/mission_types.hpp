@@ -55,12 +55,15 @@ enum class FlightRequest : std::uint8_t { kNone, kOffboard, kArm, kLand };
 // 静态且位姿已知的目标（例如基地中央倾斜装甲板），不等待检测，到已知进场点后直接压入。
 enum class TargetMode : std::uint8_t { kVisual, kKnownPose };
 
-// 末端撞击方式。
+// 末端撞击/接近方式。
 //   kStandoff：原流程，沿板法向退到 standoff 点 → 视觉对正（1 s 超时兜底）→ 法向压入。
 //   kLowVisual：低空视觉直接撞击。巡航即在板心高度、机头用绝对角指向板心；
 //               检测到板且置信度达标就从当前位置水平撞向板面；撞后水平后撤到复检点，
 //               重新检测到板再撞下一轮。不设对正冻结，视觉横向修正全程有效。
-enum class EngageMode : std::uint8_t { kStandoff, kLowVisual };
+//   kSafeApproach：真机安全接近模式（无深度相机/AR0234 双目 VIO）。
+//                  纯视觉检测装甲板 + 框宽反算距离（或深度测距），沿视线慢速接近到
+//                  板前安全距离（approach_standoff_m）悬停指定时长后自动返航降落，不撞板。
+enum class EngageMode : std::uint8_t { kStandoff, kLowVisual, kSafeApproach };
 
 struct MissionConfig {
     double takeoff_height_m = 1.5;  // 相对起飞点的正高度；NED 目标 z = home.z - height。
@@ -261,6 +264,18 @@ struct MissionConfig {
     double cruise_timeout_s = 20.0;
     // 仿真/无 VIO 时允许用飞控本地位置作为任务导航源；预检仍要求本地位置新鲜。
     bool navigation_px4_fallback = false;
+    // 无原生深度流（如 AR0234 双目 UVC）时允许用标定内参 fx * visual_plate_width_m / w_px 估算目标距离。
+    bool allow_bbox_range = false;
+    // ---- kSafeApproach 真机安全靠近参数（只靠近悬停，绝不撞板）----
+    double approach_standoff_m = 1.20;          // 停在装甲板前的安全水平距离 (m)，硬下限 0.50 m
+    double approach_hover_s = 5.0;              // 到达安全距离后的稳定悬停时长 (s)，达标后自动返航降落
+    double approach_speed_mps = 0.35;           // 靠近装甲板的最大水平速度 (m/s)
+    double approach_backoff_speed_mps = 0.25;   // 过近时主动后退的最大速度 (m/s)
+    double approach_tolerance_m = 0.20;         // 判定“已到安全距离”的距离容差 (m)
+    double approach_max_travel_m = 4.0;         // 相对起飞点的最大水平活动半径（安全电子围栏，m）
+    double approach_min_height_m = 0.50;        // 相对起飞点的最低安全高度 (m)
+    double approach_max_height_m = 2.20;        // 相对起飞点的最高安全高度 (m)
+    bool approach_track_altitude = true;        // true=缓慢跟随板心高度（限在安全高度区间内）；false=严格保持起飞高度
 };
 
 struct MissionInput {

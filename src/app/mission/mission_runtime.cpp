@@ -64,10 +64,9 @@ const RuntimeStatus& MissionRuntime::tick(const RuntimeSignals& signals) {
     input.armor_contact_active = signals.armor_contact_active;
     input.target = signals.target;
     input.target_time_s = signals.target_time_s;
-    if (config_.mission.navigation_px4_fallback && input.target.boot_us > 0 && input.ins.has_position && input.pose_time_s >= 0.0 && signals.target_time_s >= 0.0) {
-        // 仿真的目标时间戳来自主机 steady_clock，而 GuidanceInsSample.boot_us 来自 PX4
-        // time_boot。制导核要求两者同时间基，否则会判 time_backwards。以最近一帧
-        // 位姿为锚点，把目标捕获时刻平移回 PX4 boot 时间；不改动结构体字段。
+    if ((config_.mission.navigation_px4_fallback || signals.target_boot_needs_anchor) && input.target.boot_us > 0 && input.ins.has_position && input.pose_time_s >= 0.0 && signals.target_time_s >= 0.0) {
+        // 仿真或相机内置 IMU 模式下目标时间戳来自主机 steady_clock，而 GuidanceInsSample.boot_us 来自 PX4
+        // time_boot。以最近一帧位姿为锚点，把目标捕获时刻平移回 PX4 boot 时间。
         const double delta_s = signals.target_time_s - input.pose_time_s;
         const int64_t mapped = static_cast<int64_t>(input.ins.boot_us) + static_cast<int64_t>(std::llround(delta_s * 1e6));
         if (mapped > 0) {

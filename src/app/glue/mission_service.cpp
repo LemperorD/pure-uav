@@ -36,10 +36,11 @@ bool contactStateActive(const std::string& path) {
 }
 }  // namespace
 
-MissionService::MissionService(IVIO& vio, Communicator& comm, mission::RuntimeConfig config, GuidanceAppParams guidance, CameraCalibration camera, PreflightConfig preflight, int heartbeat_max_age_ms, int navigation_max_age_ms, bool detection_enabled, std::string strike_contact_file)
+MissionService::MissionService(IVIO& vio, Communicator& comm, mission::RuntimeConfig config, GuidanceAppParams guidance, CameraCalibration camera, PreflightConfig preflight, int heartbeat_max_age_ms, int navigation_max_age_ms, bool detection_enabled, std::string strike_contact_file, MissionPortOptions port_options)
     : vio_(vio), comm_(comm), config_(config), navigation_max_age_ms_(navigation_max_age_ms), contact_state_path_(strike_contact_file.empty() ? std::string{} : strike_contact_file + ".state"),
-      camera_model_(guidance.loop.cam), target_adapter_(std::move(camera)), flight_(comm, config.mission.pose_max_age_s, heartbeat_max_age_ms, preflight),
+      camera_model_(guidance.loop.cam), target_adapter_(std::move(camera)), flight_(comm, config.mission.pose_max_age_s, heartbeat_max_age_ms, preflight, port_options),
       guidance_(std::move(guidance)), runtime_(config, flight_, &guidance_) {
+    runtime_.setCameraModel(camera_model_);
     if (detection_enabled && !channel_.open()) {
         throw std::runtime_error("cannot open mission target channel");
     }
@@ -63,7 +64,7 @@ void MissionService::stop() {
     runtime_.stop();
 }
 void MissionService::publishRoi(std::int64_t now_ns) {
-    if (roi_channel_.publisherFd() < 0) {
+    if (roi_channel_.publisherFd() < 0 || config_.mission.roi_size_px <= 0.0) {
         return;
     }
     MissionRoiPacket packet;
@@ -199,6 +200,13 @@ const mission::RuntimeStatus& MissionService::tick(bool return_requested, bool m
             target_time_ok = target_boot_us > 0;
         } else {
             target_time_ok = publication.hostToFcuUs(target_.captured_ns, target_boot_us);
+            if (!target_time_ok && target_.captured_ns > 0) {
+                // AR0234 相机内置 IMU 模式下，若飞控 HIGHRES_IMU 时钟映射尚未就绪，
+                // 退回主机单调微秒并交由 MissionRuntime 以最新 PX4 位姿时间基平移，避免静默丢目标。
+                target_boot_us = static_cast<uint64_t>(target_.captured_ns) / 1000;
+                target_time_ok = target_boot_us > 0;
+                signals.target_boot_needs_anchor = target_time_ok;
+            }
         }
     }
     if (target_time_ok) {
@@ -206,6 +214,39 @@ const mission::RuntimeStatus& MissionService::tick(bool return_requested, bool m
         if (target_adapter_.make(target_, target_boot_us, target)) {
             signals.target = target;
             signals.target_time_s = static_cast<double>(target_.captured_ns) * 1e-9;
+            // 台架 --no-send 或地面预检时每秒打印一次视觉检测与估算距离，便于上桨前手拿装甲板核对测距/方向。
+            static std::int64_t last_vision_log_ns = 0;
+            const auto st = runtime_.status().mission.state;
+            const bool bench_diag = (!config_.send_enabled || st == mission::MissionState::kIdle || st == mission::MissionState::kPreflight) &&
+                                    (config_.mission.engage_mode == mission::EngageMode::kSafeApproach || config_.mission.allow_bbox_range);
+            if (bench_diag && target.present && now_ns - last_vision_log_ns >= 1'000'000'000LL) {
+                last_vision_log_ns = now_ns;
+                const double r_st = (target.has_range && target.range_m > 0.0) ? target.range_m : -1.0;
+                const double r_bx = (camera_model_.valid() && target.w_px > 5.0) ? (camera_model_.fx * config_.mission.visual_plate_width_m / target.w_px) : -1.0;
+                const char* src = "none";
+                if (r_st > 0.0 && r_bx > 0.0) {
+                    const double abs_diff = std::abs(r_st - r_bx);
+                    const double rel_diff = abs_diff / std::max(r_st, r_bx);
+                    src = (abs_diff > 0.65 && rel_diff > 0.50) ? "mismatch" : "stereo";
+                } else if (r_st > 0.0) {
+                    src = "stereo";
+                } else if (r_bx > 0.0) {
+                    src = "bbox";
+                }
+                double bx = 0.0, by = 0.0, bz = 0.0;
+                if (camera_model_.valid() && camera_model_.fx > 0.0 && camera_model_.fy > 0.0) {
+                    const double xn = (target.u_px - camera_model_.cx) / camera_model_.fx;
+                    const double yn = (target.v_px - camera_model_.cy) / camera_model_.fy;
+                    const double n = std::sqrt(xn * xn + yn * yn + 1.0);
+                    const double dx = xn / n, dy = yn / n, dz = 1.0 / n;
+                    const double* R = camera_model_.R_body_cam;
+                    bx = R[0] * dx + R[1] * dy + R[2] * dz;
+                    by = R[3] * dx + R[4] * dy + R[5] * dz;
+                    bz = R[6] * dx + R[7] * dy + R[8] * dz;
+                }
+                std::printf("[VISION] cls=%d conf=%.2f uv=(%.1f,%.1f) wh=(%.1f,%.1f) r_st=%.2fm r_bx=%.2fm src=%s ray_body=(%+.2f,%+.2f,%+.2f)\n",
+                            target.class_id, target.conf, target.u_px, target.v_px, target.w_px, target.h_px, r_st, r_bx, src, bx, by, bz);
+            }
         }
     }
     const auto& result = runtime_.tick(signals);

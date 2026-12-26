@@ -71,8 +71,17 @@ PreflightResult PreflightEvaluator::evaluate(const PreflightInput& input) const 
     if (std::fabs(static_cast<double>(input.position.vz)) > config_.max_vertical_speed_mps) {
         return fail("垂直速度过大");
     }
-    if (!input.system_time_seen || !fresh(input.system_time_age_ms, config_.system_time_max_age_ms)) {
+    if (!input.skip_system_time && (!input.system_time_seen || !fresh(input.system_time_age_ms, config_.system_time_max_age_ms))) {
         return fail("SYSTEM_TIME 不新鲜: " + std::to_string(input.system_time_age_ms) + " ms");
+    }
+    if (input.require_ekf_pos) {
+        if (!input.estimator_seen || !fresh(input.estimator_age_ms, 1000)) {
+            return fail("未收到新鲜的 ESTIMATOR_STATUS (age=" + std::to_string(input.estimator_age_ms) + " ms)");
+        }
+        constexpr std::uint16_t kRequiredEkfPos = kEstimatorPosHorizAbs | kEstimatorPosVertAbs;
+        if ((input.estimator_flags & kRequiredEkfPos) != kRequiredEkfPos) {
+            return fail("PX4 EKF 尚未融合 VIO 位置: flags=" + std::to_string(input.estimator_flags) + "（需 pos_horiz_abs+pos_vert_abs）");
+        }
     }
     if (!input.battery_seen) {
         return fail("未收到电池状态");
@@ -80,8 +89,8 @@ PreflightResult PreflightEvaluator::evaluate(const PreflightInput& input) const 
     if (!std::isfinite(input.battery.voltage) || input.battery.voltage <= 0.0F) {
         return fail("电池电压无效");
     }
-    if (input.battery.remaining < config_.min_battery_percent) {
-        return fail("电量不足: " + std::to_string(static_cast<int>(input.battery.remaining)) + "%");
+    if (!input.ignore_battery && input.battery.remaining < config_.min_battery_percent) {
+        return fail("电量不足: " + std::to_string(static_cast<int>(input.battery.remaining)) + "%（若 BAT1_CAPACITY 未配可加 --ignore-battery）");
     }
     return PreflightResult{true, {}};
 }

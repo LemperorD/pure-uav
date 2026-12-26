@@ -66,3 +66,14 @@ add_executable(
 target_link_libraries(test_preflight_evaluator PRIVATE mission_ports)
 add_test(NAME preflight_evaluator COMMAND test_preflight_evaluator)
 set_tests_properties(preflight_evaluator PROPERTIES TIMEOUT 15)
+
+add_executable(
+  test_safe_approach
+  ${CMAKE_SOURCE_DIR}/src/test/test_app/test_safe_approach.cpp
+)
+target_link_libraries(test_safe_approach PRIVATE mission_core)
+set_target_properties(
+  test_safe_approach PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/bin
+)
+add_test(NAME safe_approach COMMAND test_safe_approach)
+set_tests_properties(safe_approach PROPERTIES TIMEOUT 15)

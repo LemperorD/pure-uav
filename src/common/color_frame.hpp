@@ -51,6 +51,9 @@ struct EncodedColorFrame {
     // 与彩色属于同一帧集的原生深度，单位毫米；异步消费者须一起复制。
     cv::Mat depth_mm;
     int64_t depth_device_us = 0;
+    // 与彩色同 seq 的双目左右灰度（AR0234 等无深度图双目相机用）；无双目时为空。
+    cv::Mat stereo_left_gray;
+    cv::Mat stereo_right_gray;
 };
 
 }  // namespace pure_uav

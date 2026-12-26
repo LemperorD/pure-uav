@@ -24,6 +24,7 @@ struct GuidanceProductConfig {
     AppOptions options;
     AppStartupConfig settings;
     Communicator& comm;
+    bool camera_imu = false;
 };
 
 class OpenVINS final : public IVIO {

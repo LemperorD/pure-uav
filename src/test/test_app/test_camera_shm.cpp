@@ -122,6 +122,15 @@ int testChannelBasics(const std::string& vio_name, const std::string& color_name
     CHECK(vio_reader.published() == 1);
     CHECK(color_reader.published() == 1);
 
+    // 按精确帧号只读查槽（readBySeq），不推进 last_seq_，供 detect_rt 零时差匹配双目左右灰度。
+    FrameMeta by_seq_meta;
+    std::vector<uint8_t> by_seq_payload;
+    uint64_t by_seq_session = 0;
+    uint64_t by_seq_generation = 0;
+    CHECK(vio_reader.readBySeq(1, by_seq_meta, by_seq_payload, by_seq_session, by_seq_generation));
+    CHECK(by_seq_meta.seq == 1 && by_seq_payload.size() == gray.size() + depth.size() && by_seq_payload[0] == 0x5A);
+    CHECK(!vio_reader.readBySeq(999, by_seq_meta, by_seq_payload, by_seq_session, by_seq_generation));
+
     // 超长负载必须被拒绝并计数，不能越界写共享内存。
     FrameMeta too_big = makeMeta(2, 128U * 1024U);
     CHECK(!vio_writer.publish(too_big, gray.data(), nullptr, nullptr, nullptr, nullptr));

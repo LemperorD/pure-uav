@@ -32,6 +32,13 @@ void printAppUsage(const char* name) {
         "  --detection-config FILE  传给检测子进程的 --config 路径\n"
         "  --detect-arg ARG      可重复，原样传给检测子进程的运行参数\n"
         "  --no-detection        不拉起检测子进程，保留相机服务和 VIO\n"
+        "  --static, --static-init 覆盖 vio.yaml 开启静止初始化（地面静止起飞）\n"
+        "  --dynamic-init        覆盖 vio.yaml 使用动态初始化\n"
+        "  --color-max-hz N      覆盖 camera_server 彩色通道限频（0..60，检测时默认 10）\n"
+        "  --ignore-battery      跳过电量百分比检查（仍检查电压有效；test_guidance 默认开启）\n"
+        "  --check-battery       显式恢复电量百分比检查\n"
+        "  --serial DEV          临时覆盖飞控串口设备\n"
+        "  --baud N              临时覆盖飞控串口波特率\n"
         "  -h, --help            查看帮助\n"
         "  --blackbox 为后续黑匣子预留；SIGUSR1 请求任务返航。\n",
         name);
@@ -87,6 +94,44 @@ AppOptions parseAppOptions(int argc, char** argv) {
             options.vio_yaw_only = true;
             continue;
         }
+        if (arg == "--ignore-battery") {
+            options.ignore_battery = true;
+            continue;
+        }
+        if (arg == "--check-battery") {
+            options.ignore_battery = false;
+            continue;
+        }
+        if (arg == "--static" || arg == "--static-init") {
+            options.static_init = true;
+            continue;
+        }
+        if (arg == "--dynamic-init") {
+            options.static_init = false;
+            continue;
+        }
+        if (arg == "--color-max-hz") {
+            if (++i == argc) {
+                throw std::invalid_argument(arg + " 缺少参数值");
+            }
+            size_t used = 0;
+            options.color_max_hz = std::stoi(argv[i], &used);
+            if (used != std::strlen(argv[i]) || options.color_max_hz < 0 || options.color_max_hz > 60) {
+                throw std::invalid_argument("--color-max-hz 只接受 0..60");
+            }
+            continue;
+        }
+        if (arg == "--baud") {
+            if (++i == argc) {
+                throw std::invalid_argument(arg + " 缺少参数值");
+            }
+            size_t used = 0;
+            options.baud_override = std::stoi(argv[i], &used);
+            if (used != std::strlen(argv[i]) || options.baud_override <= 0) {
+                throw std::invalid_argument("--baud 必须是正整数");
+            }
+            continue;
+        }
         if (arg == "--shm-timeout-ms") {
             if (++i == argc) {
                 throw std::invalid_argument(arg + " 缺少参数值");
@@ -107,6 +152,8 @@ AppOptions parseAppOptions(int argc, char** argv) {
             value = &options.vio_config_path;
         } else if (arg == "--driver-config") {
             value = &options.driver_config_path;
+        } else if (arg == "--serial") {
+            value = &options.serial_override;
         } else if (arg == "--camera-config") {
             value = &options.camera_config;
         } else if (arg == "--shm-vio") {

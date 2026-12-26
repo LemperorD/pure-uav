@@ -15,7 +15,9 @@ inline constexpr char kDefaultCameraConfig[] = "config/camera.yaml";
 struct CaptureConfig {
     int width = 0, height = 0, fps = 0;
     bool use_depth = false;
+    int color_max_hz = 0;
     int ready_timeout_ms = 0;
+    std::string vio_channel = "/pure_uav_camera_vio";
     std::string vio_config_dir;
     std::string color_calibration_path;
     RangeCameraModel color;

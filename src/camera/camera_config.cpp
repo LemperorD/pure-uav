@@ -54,6 +54,14 @@ bool loadCaptureConfig(const YAML::Node& root, CaptureConfig& out, std::string& 
         if (!channels || !channels["ready_timeout_ms"]) return fail("missing channels.ready_timeout_ms");
         config.ready_timeout_ms = channels["ready_timeout_ms"].as<int>();
         if (config.ready_timeout_ms < 0 || config.ready_timeout_ms > 60000) return fail("channels.ready_timeout_ms must be in [0, 60000]");
+        if (channels["color_max_hz"]) {
+            config.color_max_hz = channels["color_max_hz"].as<int>();
+            if (config.color_max_hz < 0 || config.color_max_hz > 60) return fail("channels.color_max_hz must be in [0, 60]");
+        }
+        if (channels["vio_name"]) {
+            config.vio_channel = channels["vio_name"].as<std::string>();
+            if (config.vio_channel.empty() || config.vio_channel.front() != '/') return fail("channels.vio_name must start with '/'");
+        }
 
         const auto profile = camera["vio_config_dir"].as<std::string>();
         if (profile.empty()) return fail("camera.vio_config_dir must not be empty");

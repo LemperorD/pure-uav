@@ -41,6 +41,18 @@ double rollFromQuat(const double q[4]) {
     return std::atan2(2.0 * (w * x + y * z), 1.0 - 2.0 * (x * x + y * y));
 }
 
+// 机体系 FRD → 世界系 NED 四元数旋转（与 guidance/quat.cpp 完全一致，避免 mission_core 增加库依赖）。
+Vec3 rotateBodyToNed(const double q[4], const Vec3& v) {
+    const Vec3 u{q[1], q[2], q[3]};
+    const double w = q[0];
+    const Vec3 t{2.0 * (u.y * v.z - u.z * v.y),
+                 2.0 * (u.z * v.x - u.x * v.z),
+                 2.0 * (u.x * v.y - u.y * v.x)};
+    return Vec3{v.x + w * t.x + (u.y * t.z - u.z * t.y),
+                v.y + w * t.y + (u.z * t.x - u.x * t.z),
+                v.z + w * t.z + (u.x * t.y - u.y * t.x)};
+}
+
 double wrapPi(double angle) {
     constexpr double kPi = 3.14159265358979323846;
     while (angle > kPi) {
@@ -201,13 +213,53 @@ MissionController::MissionController(MissionConfig config) : config_(config) {
         std::abs(config.visual_contact_height_bias_m) > 0.15 || !std::isfinite(config.visual_detach_hold_s) || config.visual_detach_hold_s < 0.0 || config.visual_recheck_confirm_frames == 0) {
         throw std::invalid_argument("mission: invalid low_visual offset/detach parameters");
     }
+    if (!std::isfinite(config.approach_standoff_m) || config.approach_standoff_m < 0.50 || config.approach_standoff_m > 5.0 ||
+        !std::isfinite(config.approach_hover_s) || config.approach_hover_s < 0.5 || config.approach_hover_s > 60.0 ||
+        !std::isfinite(config.approach_speed_mps) || config.approach_speed_mps <= 0.0 || config.approach_speed_mps > 1.5 ||
+        !std::isfinite(config.approach_backoff_speed_mps) || config.approach_backoff_speed_mps <= 0.0 || config.approach_backoff_speed_mps > 1.0 ||
+        !std::isfinite(config.approach_tolerance_m) || config.approach_tolerance_m < 0.05 || config.approach_tolerance_m > 1.0 ||
+        !std::isfinite(config.approach_max_travel_m) || config.approach_max_travel_m < 0.5 || config.approach_max_travel_m > 20.0 ||
+        !std::isfinite(config.approach_min_height_m) || config.approach_min_height_m < 0.30 || config.approach_min_height_m > 5.0 ||
+        !std::isfinite(config.approach_max_height_m) || config.approach_max_height_m < config.approach_min_height_m || config.approach_max_height_m > 5.0) {
+        throw std::invalid_argument("mission: invalid safe_approach safety parameters");
+    }
     std::printf("[MISSION] cfg search=(%.3f,%.3f,alt=%.3f) takeoff=%.3f camera_h=%.3f u_off=%.2f v_gain=%.6f trim=%.3f roi=%.0fpx\n", config_.search_north_m, config_.search_east_m, config_.search_altitude_m, config_.takeoff_height_m, config_.camera_height_above_body_m, config_.strike_align_u_offset_px,
                 config_.strike_vertical_gain_m_per_px, config_.strike_altitude_trim_limit_m, config_.roi_size_px);
+    if (config_.engage_mode == EngageMode::kSafeApproach) {
+        std::printf("[MISSION] safe_approach standoff=%.2fm hover=%.1fs speed=%.2fm/s max_travel=%.1fm alt=[%.2f,%.2f]m plate_w=%.3fm\n",
+                    config_.approach_standoff_m, config_.approach_hover_s, config_.approach_speed_mps,
+                    config_.approach_max_travel_m, config_.approach_min_height_m, config_.approach_max_height_m,
+                    config_.visual_plate_width_m);
+    }
     std::printf("[MISSION] timing strike_timeout=%.2f search_timeout=%.2f cruise_timeout=%.2f\n", config_.strike_timeout_s, config_.search_timeout_s, config_.cruise_timeout_s);
 }
 
+void MissionController::setCameraModel(const guidance::flight::GuidanceCameraModel& cam) {
+    if (!cam.valid() || cam.width <= 0 || cam.height <= 0) {
+        return;
+    }
+    cam_width_ = static_cast<double>(cam.width);
+    cam_height_ = static_cast<double>(cam.height);
+    cam_fx_ = cam.fx;
+    cam_fy_ = cam.fy;
+    cam_cx_ = cam.cx;
+    cam_cy_ = cam.cy;
+    for (std::size_t i = 0; i < 9; ++i) {
+        cam_R_body_cam_[i] = cam.R_body_cam[i];
+    }
+}
+
 void MissionController::reset() {
+    const double w = cam_width_, h = cam_height_, fx = cam_fx_, fy = cam_fy_, cx = cam_cx_, cy = cam_cy_;
+    const auto R = cam_R_body_cam_;
     *this = MissionController(config_);
+    cam_width_ = w;
+    cam_height_ = h;
+    cam_fx_ = fx;
+    cam_fy_ = fy;
+    cam_cx_ = cx;
+    cam_cy_ = cy;
+    cam_R_body_cam_ = R;
 }
 
 void MissionController::cancel(MissionReason reason, double now_s) {
@@ -238,6 +290,15 @@ void MissionController::enter(MissionState state, double now_s) {
         visual_recheck_arrived_s_ = -1.0;
         visual_recheck_detect_s_ = -1.0;
         confirm_hit_count_ = 0;
+        approach_range_filt_m_ = -1.0;
+        approach_last_seen_s_ = -1.0;
+        approach_last_target_boot_us_ = 0;
+        approach_jump_count_ = 0;
+        approach_hover_elapsed_s_ = 0.0;
+        approach_last_tick_s_ = now_s;
+        approach_diag_last_s_ = -1.0;
+        approach_hold_ned_ = Vec3{};
+        has_approach_hold_ = false;
     }
     if (state == MissionState::kRecoil) {
         // 低空复检：每轮后撤开始都重新计时，到位后才认“重新检测到目标”。
@@ -362,11 +423,72 @@ bool MissionController::poseUsable(const MissionInput& input) const {
     return std::isfinite(q_norm2) && std::abs(q_norm2 - 1.0) <= 0.05;
 }
 
+bool MissionController::safeApproach() const {
+    return config_.engage_mode == EngageMode::kSafeApproach;
+}
+
+double MissionController::estimateTargetRangeM(const guidance::flight::GuidanceTargetSample& target, const char** out_source) const {
+    const double r_stereo = (target.has_range && std::isfinite(target.range_m) && target.range_m > 0.0) ? target.range_m : -1.0;
+    const double r_bbox = ((safeApproach() || config_.allow_bbox_range) && target.present && std::isfinite(target.w_px) && target.w_px > 5.0 && cam_fx_ > 0.0 && config_.visual_plate_width_m > 0.0)
+                              ? (cam_fx_ * config_.visual_plate_width_m / target.w_px)
+                              : -1.0;
+
+    // 方案 B+A：双目 ROI 视差（r_stereo）为主，框宽估距（r_bbox）交叉校验并兜底。
+    if (r_stereo > 0.0 && r_bbox > 0.0 && (safeApproach() || config_.allow_bbox_range)) {
+        const double abs_diff = std::abs(r_stereo - r_bbox);
+        const double rel_diff = abs_diff / std::max(r_stereo, r_bbox);
+        // 两者严重背离（绝对差 >0.65 m 且相对差 >50%）说明双目可能误匹配到背景/错灯条，拒帧保护。
+        if (abs_diff > 0.65 && rel_diff > 0.50) {
+            if (out_source != nullptr) *out_source = "mismatch";
+            return -1.0;
+        }
+        if (out_source != nullptr) *out_source = "stereo";
+        return r_stereo;
+    }
+    if (r_stereo > 0.0) {
+        if (out_source != nullptr) *out_source = "stereo";
+        return r_stereo;
+    }
+    if (r_bbox > 0.0 && (safeApproach() ? config_.allow_bbox_range : true)) {
+        if (out_source != nullptr) *out_source = "bbox";
+        return r_bbox;
+    }
+    if (out_source != nullptr) *out_source = "none";
+    return -1.0;
+}
+
+bool MissionController::computeTargetLosNed(const MissionInput& input, Vec3& los_ned) const {
+    if (!input.ins.has_attitude || !input.target.present || !(cam_fx_ > 0.0) || !(cam_fy_ > 0.0) || !std::isfinite(input.target.u_px) || !std::isfinite(input.target.v_px)) {
+        return false;
+    }
+    // TargetAdapter 已对 (u_px, v_px) 做过反畸变，直接按标定针孔模型构造相机系 RDF 单位射线。
+    const double xn = (input.target.u_px - cam_cx_) / cam_fx_;
+    const double yn = (input.target.v_px - cam_cy_) / cam_fy_;
+    const double n_cam = std::sqrt(xn * xn + yn * yn + 1.0);
+    if (!std::isfinite(n_cam) || !(n_cam > 1e-9)) {
+        return false;
+    }
+    const Vec3 d_cam{xn / n_cam, yn / n_cam, 1.0 / n_cam};
+    const auto& R = cam_R_body_cam_;
+    const Vec3 d_body{R[0] * d_cam.x + R[1] * d_cam.y + R[2] * d_cam.z,
+                      R[3] * d_cam.x + R[4] * d_cam.y + R[5] * d_cam.z,
+                      R[6] * d_cam.x + R[7] * d_cam.y + R[8] * d_cam.z};
+    const Vec3 raw = rotateBodyToNed(input.ins.q, d_body);
+    const double n_ned = norm(raw);
+    if (!std::isfinite(n_ned) || !(n_ned > 1e-9)) {
+        return false;
+    }
+    los_ned = raw / n_ned;
+    return true;
+}
+
 bool MissionController::targetGeometryOk(const guidance::flight::GuidanceTargetSample& target) const {
     if (!std::isfinite(target.w_px) || !std::isfinite(target.h_px) || target.w_px <= 0.0 || target.h_px <= 0.0) {
         return false;
     }
-    if (target.w_px < kTargetMinWidthPx || target.w_px > kTargetMaxWidthPx || target.h_px < kTargetMinHeightPx || target.h_px > kTargetMaxHeightPx) {
+    const double max_w = kTargetMaxWidthPx * std::max(1.0, cam_width_ / 640.0);
+    const double max_h = kTargetMaxHeightPx * std::max(1.0, cam_height_ / 360.0);
+    if (target.w_px < kTargetMinWidthPx || target.w_px > max_w || target.h_px < kTargetMinHeightPx || target.h_px > max_h) {
         return false;
     }
     const double aspect = target.w_px / target.h_px;
@@ -375,14 +497,17 @@ bool MissionController::targetGeometryOk(const guidance::flight::GuidanceTargetS
 
 bool MissionController::targetUsable(const MissionInput& input) const {
     const auto& target = input.target;
+    const double range_m = estimateTargetRangeM(target);
     if (!(fresh(input.now_s, input.target_time_s, config_.target_max_age_s) && target.boot_us > 0 && target.present && std::isfinite(target.conf) && target.conf >= config_.min_target_confidence && target.conf <= 1.0 && (config_.target_class < 0 || target.class_id == config_.target_class) &&
-          std::isfinite(target.u_px) && std::isfinite(target.v_px) && target.has_range && std::isfinite(target.range_m) && target.range_m > 0.0 && target.range_m <= config_.target_max_range_m)) {
+          std::isfinite(target.u_px) && std::isfinite(target.v_px) && std::isfinite(range_m) && range_m > 0.0 && range_m <= config_.target_max_range_m)) {
         return false;
     }
     if (!targetGeometryOk(target)) {
         return false;
     }
-    if (std::abs(target.u_px - config_.search_yaw_center_u_px) > kTargetCenterGateUPx || std::abs(target.v_px - kTargetImageCenterVPx) > kTargetCenterGateVPx) {
+    const double u_gate = safeApproach() ? (0.45 * cam_width_) : (kTargetCenterGateUPx * std::max(1.0, cam_width_ / 640.0));
+    const double v_gate = safeApproach() ? (0.45 * cam_height_) : (kTargetCenterGateVPx * std::max(1.0, cam_height_ / 360.0));
+    if (std::abs(target.u_px - config_.search_yaw_center_u_px) > u_gate || std::abs(target.v_px - cam_cy_) > v_gate) {
         return false;
     }
     return true;
@@ -1018,10 +1143,12 @@ MissionOutput MissionController::tick(const MissionInput& input) {
                     // 视觉模式先用已知几何把机头转到板的方向：ROI 先验要求目标落在
                     // 画面内才会发布，机头偏 30° 以上时 ROI 直接 out-of-image，
                     // 检测只能在整帧里找 0.135 m 的小板，几乎必然 search_timeout。
+                    // 真机 safe_approach 未配置已知板位姿时（strike_ned_≈当前位置），跳过指向已知点，直接原地小幅扫描。
                     const Vec3 to_target{strike_ned_.x - input.ins.p.x, strike_ned_.y - input.ins.p.y, 0.0};
+                    const bool have_known_direction = !safeApproach() || std::hypot(to_target.x, to_target.y) > 0.30;
                     const double geom_yaw = std::atan2(to_target.y, to_target.x);
                     const double yaw_error = wrapPi(geom_yaw - yawFromQuat(input.ins.q));
-                    if (input.ins.has_attitude && std::abs(yaw_error) > 0.10) {
+                    if (have_known_direction && input.ins.has_attitude && std::abs(yaw_error) > 0.10) {
                         yaw_rate_cmd_rps_ = std::clamp(1.4 * yaw_error, -config_.search_yaw_rate_rps, config_.search_yaw_rate_rps);
                         yaw_scan_active_ = true;
                         yaw_scan_accum_rad_ = 0.0;
@@ -1093,6 +1220,70 @@ MissionOutput MissionController::tick(const MissionInput& input) {
             break;
         }
         case MissionState::kStrike:
+            if (safeApproach()) {
+                if (elapsed_s >= config_.strike_timeout_s) {
+                    std::printf("[APPROACH] 接近阶段超时 (%.1fs)，安全返航\n", elapsed_s);
+                    returnHome(MissionReason::kStrikeTimeout, input);
+                    break;
+                }
+                const double dt = approach_last_tick_s_ >= 0.0 ? std::clamp(input.now_s - approach_last_tick_s_, 0.0, 0.2) : 0.0;
+                approach_last_tick_s_ = input.now_s;
+                const bool usable = targetUsable(input);
+                Vec3 los_ned{};
+                if (usable && computeTargetLosNed(input, los_ned)) {
+                    const double r_raw = estimateTargetRangeM(input.target);
+                    if (r_raw > 0.0) {
+                        const bool is_new_frame = input.target.boot_us > approach_last_target_boot_us_;
+                        if (is_new_frame || approach_range_filt_m_ <= 0.0) {
+                            approach_last_target_boot_us_ = input.target.boot_us;
+                            double r_accept = r_raw;
+                            // 只滤除单帧孤立毛刺（>0.8 m）：若连续 2 帧一致确认新距离（或变近），必须立即接受，绝不锁死旧值。
+                            if (approach_range_filt_m_ > 0.0 && std::abs(r_raw - approach_range_filt_m_) > 0.80) {
+                                ++approach_jump_count_;
+                                if (approach_jump_count_ < 2) {
+                                    r_accept = approach_range_filt_m_;
+                                } else {
+                                    approach_range_filt_m_ = r_raw;
+                                    approach_jump_count_ = 0;
+                                }
+                            } else {
+                                approach_jump_count_ = 0;
+                            }
+                            approach_range_filt_m_ = approach_range_filt_m_ > 0.0 ? (0.30 * r_accept + 0.70 * approach_range_filt_m_) : r_accept;
+                        }
+                        approach_last_seen_s_ = input.target_time_s >= 0.0 ? input.target_time_s : input.now_s;
+                        has_approach_hold_ = false;
+
+                        const double h_norm = std::hypot(los_ned.x, los_ned.y);
+                        const double r_horiz = approach_range_filt_m_ * h_norm;
+                        const double err_r = r_horiz - config_.approach_standoff_m;
+                        const double v_xy = std::hypot(input.ins.v.x, input.ins.v.y);
+                        if (std::abs(err_r) <= config_.approach_tolerance_m && v_xy <= 0.25) {
+                            approach_hover_elapsed_s_ += dt;
+                        } else if (std::abs(err_r) > config_.approach_tolerance_m + 0.15) {
+                            approach_hover_elapsed_s_ = 0.0;
+                        }
+                        if (approach_hover_elapsed_s_ >= config_.approach_hover_s) {
+                            std::printf("[APPROACH] 安全悬停达标 (%.1f/%.1fs, r_h=%.2fm, standoff=%.2fm) -> 返航降落\n",
+                                        approach_hover_elapsed_s_, config_.approach_hover_s, r_horiz, config_.approach_standoff_m);
+                            returnHome(MissionReason::kNone, input);
+                            break;
+                        }
+                    }
+                } else {
+                    if (!has_approach_hold_) {
+                        approach_hold_ned_ = input.ins.p;
+                        has_approach_hold_ = true;
+                    }
+                    const double lost_ref_s = approach_last_seen_s_ >= 0.0 ? approach_last_seen_s_ : entered_s_;
+                    if (input.now_s - lost_ref_s >= config_.target_lost_timeout_s) {
+                        std::printf("[APPROACH] 目标丢失 %.2fs，退回搜索\n", input.now_s - lost_ref_s);
+                        enter(MissionState::kSearch, input.now_s);
+                        break;
+                    }
+                }
+                break;
+            }
             if (lowVisual() && targetUsable(input)) {
                 // 低空分支的横向修正只在复检点做一次性测量（见 kRecoil），
                 // 压入全程保持纯几何：近板时框中心/深度都会被斜面遮挡带偏，
@@ -1713,6 +1904,68 @@ MissionOutput MissionController::output(const MissionInput& input, MissionState 
                 } else {
                     tilt_bad_since_s_ = -1.0;
                 }
+            }
+            if (safeApproach()) {
+                Vec3 los_ned{};
+                if (!has_approach_hold_ && targetUsable(input) && approach_range_filt_m_ > 0.0 && computeTargetLosNed(input, los_ned)) {
+                    const double h_norm = std::hypot(los_ned.x, los_ned.y);
+                    const double hx = h_norm > 1e-6 ? los_ned.x / h_norm : 1.0;
+                    const double hy = h_norm > 1e-6 ? los_ned.y / h_norm : 0.0;
+                    const double psi_des = std::atan2(hy, hx);
+                    const double r_horiz = approach_range_filt_m_ * h_norm;
+                    const double err_r = r_horiz - config_.approach_standoff_m;
+                    double v_fwd = 0.0;
+                    if (err_r > 0.08) {
+                        v_fwd = std::clamp(0.45 * err_r, 0.0, config_.approach_speed_mps);
+                    } else if (err_r < -0.10) {
+                        // 过近保护：比安全距离近 10 cm 以上时主动缓慢后退，绝不碰板。
+                        v_fwd = std::clamp(0.50 * err_r, -config_.approach_backoff_speed_mps, 0.0);
+                    }
+                    double vx = hx * v_fwd;
+                    double vy = hy * v_fwd;
+                    // 水平电子围栏：超出离起飞点最大活动半径时只允许往回飞，禁止继续外飞。
+                    const double dx_home = input.ins.p.x - home_ned_.x;
+                    const double dy_home = input.ins.p.y - home_ned_.y;
+                    const double dist_home = std::hypot(dx_home, dy_home);
+                    if (dist_home >= config_.approach_max_travel_m && dist_home > 1e-6) {
+                        const double ux = dx_home / dist_home;
+                        const double uy = dy_home / dist_home;
+                        const double outward = vx * ux + vy * uy;
+                        if (outward > 0.0) {
+                            vx -= outward * ux;
+                            vy -= outward * uy;
+                        }
+                    }
+                    // 垂向安全包线：严格限制在 [approach_min_height_m, approach_max_height_m]（相对起飞点）。
+                    const double z_ceil = home_ned_.z - config_.approach_max_height_m;
+                    const double z_floor = home_ned_.z - config_.approach_min_height_m;
+                    double z_des = config_.approach_track_altitude ? (input.ins.p.z + approach_range_filt_m_ * los_ned.z) : takeoff_ned_.z;
+                    z_des = std::clamp(z_des, z_ceil, z_floor);
+                    const double vz = std::clamp(0.60 * (z_des - input.ins.p.z), -0.20, 0.20);
+
+                    GuidanceCmd cmd = velocityCommand(Vec3{vx, vy, vz});
+                    cmd.has_yaw = true;
+                    cmd.yaw = static_cast<float>(psi_des);
+                    result.setpoint = cmd;
+
+                    if (approach_diag_last_s_ < 0.0 || input.now_s - approach_diag_last_s_ >= 0.5) {
+                        approach_diag_last_s_ = input.now_s;
+                        const char* range_src = "none";
+                        (void)estimateTargetRangeM(input.target, &range_src);
+                        const double r_st = (input.target.has_range && input.target.range_m > 0.0) ? input.target.range_m : -1.0;
+                        const double r_bx = (input.target.w_px > 5.0 && cam_fx_ > 0.0) ? (cam_fx_ * config_.visual_plate_width_m / input.target.w_px) : -1.0;
+                        std::printf("[APPROACH] r_h=%.2fm(ref=%.2f err=%+.2f src=%s st=%.2f bx=%.2f w=%.1fpx) uv=(%.0f,%.0f) v=(%+.2f,%+.2f,%+.2f) yaw=%+.1fdeg hover=%.1f/%.1fs home_d=%.2f/%.1fm\n",
+                                    r_horiz, config_.approach_standoff_m, err_r, range_src, r_st, r_bx, input.target.w_px,
+                                    input.target.u_px, input.target.v_px, vx, vy, vz,
+                                    psi_des * 57.29577951308232, approach_hover_elapsed_s_, config_.approach_hover_s,
+                                    dist_home, config_.approach_max_travel_m);
+                    }
+                } else {
+                    // 目标短暂丢失时原地定点悬停，绝不盲目前冲。
+                    const Vec3 hold = has_approach_hold_ ? approach_hold_ned_ : input.ins.p;
+                    result.setpoint = positionCommand(hold);
+                }
+                break;
             }
             // 下视测距的连续估计：有效帧直接用读数，无效帧用 EKF 的相对变化续推。
             // Gazebo 的向下载荷 lidar 在贴板前 0.16 s 会把 scan 彻底停掉

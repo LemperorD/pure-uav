@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "camera_server_process.hpp"
+#include "cpu_affinity.hpp"
 #include "pure_uav_factory.hpp"
 #include "runtime/guidance_camera.hpp"
 #include "runtime/landing_failsafe.hpp"
@@ -107,7 +108,12 @@ struct UavApplication::Impl {
         }
         auto camera_input = config.camera;
         if (!options.external_camera) {
-            if (!camera_server.start(config.camera_path, camera_input.channel, camera_input.timeout_ms, interrupted, error)) {
+            int color_hz = options.color_max_hz;
+            if (!options.no_detection && color_hz < 0 && config.camera_color_max_hz == 0) {
+                color_hz = 10;
+                std::printf("[CAM] 检测已启用而 camera.yaml color_max_hz=0，自动以 --color-max-hz 10 启动 camera_server\n");
+            }
+            if (!camera_server.start(config.camera_path, camera_input.channel, camera_input.timeout_ms, interrupted, error, color_hz)) {
                 if (!interrupted.load()) {
                     std::fprintf(stderr, "[CAM] 启动 camera_server 失败：%s\n", error.c_str());
                     result = 1;
@@ -116,6 +122,7 @@ struct UavApplication::Impl {
             }
             camera_input.timeout_ms = 0;
         }
+        applyCpuAffinityFromEnv("PURE_VIO_CPUS", "app");
         if (interrupted.load()) {
             return {};
         }
@@ -126,22 +133,32 @@ struct UavApplication::Impl {
         }
         if (options.mission) {
             const auto range_error = rangeMeasurementError(camera.streamMeta());
+            const bool has_stereo_ranging = camera.streamMeta().has_stereo == 1U;
+            const bool allow_bbox_range = settings.mission.mission.engage_mode == mission::EngageMode::kSafeApproach || settings.mission.mission.allow_bbox_range;
             if (!range_error.empty()) {
-                if (!options.no_send) {
+                if (has_stereo_ranging) {
+                    std::printf("[CAM] AR0234 双目流就绪（%ux%u@%u）：已启用方案 B+A（双目 ROI 极线视差为主 + 框宽交叉校验/兜底，plate_w=%.3fm）。\n",
+                                camera.streamMeta().width, camera.streamMeta().height, camera.streamMeta().fps,
+                                settings.mission.mission.visual_plate_width_m);
+                } else if (allow_bbox_range) {
+                    std::printf("[CAM] 无原生深度流（%s）；已启用标定内参+装甲板宽测距（visual_plate_width_m=%.3fm）。\n",
+                                range_error.c_str(), settings.mission.mission.visual_plate_width_m);
+                } else if (!options.no_send) {
                     std::fprintf(stderr, "[CAM] 目标测距不可用：%s\n[CAM] 任务无法进入撞板；只做像素/状态机联调请加 --no-send。\n", range_error.c_str());
                     result = 1;
                     return {};
+                } else {
+                    std::fprintf(stderr, "[CAM] 目标测距不可用：%s（--no-send：继续运行，但不会撞板）\n", range_error.c_str());
                 }
-                std::fprintf(stderr, "[CAM] 目标测距不可用：%s（--no-send：继续运行，但不会撞板）\n", range_error.c_str());
             }
             if (!guidanceCameraMatchesStream(settings.guidance.loop.cam, camera.streamMeta(), error)) {
                 std::fprintf(stderr, "[CAM] %s\n", error.c_str());
                 result = 1;
                 return {};
             }
-            // 测距不可用时把 TPN/APN 自动降级为 PPN；有测距时保留用户配置。
+            // 测距不可用时把 TPN/APN 自动降级为 PPN；有深度或双目测距时保留用户配置。
             std::string guidance_note;
-            if (guidance_apply_range_capability(settings.guidance, range_error.empty(), guidance_note)) {
+            if (guidance_apply_range_capability(settings.guidance, range_error.empty() || has_stereo_ranging, guidance_note)) {
                 std::fprintf(stderr, "[GUIDANCE] %s\n", guidance_note.c_str());
             }
         }
@@ -152,7 +169,7 @@ struct UavApplication::Impl {
         DetectionProductConfig detection_config{options};
         detection_config.options.camera_config = config.camera_path;
         VioProductConfig vio_config{config.vio, imu, camera, config.publication};
-        GuidanceProductConfig guidance_config{options, settings, comm};
+        GuidanceProductConfig guidance_config{options, settings, comm, camera.cameraImu()};
         return std::make_unique<PureUavFactory>(std::move(detection_config), std::move(vio_config), std::move(guidance_config));
     }
     void init(std::shared_ptr<IVIO> localization, std::shared_ptr<IGuidance> controller, std::shared_ptr<IDetector> detector) {
@@ -211,6 +228,13 @@ struct UavApplication::Impl {
         auto next_tick = Clock::now();
         auto last_status = next_tick;
         while (!interrupted.load()) {
+            {
+                uint8_t severity = 0;
+                std::string text;
+                while (comm.popStatusText(severity, text)) {
+                    std::fprintf(severity <= 4U ? stderr : stdout, "[PX4] %s\n", text.c_str());
+                }
+            }
             SuperviseResult detection_result;
             if (detection && detection->detect(detection_result)) {
                 std::fprintf(stderr, "[MAIN] 检测监督结束：restarts=%llu error=%s\n", static_cast<unsigned long long>(detection_result.restarts), detection_result.error.empty() ? "-" : detection_result.error.c_str());

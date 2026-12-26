@@ -52,6 +52,8 @@ struct RuntimeSignals {
     bool armor_contact_active = false;
     guidance::flight::GuidanceTargetSample target;
     double target_time_s = -1.0;
+    // 目标 boot_us 为主机单调微秒时由 Runtime 按最新飞控位姿时间基对齐，避免丢帧或时间倒退。
+    bool target_boot_needs_anchor = false;
 };
 
 struct RuntimeConfig {
@@ -85,6 +87,9 @@ class MissionRuntime {
     }
     [[nodiscard]] Vec3 homeNed() const {
         return controller_.homeNed();
+    }
+    void setCameraModel(const guidance::flight::GuidanceCameraModel& cam) {
+        controller_.setCameraModel(cam);
     }
 
   private:

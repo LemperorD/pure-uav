@@ -1,13 +1,16 @@
 // =============================================================================
-//  test_guidance.cpp —— 制导撞板专项测试入口
+//  test_guidance.cpp —— 真机 AR0234 双目 VIO + 装甲板安全靠近测试入口
 //
-//  与 main 共用同一套机载栈（相机 → detect_rt → 目标通道 → 制导环 → PX4），
-//  区别只在默认配置：
+//  与 main 共用同一套单进程机载栈（飞控串口 + camera_server + OpenVINS VIO
+//  + detect_rt + 任务控制），区别只在真机测试默认参数：
 //    1. 默认强制 --mission；
-//    2. mission 配置默认取 config/test_guidance.yaml（起飞→检测→制导→撞一次→返航→降落）；
-//    3. 制导参数默认取 config/test_guidance_guidance.yaml（冻结时间/距离、a_max 等）。
+//    2. mission 配置默认取 config/test_guidance.yaml（默认 engage_mode: safe_approach，
+//       起飞 → 视觉搜索锁定装甲板 → 沿视线缓慢靠近到板前安全距离悬停 → 返航降落，不撞板）；
+//    3. 制导参数默认取 config/test_guidance_guidance.yaml；
+//    4. VIO 默认静止初始化（--static-init），地面保持静止即可完成初始化，无需晃机；
+//    5. 检测开启时默认自动以 --color-max-hz 10 启动 camera_server，不改动纯 VIO 的 camera.yaml。
 //
-//  显式传入 --mission-config / --guidance 时以命令行参数为准，便于 A/B。
+//  显式传入命令行参数时一律以命令行为准（例如 --no-send / --ignore-battery / --dynamic-init）。
 // =============================================================================
 
 #include <cstdio>
@@ -42,6 +45,15 @@ int main(int argc, char** argv) {
     }
     if (options.guidance == "config/onboard-guidance.yaml") {
         options.guidance = "config/test_guidance_guidance.yaml";
+    }
+    if (!options.static_init.has_value()) {
+        options.static_init = true;
+    }
+    if (!options.ignore_battery.has_value()) {
+        options.ignore_battery = true;
+    }
+    if (options.color_max_hz < 0 && !options.no_detection) {
+        options.color_max_hz = 10;
     }
 
 #ifdef PURE_APP_HAS_VIO

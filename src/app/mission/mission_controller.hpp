@@ -17,6 +17,9 @@ class MissionController {
     // 宿主运行层检测到会话/定位基准变化或发送失败时，立即释放控制权。
     void cancel(MissionReason reason, double now_s);
 
+    // 宿主注入实机/仿真相机内参及外参（未注入时默认兼容 640x360 仿真参数）。
+    void setCameraModel(const guidance::flight::GuidanceCameraModel& cam);
+
     [[nodiscard]] MissionState state() const {
         return state_;
     }
@@ -40,6 +43,9 @@ class MissionController {
     bool poseUsable(const MissionInput& input) const;
     bool targetUsable(const MissionInput& input) const;
     bool targetGeometryOk(const guidance::flight::GuidanceTargetSample& target) const;
+    double estimateTargetRangeM(const guidance::flight::GuidanceTargetSample& target, const char** out_source = nullptr) const;
+    bool computeTargetLosNed(const MissionInput& input, Vec3& los_ned) const;
+    bool safeApproach() const;
     bool settled(const MissionInput& input, const Vec3& destination);
     bool requestDue(double now_s);
     // kLowVisual 分支：低空/碰撞几何、视觉确认与复检点。
@@ -179,6 +185,26 @@ class MissionController {
     bool strike_yaw_valid_ = false;
     Vec3 loss_hold_ned_;
     Vec3 retreat_dir_;
+
+    // 相机内参/外参（默认兼容 640x360 仿真；调用 setCameraModel() 后切换为 AR0234 960x600 标定）。
+    double cam_width_ = 640.0;
+    double cam_height_ = 360.0;
+    double cam_fx_ = 465.741;
+    double cam_fy_ = 510.0;
+    double cam_cx_ = 320.0;
+    double cam_cy_ = 180.0;
+    std::array<double, 9> cam_R_body_cam_ = {0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0};
+
+    // kSafeApproach 真机安全靠近状态。
+    double approach_range_filt_m_ = -1.0;
+    double approach_last_seen_s_ = -1.0;
+    std::uint64_t approach_last_target_boot_us_ = 0;
+    unsigned approach_jump_count_ = 0;
+    double approach_hover_elapsed_s_ = 0.0;
+    double approach_last_tick_s_ = -1.0;
+    double approach_diag_last_s_ = -1.0;
+    Vec3 approach_hold_ned_{};
+    bool has_approach_hold_ = false;
 };
 
 }  // namespace pure_uav::app::mission

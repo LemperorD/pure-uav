@@ -17,6 +17,9 @@ bool loadAppStartupConfig(const AppOptions& options, AppStartupConfig& settings,
     overrides.camera_path = options.camera_config;
     overrides.shm_vio = options.shm_vio;
     overrides.shm_timeout_ms = options.shm_timeout_ms;
+    overrides.static_init = options.static_init;
+    overrides.serial_device = options.serial_override;
+    overrides.baudrate = options.baud_override;
     if (!loadAppConfig(options.config, overrides, config, error)) {
         return false;
     }
@@ -57,9 +60,16 @@ bool loadAppStartupConfig(const AppOptions& options, AppStartupConfig& settings,
 void printAppStartupConfig(const AppOptions& options, const AppStartupConfig& settings) {
     const auto& config = settings.app;
     const auto& mission_guidance = settings.guidance;
+    const int effective_color_hz = options.color_max_hz >= 0 ? options.color_max_hz : ((!options.no_detection && config.camera_color_max_hz == 0) ? 10 : config.camera_color_max_hz);
+    const char* engage_name = settings.mission.mission.engage_mode == mission::EngageMode::kSafeApproach
+                                  ? "safe_approach"
+                                  : (settings.mission.mission.engage_mode == mission::EngageMode::kLowVisual ? "low_visual" : "standoff");
     std::printf("Configuration OK\nflight_stack: PX4\n%sodometry_send_enabled: %s\ndetection_enabled: %s\n", describeConfig(config).c_str(), (options.no_send || options.no_vio_odometry) ? "false" : (options.vio_yaw_only ? "yaw_only" : "true"), options.no_detection ? "false" : "true");
-    std::printf("camera_mode: %s\n", options.external_camera ? "external" : "managed");
+    std::printf("camera_mode: %s (color_max_hz=%d)\n", options.external_camera ? "external" : "managed", effective_color_hz);
     std::printf("mission_enabled: %s\nmission_send_enabled: %s\nmission_guidance_ready: %s\n", options.mission ? "true" : "false", options.mission && !options.no_send ? "true" : "false", options.mission && mission_guidance.loop.cam.valid() ? "true" : "false");
+    if (options.mission) {
+        std::printf("mission_engage_mode: %s\nmission_ignore_battery: %s\n", engage_name, options.ignore_battery.value_or(false) ? "true" : "false");
+    }
     std::printf("guidance_log: %s %.1f Hz %s\n", mission_guidance.log.enabled ? "enabled" : "disabled", mission_guidance.log.rate_hz, mission_guidance.log.file.empty() ? "stdout" : mission_guidance.log.file.c_str());
 }
 

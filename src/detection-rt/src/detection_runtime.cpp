@@ -15,6 +15,7 @@
 #include <thread>
 #include <utility>
 
+#include "pure_uav/stereo_roi_range.hpp"
 #include "pure_uav/target_depth_range.hpp"
 
 namespace pure_uav::detection {
@@ -73,17 +74,17 @@ void selectPrimary(FrameResult& result, PrimaryTrack& track) {
         }
         // 首次捕获时装甲板在 2~3 m 处通常只有几十像素；近处整块底座/灯带
         // 会达到 150~300 px，不能让它成为视觉制导目标。已锁定后允许框随距离变大。
-        if (!track.valid && (w > 140.0 || h > 140.0)) {
+        // 按图像高度等比缩放（360p 保持 140 px，AR0234 600p 为 233 px）。
+        const double max_init_box = std::max(140.0, static_cast<double>(result.height) * (140.0 / 360.0));
+        if (!track.valid && (w > max_init_box || h > max_init_box)) {
             return false;
         }
         // 低空正对装甲时，装甲板中心应在画面中部；贴地的底座/地面红块会落到
         // 画面下缘，首次捕获时排除。
-        // 门限原为 300，但实测正常工作的板心就在 v=294~334：相机水平安装、
-        // 机体又略高于板心，板天生落在画面下部 1/6 处。300 正好切在板上，
-        // 导致姿态差 20 px（约 2.4°）就整轮 detected=0（105916/084742/003728）。
-        // 放到 340（画面 94%）仍能挡掉贴底的横条与底座（v>=344）。
+        // 按图像高度 94.4%（340/360）等比缩放：360p 为 340 px，AR0234 600p 为 566.7 px。
         const double center_v = (static_cast<double>(box.y1) + box.y2) * 0.5;
-        if (!track.valid && center_v > 340.0) {
+        const double max_init_v = static_cast<double>(result.height) * (340.0 / 360.0);
+        if (!track.valid && center_v > max_init_v) {
             return false;
         }
         return true;
@@ -193,6 +194,7 @@ cv::Mat decodeColorFrame(const EncodedColorFrame& frame) {
 struct DetectionRuntime::Impl {
     RuntimeConfig config;
     DepthRangeCalibration range_calibration;
+    StereoCalibration stereo_calibration;
     std::unique_ptr<InferenceBackend> backend;
     mutable std::mutex mutex;
     std::condition_variable cv;
@@ -207,7 +209,8 @@ struct DetectionRuntime::Impl {
     int64_t cutoff_ns = 0, last_capture_ns = 0, last_admitted_ns = 0;
     PrimaryTrack primary_track;
 
-    Impl(const RuntimeConfig& settings, std::unique_ptr<InferenceBackend> engine, const DepthRangeCalibration& calibration) : config(settings), range_calibration(calibration), backend(std::move(engine)) {
+    Impl(const RuntimeConfig& settings, std::unique_ptr<InferenceBackend> engine, const DepthRangeCalibration& calibration, const StereoCalibration& stereo)
+        : config(settings), range_calibration(calibration), stereo_calibration(stereo), backend(std::move(engine)) {
     }
 
     void run() noexcept {
@@ -218,6 +221,10 @@ struct DetectionRuntime::Impl {
             }
             DepthRangeProjector projector;
             projector.configure(range_calibration);
+            StereoRoiRanger stereo_ranger;
+            if (!projector.configured() && stereo_calibration.valid()) {
+                stereo_ranger.configure(stereo_calibration);
+            }
             {
                 std::scoped_lock lock(mutex);
                 ready = true;
@@ -283,24 +290,39 @@ struct DetectionRuntime::Impl {
                 }
                 // selectPrimary 的“合理框”过滤使用原图尺寸；框已回映射到原图。
                 selectPrimary(result, primary_track);
-                // 同一任务持有彩色及深度，推理延迟不会换成较新的深度。
+                // 同一任务持有彩色及深度（或同 seq 双目左右目），推理延迟不会换成较新的帧。
                 const auto color_us = frame.host_ns > 0 ? static_cast<uint64_t>(frame.host_ns / 1000) : 0;
-                if (result.present && frame.width == range_calibration.color.width && frame.height == range_calibration.color.height) {
-                    const uint64_t depth_ts = depthTimestampFromColor(color_us, frame.device_us, frame.depth_device_us);
-                    const bool updated = projector.update(frame.depth_mm, depth_ts);
-                    static const bool depth_debug = std::getenv("PURE_DEPTH_DEBUG") != nullptr;
-                    if (depth_debug) {
-                        static int debug_count = 0;
-                        if (++debug_count % 5 == 1) {
-                            std::fprintf(stderr, "[depthdbg] calib=%d configured=%d depth=%dx%d type=%d empty=%d color_us=%llu dev_us=%lld depth_dev_us=%lld ts=%llu updated=%d u=%.1f v=%.1f\n", range_calibration.valid() ? 1 : 0, projector.configured() ? 1 : 0, frame.depth_mm.cols,
-                                         frame.depth_mm.rows, frame.depth_mm.type(), frame.depth_mm.empty() ? 1 : 0, static_cast<unsigned long long>(color_us), static_cast<long long>(frame.device_us), static_cast<long long>(frame.depth_device_us), static_cast<unsigned long long>(depth_ts),
-                                         updated ? 1 : 0, result.u_px, result.v_px);
+                if (projector.configured()) {
+                    if (result.present && frame.width == range_calibration.color.width && frame.height == range_calibration.color.height) {
+                        const uint64_t depth_ts = depthTimestampFromColor(color_us, frame.device_us, frame.depth_device_us);
+                        const bool updated = projector.update(frame.depth_mm, depth_ts);
+                        static const bool depth_debug = std::getenv("PURE_DEPTH_DEBUG") != nullptr;
+                        if (depth_debug) {
+                            static int debug_count = 0;
+                            if (++debug_count % 5 == 1) {
+                                std::fprintf(stderr, "[depthdbg] calib=%d configured=%d depth=%dx%d type=%d empty=%d color_us=%llu dev_us=%lld depth_dev_us=%lld ts=%llu updated=%d u=%.1f v=%.1f\n", range_calibration.valid() ? 1 : 0, projector.configured() ? 1 : 0, frame.depth_mm.cols,
+                                             frame.depth_mm.rows, frame.depth_mm.type(), frame.depth_mm.empty() ? 1 : 0, static_cast<unsigned long long>(color_us), static_cast<long long>(frame.device_us), static_cast<long long>(frame.depth_device_us), static_cast<unsigned long long>(depth_ts),
+                                             updated ? 1 : 0, result.u_px, result.v_px);
+                            }
                         }
+                    } else {
+                        projector.clear();
+                    }
+                    fillTargetDepthRange(result, projector, color_us);
+                } else if (stereo_ranger.configured() && result.present && !frame.stereo_left_gray.empty() && !frame.stereo_right_gray.empty()) {
+                    const auto sample = stereo_ranger.measure(frame.stereo_left_gray, frame.stereo_right_gray, result.u_px, result.v_px, result.w_px, result.h_px);
+                    result.has_range = sample.has_range;
+                    result.range_m = sample.has_range ? sample.range_m : 0.0;
+                    static const bool stereo_debug = std::getenv("PURE_DEPTH_DEBUG") != nullptr;
+                    if (stereo_debug) {
+                        std::fprintf(stderr, "[stereodbg] seq=%llu ok=%d r=%.3fm disp=%.2fpx ncc=%.3f margin=%.3f uv=(%.1f,%.1f) wh=(%.1f,%.1f)\n",
+                                     static_cast<unsigned long long>(frame.seq), sample.has_range ? 1 : 0, sample.range_m, sample.disparity_px, sample.ncc, sample.peak_margin,
+                                     result.u_px, result.v_px, result.w_px, result.h_px);
                     }
                 } else {
-                    projector.clear();
+                    result.has_range = false;
+                    result.range_m = 0.0;
                 }
-                fillTargetDepthRange(result, projector, color_us);
                 result.host_us = 0;
                 result.device_us = frame.device_us > 0 ? static_cast<uint64_t>(frame.device_us) : 0;
                 result.seq = frame.seq;
@@ -347,7 +369,8 @@ struct DetectionRuntime::Impl {
     }
 };
 
-DetectionRuntime::DetectionRuntime(const RuntimeConfig& config, std::unique_ptr<InferenceBackend> backend, const DepthRangeCalibration& calibration) : impl_(std::make_unique<Impl>(config, std::move(backend), calibration)) {
+DetectionRuntime::DetectionRuntime(const RuntimeConfig& config, std::unique_ptr<InferenceBackend> backend, const DepthRangeCalibration& calibration, const StereoCalibration& stereo_calibration)
+    : impl_(std::make_unique<Impl>(config, std::move(backend), calibration, stereo_calibration)) {
 }
 DetectionRuntime::~DetectionRuntime() {
     stop();
@@ -444,6 +467,15 @@ bool DetectionRuntime::submit(const EncodedColorFrame& frame, const RoiRect& roi
         owned.depth_mm.release();
         if (!frame.depth_mm.empty() && frame.depth_mm.type() == CV_16UC1 && frame.depth_mm.cols == impl_->range_calibration.depth.width && frame.depth_mm.rows == impl_->range_calibration.depth.height) {
             owned.depth_mm = frame.depth_mm.clone();
+        }
+        owned.stereo_left_gray.release();
+        owned.stereo_right_gray.release();
+        if (impl_->stereo_calibration.valid() && !frame.stereo_left_gray.empty() && !frame.stereo_right_gray.empty() &&
+            frame.stereo_left_gray.type() == CV_8UC1 && frame.stereo_right_gray.type() == CV_8UC1 &&
+            frame.stereo_left_gray.cols == impl_->stereo_calibration.left.width && frame.stereo_left_gray.rows == impl_->stereo_calibration.left.height &&
+            frame.stereo_right_gray.cols == impl_->stereo_calibration.right.width && frame.stereo_right_gray.rows == impl_->stereo_calibration.right.height) {
+            owned.stereo_left_gray = frame.stereo_left_gray.clone();
+            owned.stereo_right_gray = frame.stereo_right_gray.clone();
         }
         lock.lock();
         if (impl_->stopping || frame_epoch != impl_->epoch || frame.seq != impl_->last_seq) {

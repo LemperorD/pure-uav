@@ -13,10 +13,16 @@
 
 namespace pure_uav::app {
 
+struct MissionPortOptions {
+    bool ignore_battery = false;
+    bool skip_system_time = false;
+    bool require_ekf_pos = false;
+};
+
 // 共用 main 的 Communicator；不拥有设备、不启动线程。
 class MavlinkMissionPort final : public mission::MissionFlightPort {
   public:
-    MavlinkMissionPort(Communicator& comm, double pose_max_age_s, int heartbeat_max_age_ms, PreflightConfig preflight);
+    MavlinkMissionPort(Communicator& comm, double pose_max_age_s, int heartbeat_max_age_ms, PreflightConfig preflight, MissionPortOptions options = {});
     mission::FlightFeedback feedback(double now_s) override;
     bool send(const GuidanceCmd& command, std::uint64_t session) override;
     bool sendYawRate(float yaw_rate_rps, const Vec3& hold_ned, std::uint64_t session) override;
@@ -27,6 +33,7 @@ class MavlinkMissionPort final : public mission::MissionFlightPort {
     int pose_max_age_ms_;
     int heartbeat_max_age_ms_;
     PreflightEvaluator preflight_;
+    MissionPortOptions options_;
     std::uint64_t session_ = 0;
     std::uint64_t preflight_session_ = 0;
     bool has_preflight_session_ = false;

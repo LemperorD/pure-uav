@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -18,6 +19,12 @@ struct AppOptions {
     bool no_detection = false;
     bool external_camera = false;
     bool mission = false;
+    // 真机起飞兼容：跳过电量百分比检查（仍校验电压有效）；覆盖静止/动态初始化与彩色推流帧率。
+    std::optional<bool> ignore_battery;
+    std::optional<bool> static_init;
+    int color_max_hz = -1;
+    std::string serial_override;
+    int baud_override = 0;
     std::string mission_config = "config/mission.yaml";
     // 仿真撞击事件文件：内容为 epoch 毫秒；为空表示不启用。
     std::string strike_contact_file;
