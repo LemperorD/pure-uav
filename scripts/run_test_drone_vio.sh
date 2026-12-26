@@ -2,11 +2,11 @@
 # 单进程融合启动脚本：AR0234 双目 VIO + test_drone 自动起飞/悬停/降落（共用一条飞控串口）。
 #
 # 常用示例：
-#   ./scripts/run_test_drone_vio.sh --vio-only --static            # 先只喂 VIO 给飞控看 EKF 融合（不解锁不起飞）
-#   ./scripts/run_test_drone_vio.sh --static                       # 静态初始化 → EKF 收敛 → test_drone 起飞悬停降落
-#   ./scripts/run_test_drone_vio.sh --static --self-takeoff        # 静态初始化 + OFFBOARD 自起飞定点悬停
-#   ./scripts/run_test_drone_vio.sh --static --ignore-battery      # 台架跳过电量百分比检查
-#   ./scripts/run_test_drone_vio.sh --no-pin --static              # 关闭自动 CPU 分簇绑核
+#   ./scripts/run_test_drone_vio.sh --vio-only                     # 先只喂 VIO 给飞控看 EKF 融合（不解锁不起飞）
+#   ./scripts/run_test_drone_vio.sh                                # 静止初始化 → EKF 收敛 → test_drone 起飞悬停降落
+#   ./scripts/run_test_drone_vio.sh --self-takeoff                 # 静止初始化 + OFFBOARD 自起飞定点悬停
+#   ./scripts/run_test_drone_vio.sh --self-takeoff --ignore-battery # 台架跳过电量百分比检查
+#   ./scripts/run_test_drone_vio.sh --no-pin                       # 关闭自动 CPU 分簇绑核
 #   ./scripts/run_test_drone_vio.sh --check-config                 # 无硬件配置自检
 #
 # 除 --cpu / --gpu / --no-pin 外，其余参数全部原样传给 ./bin/test_drone_vio。
@@ -65,6 +65,11 @@ fi
 
 if [[ "$CHECK_ONLY" == "1" ]]; then
   exec "$BIN" "${PASS_ARGS[@]}"
+fi
+
+BIN_MTIME="$(stat -c %Y "$BIN" 2>/dev/null || echo 0)"
+if [[ "$BIN_MTIME" =~ ^[0-9]+$ ]] && (( BIN_MTIME > 0 )); then
+  echo "[run] 二进制: $BIN  ($(date -d @"$BIN_MTIME" '+%m-%d %H:%M:%S'))"
 fi
 
 # 自动分簇绑核与 performance 定频提示（与 run_vio_live.sh 一致）

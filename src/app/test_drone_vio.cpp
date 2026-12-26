@@ -30,12 +30,16 @@ using Clock = std::chrono::steady_clock;
 struct CliArgs {
     // test_drone 参数
     pure_uav::test_drone_app::FlightOptions flight;
-    // VIO 与通信参数
-    pure_uav::app::EmbeddedVioFeeder::Config vio;
+    // VIO 与通信参数（静止起飞场景默认静态初始化，无需晃动机身）
+    pure_uav::app::EmbeddedVioFeeder::Config vio = [] {
+        pure_uav::app::EmbeddedVioFeeder::Config cfg;
+        cfg.static_init = true;
+        return cfg;
+    }();
     std::string driver_config = "config/driver.yaml";
     std::string serial_override;
     int baud_override = 0;
-    int vio_wait_s = 60;
+    int vio_wait_s = 10;
     bool vio_only = false;
     bool check_config = false;
     bool help = false;
@@ -71,12 +75,12 @@ void printUsage(const char* program) {
         "  --serial DEV            临时覆盖飞控串口（例如 /dev/ttyS2 或 /dev/ttyACM0）\n"
         "  --baud N                临时覆盖串口波特率（例如 1500000）\n"
         "  --external-camera       复用已运行的 camera_server（默认自动启停）\n"
-        "  --static, --static-init 静态初始化（先静止 ≥2 秒再轻移触发，重力方向更准）\n"
-        "  --dynamic-init          强制动态初始化\n"
+        "  --static, --static-init 静止初始化（默认开启；地面保持静止即可自动完成，无需晃动机身）\n"
+        "  --dynamic-init          改用动态初始化\n"
         "  --online-timeoffset     开启在线 cam-IMU 时移估计\n"
         "  --no-online-timeoffset  关闭在线 cam-IMU 时移估计（AR0234 默认关闭）\n"
         "  --imu-to-body-rpy R P Y 覆盖 IMU→机体安装旋转角（ZYX 欧拉角，度）\n"
-        "  --vio-wait-s S          进入预检前等待 VIO 与 EKF 收敛的最大秒数（默认 60）\n"
+        "  --vio-wait-s S          进入预检前等待 VIO 与 EKF 收敛的最大秒数（默认 10）\n"
         "  --vio-only              只运行 VIO 并向飞控发 ODOMETRY（不进入解锁/起飞，Ctrl-C 退出）\n"
         "  --no-send-vio           后台跑 VIO 但不发 ODOMETRY（仅调试）\n"
         "  --out DIR               VIO 轨迹/位姿输出目录（默认 out/vio_takeoff_<时间戳>；空串关闭）\n"
@@ -229,17 +233,17 @@ bool waitVioAndEkfReady(pure_uav::Communicator& comm, const pure_uav::app::Embed
     constexpr uint16_t kRequiredEkfPos = pure_uav::kEstimatorPosHorizAbs | pure_uav::kEstimatorPosVertAbs;
 
     if (feeder.staticInitEnabled()) {
-        std::printf(
-            "[WAIT_VIO] 静态初始化已开启：\n"
-            "           1) 先让机体保持完全静止 ≥2 秒；\n"
-            "           2) 再果断轻移/晃动一下触发初始化（随后放稳等待 EKF 收敛）。\n");
+        std::printf("[WAIT_VIO] 静止初始化：保持机体在地面静止，等待双目 VIO 初始化与飞控 EKF 收敛（最多 %ds，无需晃动机身）…\n",
+                    timeout_s);
     } else {
-        std::printf("[WAIT_VIO] 动态初始化：请平稳移动机体产生视差以完成 VIO 初始化，随后放稳等待 EKF 收敛…\n");
+        std::printf("[WAIT_VIO] 等待 VIO 初始化与飞控 EKF 收敛（最多 %ds；地面静止可由 ZUPT 自动静初始化，也可平稳移动）…\n",
+                    timeout_s);
     }
     std::fflush(stdout);
 
     const auto start = Clock::now();
     auto next_log = start;
+    bool requested_streams = false;
     while (Clock::now() - start < std::chrono::seconds(timeout_s)) {
         if (pure_uav::test_drone_app::isInterrupted()) {
             std::printf("[WAIT_VIO] 等待 VIO 就绪时收到中断\n");
@@ -263,8 +267,8 @@ bool waitVioAndEkfReady(pure_uav::Communicator& comm, const pure_uav::app::Embed
 
         if (vio_ok && ekf_ok) {
             if (require_ekf_pos && est_fresh && (est.flags & pure_uav::kEstimatorAttitude) == 0) {
-                std::printf("[WAIT_VIO][WARN] EKF flags=%d 已置位 pos_horiz_abs+pos_vert_abs（VIO 已融合），attitude 位未置位但 ATTITUDE 遥测正常，继续进入预检\n",
-                            static_cast<int>(est.flags));
+                std::printf("[WAIT_VIO][WARN] EKF flags=%d 已置位 pos_horiz_abs+pos_vert_abs（VIO 已融合），attitude 位未置位但 ATTITUDE 遥测正常（attAge=%lldms），继续进入预检\n",
+                            static_cast<int>(est.flags), static_cast<long long>(comm.attitudeAgeMs()));
             }
             std::printf("[WAIT_VIO] ✅ VIO 与飞控 EKF 已就绪：health=OK feat=%d sent=%llu ekf_flags=%d\n",
                         st.features, static_cast<unsigned long long>(st.sent),
@@ -273,13 +277,26 @@ bool waitVioAndEkfReady(pure_uav::Communicator& comm, const pure_uav::app::Embed
             return true;
         }
 
+        if (require_ekf_pos && !requested_streams &&
+            Clock::now() - start >= std::chrono::seconds(2) &&
+            (!est_fresh || !att_fresh)) {
+            comm.requestDefaultStreams();
+            requested_streams = true;
+            std::printf("[WAIT_VIO][WARN] 飞控遥测未齐（estAge=%lldms attAge=%lldms），已重新请求默认消息流\n",
+                        static_cast<long long>(comm.estimatorStatusAgeMs()),
+                        static_cast<long long>(comm.attitudeAgeMs()));
+            std::fflush(stdout);
+        }
+
         if (Clock::now() >= next_log) {
             const int elapsed = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - start).count());
-            std::printf("[WAIT_VIO] %d/%ds init=%d health=%s feat=%d sent=%llu ekf_ok=%d(flags=%d)\n",
+            std::printf("[WAIT_VIO] %d/%ds init=%d health=%s feat=%d sent=%llu ekf_ok=%d(pos_ok=%d att_ok=%d attAge=%lldms flags=%d)\n",
                         elapsed, timeout_s, st.initialized ? 1 : 0,
                         pure_uav::toString(static_cast<pure_uav::VioHealthState>(st.health)),
                         st.features, static_cast<unsigned long long>(st.sent),
-                        ekf_ok ? 1 : 0, est_fresh ? static_cast<int>(est.flags) : -1);
+                        ekf_ok ? 1 : 0, ekf_pos_ok ? 1 : 0, att_fresh ? 1 : 0,
+                        static_cast<long long>(comm.attitudeAgeMs()),
+                        est_fresh ? static_cast<int>(est.flags) : -1);
             std::fflush(stdout);
             next_log += std::chrono::seconds(2);
         }
@@ -289,12 +306,29 @@ bool waitVioAndEkfReady(pure_uav::Communicator& comm, const pure_uav::app::Embed
     const auto st = feeder.status();
     pure_uav::EstimatorStatus est;
     const bool est_fresh = comm.getEstimatorStatus(est, estimator_max_age_ms);
+    pure_uav::Attitude att;
+    const bool att_fresh = comm.getAttitude(att, 500);
+    const bool ekf_pos_ok = est_fresh && (est.flags & kRequiredEkfPos) == kRequiredEkfPos;
+    const char* hint = "请检查 VIO 与飞控状态";
+    if (!st.initialized) {
+        hint = "VIO 尚未初始化（请保持机体静止、确认前方有纹理且未遮挡/过曝，或适当调大 --vio-wait-s）";
+    } else if (st.health != static_cast<int>(pure_uav::VioHealthState::OK) || (send_odometry && st.sent < kMinSentPoses)) {
+        hint = "VIO 健康或 ODOMETRY 外发数量不足（检查 age 是否超 max_age_ms 或视觉特征数）";
+    } else if (require_ekf_pos && !est_fresh) {
+        hint = "未收到飞控 ESTIMATOR_STATUS 遥测";
+    } else if (require_ekf_pos && !ekf_pos_ok) {
+        hint = "PX4 EKF 尚未置位 pos_horiz_abs+pos_vert_abs，请检查 EKF2_EV_CTRL 参数";
+    } else if (require_ekf_pos && !att_fresh) {
+        hint = "未收到飞控 ATTITUDE 遥测，请检查 MAVLink 流配置";
+    }
     std::fprintf(stderr,
-                 "[WAIT_VIO][ERROR] 超时（%ds）未就绪：init=%d health=%s feat=%d sent=%llu ekf_flags=%d（请检查相机运动激励或 PX4 EKF2_EV_CTRL 参数）\n",
+                 "[WAIT_VIO][ERROR] 超时（%ds）未就绪：init=%d health=%s feat=%d sent=%llu pos_ok=%d att_ok=%d(attAge=%lldms) ekf_flags=%d（%s）\n",
                  timeout_s, st.initialized ? 1 : 0,
                  pure_uav::toString(static_cast<pure_uav::VioHealthState>(st.health)),
                  st.features, static_cast<unsigned long long>(st.sent),
-                 est_fresh ? static_cast<int>(est.flags) : -1);
+                 ekf_pos_ok ? 1 : 0, att_fresh ? 1 : 0,
+                 static_cast<long long>(comm.attitudeAgeMs()),
+                 est_fresh ? static_cast<int>(est.flags) : -1, hint);
     return false;
 }
 
