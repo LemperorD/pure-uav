@@ -68,11 +68,20 @@ bool CameraServerProcess::start(const std::string& config, const std::string& ch
         return false;
     }
     posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attr;
     int status = posix_spawn_file_actions_init(&actions);
     if (status == 0) {
-        status = posix_spawn_file_actions_adddup2(&actions, ready_pipe[1], child_ready_fd);
+        status = posix_spawnattr_init(&attr);
         if (status == 0) {
-            status = posix_spawn(&pid_, argv[0], &actions, nullptr, argv.data(), environ);
+            // 独立进程组：宿主收到终端 Ctrl-C 进入 safeAbort 降落/交接时，
+            // 不让终端 SIGINT 提前杀掉 camera_server，仍由宿主 stop() 统一回收。
+            posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+            posix_spawnattr_setpgroup(&attr, 0);
+            status = posix_spawn_file_actions_adddup2(&actions, ready_pipe[1], child_ready_fd);
+            if (status == 0) {
+                status = posix_spawn(&pid_, argv[0], &actions, &attr, argv.data(), environ);
+            }
+            posix_spawnattr_destroy(&attr);
         }
         posix_spawn_file_actions_destroy(&actions);
     }

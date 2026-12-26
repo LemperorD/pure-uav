@@ -223,7 +223,10 @@ bool waitBasicPx4Heartbeat(pure_uav::Communicator& comm, int timeout_s) {
 bool waitVioAndEkfReady(pure_uav::Communicator& comm, const pure_uav::app::EmbeddedVioFeeder& feeder,
                         int timeout_s, int estimator_max_age_ms, bool require_ekf_pos, bool send_odometry) {
     constexpr uint64_t kMinSentPoses = 10;
-    constexpr uint16_t kFullEkf = pure_uav::kEstimatorAttitude | pure_uav::kEstimatorPosHorizAbs | pure_uav::kEstimatorPosVertAbs;
+    // 实机 PX4 固件上电与融合 VIO 后 ESTIMATOR_STATUS.flags 实测为 302 -> 830：
+    // pos_horiz_abs(16) + pos_vert_abs(32) + pred_pos_horiz_abs(512) 均已置位，但 bit0(attitude) 长期为 0。
+    // 姿态新鲜度与有限性由 ATTITUDE 遥测单独核验，这里严格要求绝对水平+垂直位置位。
+    constexpr uint16_t kRequiredEkfPos = pure_uav::kEstimatorPosHorizAbs | pure_uav::kEstimatorPosVertAbs;
 
     if (feeder.staticInitEnabled()) {
         std::printf(
@@ -253,9 +256,16 @@ bool waitVioAndEkfReady(pure_uav::Communicator& comm, const pure_uav::app::Embed
                             (!send_odometry || st.sent >= kMinSentPoses);
         pure_uav::EstimatorStatus est;
         const bool est_fresh = comm.getEstimatorStatus(est, estimator_max_age_ms);
-        const bool ekf_ok = !require_ekf_pos || (est_fresh && (est.flags & kFullEkf) == kFullEkf);
+        pure_uav::Attitude att;
+        const bool att_fresh = comm.getAttitude(att, 500);
+        const bool ekf_pos_ok = est_fresh && (est.flags & kRequiredEkfPos) == kRequiredEkfPos;
+        const bool ekf_ok = !require_ekf_pos || (ekf_pos_ok && att_fresh);
 
         if (vio_ok && ekf_ok) {
+            if (require_ekf_pos && est_fresh && (est.flags & pure_uav::kEstimatorAttitude) == 0) {
+                std::printf("[WAIT_VIO][WARN] EKF flags=%d 已置位 pos_horiz_abs+pos_vert_abs（VIO 已融合），attitude 位未置位但 ATTITUDE 遥测正常，继续进入预检\n",
+                            static_cast<int>(est.flags));
+            }
             std::printf("[WAIT_VIO] ✅ VIO 与飞控 EKF 已就绪：health=OK feat=%d sent=%llu ekf_flags=%d\n",
                         st.features, static_cast<unsigned long long>(st.sent),
                         est_fresh ? static_cast<int>(est.flags) : -1);

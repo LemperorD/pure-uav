@@ -791,18 +791,20 @@ bool runPreflight(TestContext& ctx) {
             ctx.log.info(Phase::kPreflight, "等待 EKF attitude 标志: flags=" + std::to_string(estimator.flags) + " ageMs=" + std::to_string(ctx.comm.estimatorStatusAgeMs()));
         }
     }
-    // 【2026-12-11】--no-pos：只要求姿态收敛。水平/垂直绝对位置是 VIO/气压融合才有的，
-    // 台架测试不装 VIO 时永远等不到，硬要求只会卡在第 18 项。
-    constexpr uint16_t kFullEstimatorFlags = kEstimatorAttitude | kEstimatorPosHorizAbs | kEstimatorPosVertAbs;
+    // 【2026-12-11】--no-pos：不要求水平/垂直绝对位置；正常模式严格要求 pos_horiz_abs + pos_vert_abs。
+    constexpr uint16_t kRequiredPosFlags = kEstimatorPosHorizAbs | kEstimatorPosVertAbs;
+    constexpr uint16_t kFullEstimatorFlags = kEstimatorAttitude | kRequiredPosFlags;
     const uint16_t required_estimator_flags = ctx.no_pos ? static_cast<uint16_t>(kEstimatorAttitude) : kFullEstimatorFlags;
     bool estimator_converged = estimator_ok && (estimator.flags & required_estimator_flags) == required_estimator_flags;
-    // 真机实测：这台飞控上电后 ESTIMATOR_STATUS 长期只报 flags=302（速度 + 相对位置 + 垂直绝对），
-    // attitude 位一直不置位，但 ATTITUDE 遥测连续正常、PX4 也能进 AUTO_LOITER。
-    // 无位置模式是台架测试，把它降级为告警；姿态本身的有限性/水平度仍由第 12、13 项把关。
-    // 若 PX4 真认为姿态无效，会在解锁时直接回 "Attitude estimate invalid"，仍然飞不起来。
-    const bool no_pos_attitude_fallback = ctx.no_pos && estimator_ok && (estimator.flags & kEstimatorAttitude) == 0;
-    if (no_pos_attitude_fallback) {
-        ctx.log.warn(Phase::kPreflight, "EKF 未报 attitude 位（flags=" + std::to_string(estimator.flags) + "），但 ATTITUDE 遥测正常；无位置台架模式按通过处理");
+    // 真机实测：这台飞控上电后 ESTIMATOR_STATUS 长期报 flags=302（无 VIO）或 flags=830（VIO 已融合，
+    // pos_horiz_abs + pos_vert_abs + pred_pos_horiz_abs 全置位），bit0(attitude) 一直不置位，
+    // 但 ATTITUDE 遥测连续正常、PX4 也能正常进 POSCTL/OFFBOARD。
+    // 因此当所需位置位均已就绪且 ATTITUDE 遥测有限正常时，仅对缺失 bit0 打告警，不拦死；
+    // 姿态有限性/水平度仍由第 12、13 项把关，PX4 侧也会在解锁时做最终姿态检查。
+    const bool required_pos_ok = ctx.no_pos || (estimator.flags & kRequiredPosFlags) == kRequiredPosFlags;
+    const bool attitude_flag_fallback = estimator_ok && required_pos_ok && attitude_finite && (estimator.flags & kEstimatorAttitude) == 0;
+    if (attitude_flag_fallback) {
+        ctx.log.warn(Phase::kPreflight, "EKF 未报 attitude 位（flags=" + std::to_string(estimator.flags) + "），但位置标志与 ATTITUDE 遥测正常；按通过处理");
         estimator_converged = true;
     }
     GlobalPosition global_pos;
@@ -901,17 +903,20 @@ bool captureGroundReference(TestContext& ctx) {
     // 记录起飞点的测距基准。此后所有相对高度都用 当前下视距离 - 该基准。
     {
         EstimatorStatus estimator;
-        constexpr uint16_t kFull = kEstimatorAttitude | kEstimatorPosHorizAbs | kEstimatorPosVertAbs;
+        constexpr uint16_t kRequiredPos = kEstimatorPosHorizAbs | kEstimatorPosVertAbs;
+        constexpr uint16_t kFull = kEstimatorAttitude | kRequiredPos;
         const uint16_t required = ctx.no_pos ? static_cast<uint16_t>(kEstimatorAttitude) : kFull;
         if (!ctx.comm.getEstimatorStatus(estimator, ctx.cfg.estimator_max_age_ms)) {
             ctx.log.error(Phase::kGroundReference, "拒绝锁定地面参考: EKF 标志未就绪 estimatorStatusAgeMs=" + std::to_string(ctx.comm.estimatorStatusAgeMs()));
             return false;
         }
         if ((estimator.flags & required) != required) {
-            // 无位置模式：这台飞控 attitude 位长期不置位（见 runPreflight 的说明），
-            // 台架测试不因此拒绝锁地面参考；水平/垂直位本来就不要求。
-            if (ctx.no_pos && (estimator.flags & kEstimatorAttitude) == 0) {
-                ctx.log.warn(Phase::kGroundReference, "EKF 未报 attitude 位（flags=" + std::to_string(estimator.flags) + "），无位置台架模式继续锁地面参考");
+            Attitude att;
+            const bool att_ok = ctx.comm.getAttitude(att, ctx.cfg.attitude_max_age_ms);
+            const bool pos_ok = ctx.no_pos || (estimator.flags & kRequiredPos) == kRequiredPos;
+            // 这台飞控 attitude 位长期不置位（见 runPreflight 说明）；所需位置位已收敛且 ATTITUDE 正常时放行。
+            if (pos_ok && att_ok && (estimator.flags & kEstimatorAttitude) == 0) {
+                ctx.log.warn(Phase::kGroundReference, "EKF 未报 attitude 位（flags=" + std::to_string(estimator.flags) + "），位置标志与 ATTITUDE 正常，继续锁地面参考");
             } else {
                 ctx.log.error(Phase::kGroundReference, "拒绝锁定地面参考: EKF 未收敛 flags=" + std::to_string(estimator.flags) + "（要求 " + std::to_string(static_cast<int>(required)) + "）");
                 return false;
