@@ -22,6 +22,9 @@ struct MarkerBackendOptions {
     double tag_size_m = 0.088;
     double tag_spacing_m = 0.0264;
     int start_id = 0;
+    // 四边形候选阶段的降采样倍率（默认 2.0，ARM 上比 1.0 快 3~5 倍且不饿死 camera_server；
+    // 亚像素角点与比特解码仍在原分辨率上进行）。
+    float aprilgrid_decimate = 2.0F;
 
     // 单个 ArUco 参数（mode == kAruco）
     int aruco_id = -1;  // -1 = 接受任意 ID（取画面面积最大的一个）

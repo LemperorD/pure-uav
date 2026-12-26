@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <opencv2/core/utility.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 #include <string>
@@ -22,6 +23,7 @@
 
 #include "camera_geometry.hpp"
 #include "camera_shm.hpp"
+#include "cpu_affinity.hpp"
 #include "detection_runtime.hpp"
 #include "detection_types.hpp"
 #include "camera_config.hpp"
@@ -543,6 +545,7 @@ void usage() {
                  "  --camera-config FILE 相机服务配置（默认 config/camera.yaml）\n"
                  "  --aprilgrid       用 Kalibr AprilGrid(6x6 36h11, 8.8cm/2.64cm) 替代 YOLO 测制导\n"
                  "  --aprilgrid-spec  自定义 AprilGrid 参数 COLS,ROWS,TAG_M,SPACING_M[,START_ID]\n"
+                 "  --aprilgrid-decimate F 四边形粗检降采样倍率（1.0..4.0，默认 2.0，越低越远但越慢）\n"
                  "  --aruco           用单个 ArUco(DICT_4X4_50, 默认 0.18m) 替代 YOLO 测制导\n"
                  "  --aruco-id N      锁定特定 ArUco ID（默认 -1 不限）\n"
                  "  --aruco-size M    ArUco 物理边长 m（默认 0.18）\n"
@@ -597,6 +600,14 @@ int main(int argc, char** argv) {
             std::string spec_err;
             if (!pure_uav::detection::parseAprilGridSpec(requireValue("--aprilgrid-spec"), marker_opts, spec_err)) {
                 std::fprintf(stderr, "[error] %s\n", spec_err.c_str());
+                return 2;
+            }
+        } else if (arg == "--aprilgrid-decimate") {
+            use_marker = true;
+            marker_opts.mode = pure_uav::detection::MarkerMode::kAprilGrid;
+            marker_opts.aprilgrid_decimate = static_cast<float>(std::atof(requireValue("--aprilgrid-decimate").c_str()));
+            if (!std::isfinite(marker_opts.aprilgrid_decimate) || marker_opts.aprilgrid_decimate < 1.0F || marker_opts.aprilgrid_decimate > 4.0F) {
+                std::fprintf(stderr, "[error] --aprilgrid-decimate 必须在 [1.0, 4.0] 内\n");
                 return 2;
             }
         } else if (arg == "--aruco") {
@@ -717,12 +728,20 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[error] 当前 OpenCV 构建缺少 opencv2/aruco.hpp，无法使用 --aprilgrid/--aruco\n");
             return 2;
         }
-        std::fprintf(stderr, "[detect_rt] marker=%s\n", pure_uav::detection::describeMarkerBackend(marker_opts).c_str());
+        // 标记检测走 CPU：限制 OpenCV 单线程避免占满所有核导致 camera_server 掉帧与过热降频，
+        // 同时适当放宽帧龄上限（默认 400 ms），避免偶发耗时抖动把所有帧判 stale 停更。
+        cv::setNumThreads(1);
+        if (cfg.max_age_ms < 400) {
+            cfg.max_age_ms = 400;
+        }
+        std::fprintf(stderr, "[detect_rt] marker=%s max_age_ms=%d\n", pure_uav::detection::describeMarkerBackend(marker_opts).c_str(), cfg.max_age_ms);
     }
     if (check_config) {
         std::fprintf(stderr, "[detect_rt] 配置有效（未加载模型、未连接相机服务）\n");
         return 0;
     }
+    // 经 run_test_guidance.sh 拉起时，父进程已绑到 PURE_VIO_CPUS，子进程迁回 PURE_CAM_CPUS 避免和 VIO 抢大核。
+    pure_uav::applyCpuAffinityFromEnv("PURE_CAM_CPUS", "detect_rt");
 
     if (stream_fps < 1.0 || stream_fps > 60.0) {
         std::fprintf(stderr, "[error] --stream-fps 必须在 [1,60] 内\n");

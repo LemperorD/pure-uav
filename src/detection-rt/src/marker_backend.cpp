@@ -224,11 +224,13 @@ class MarkerBackend final : public InferenceBackend {
             dict_ = cv::aruco::getPredefinedDictionary(cv::aruco::DICT_APRILTAG_36h11);
             params_ = cv::aruco::DetectorParameters::create();
             // Kalibr AprilGrid 四角带黑色连接方格，必须使用 CORNER_REFINE_APRILTAG 才能稳定检出。
+            // 降采样倍率（默认 2.0）只作用于粗找四边形阶段，大幅降低 ARM 耗时并避免抢占 camera_server。
             params_->cornerRefinementMethod = cv::aruco::CORNER_REFINE_APRILTAG;
-            params_->aprilTagQuadDecimate = 1.0F;
+            params_->aprilTagQuadDecimate = std::clamp(options_.aprilgrid_decimate, 1.0F, 4.0F);
             params_->aprilTagQuadSigma = 0.0F;
-            params_->aprilTagMinClusterPixels = 4;
-            params_->minMarkerPerimeterRate = 0.005;
+            params_->aprilTagMinClusterPixels = 15;
+            params_->aprilTagMinWhiteBlackDiff = 18;
+            params_->minMarkerPerimeterRate = 0.03;
             params_->maxMarkerPerimeterRate = 4.0;
             params_->perspectiveRemovePixelPerCell = 8;
             params_->perspectiveRemoveIgnoredMarginPerCell = 0.25;
@@ -391,7 +393,24 @@ class MarkerBackend final : public InferenceBackend {
                     return;
                 }
             }
-            // PnP 未收敛或板心不在画面内：不退回乱跳的局部子框，本帧按无目标处理。
+            // PnP 未收敛或板心不在画面内：不退回乱跳的局部子框，本帧按无目标处理（1 Hz 诊断日志）。
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_diag_log_ >= std::chrono::seconds(1)) {
+                last_diag_log_ = now;
+                double cu = -1.0, cv_px = -1.0, dist = 0.0;
+                if (sol.ok) {
+                    std::vector<cv::Point3f> c3{{0.0F, 0.0F, 0.0F}};
+                    std::vector<cv::Point2f> c2;
+                    cv::projectPoints(c3, sol.rvec, sol.tvec, K_, D_, c2);
+                    if (!c2.empty()) {
+                        cu = c2[0].x;
+                        cv_px = c2[0].y;
+                    }
+                    dist = cv::norm(sol.tvec);
+                }
+                std::fprintf(stderr, "[marker] 检到 %zu 个 Tag，但板心/PnP 未通过: pnp_ok=%d rms=%.2fpx r=%.2fm center=(%.0f,%.0f)\n",
+                             unique_idx.size(), sol.ok ? 1 : 0, sol.rms_px, dist, cu, cv_px);
+            }
             return;
         }
 
@@ -474,6 +493,7 @@ class MarkerBackend final : public InferenceBackend {
     cv::Ptr<cv::aruco::DetectorParameters> params_;
     cv::Mat K_;
     cv::Mat D_;
+    mutable std::chrono::steady_clock::time_point last_diag_log_{};
 };
 
 #endif  // PURE_DETECTION_HAS_ARUCO
@@ -513,10 +533,11 @@ bool parseAprilGridSpec(const std::string& spec, MarkerBackendOptions& options, 
 std::string describeMarkerBackend(const MarkerBackendOptions& options) {
     char buf[256];
     if (options.mode == MarkerMode::kAprilGrid) {
-        std::snprintf(buf, sizeof(buf), "aprilgrid %dx%d tag=%.4fm spacing=%.4fm ids=%d..%d box_w=%.3fm pnp=%s",
+        std::snprintf(buf, sizeof(buf), "aprilgrid %dx%d tag=%.4fm spacing=%.4fm ids=%d..%d dec=%.1f box_w=%.3fm pnp=%s",
                       options.grid_cols, options.grid_rows, options.tag_size_m, options.tag_spacing_m,
                       options.start_id, options.start_id + options.grid_cols * options.grid_rows - 1,
-                      options.virtual_box_width_m, options.camera.valid() ? "on" : "off");
+                      static_cast<double>(options.aprilgrid_decimate), options.virtual_box_width_m,
+                      options.camera.valid() ? "on" : "off");
     } else {
         std::snprintf(buf, sizeof(buf), "aruco DICT_4X4_50 id=%s size=%.3fm box_w=%.3fm pnp=%s",
                       options.aruco_id >= 0 ? std::to_string(options.aruco_id).c_str() : "any",
