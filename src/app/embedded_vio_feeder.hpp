@@ -96,6 +96,7 @@ class EmbeddedVioFeeder {
     std::string resolved_vio_path_;
     camera::CaptureConfig capture_;
     VioEstimator::Options vio_opt_;
+    std::array<double, 3> imu_to_body_rpy_deg_{0.0, 0.0, 0.0};
     VioPublicationPolicy pub_policy_;
     ShmCameraSource::Config shm_cfg_;
     int max_age_ms_ = 150;

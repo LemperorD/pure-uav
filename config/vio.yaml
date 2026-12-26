@@ -6,9 +6,12 @@ vio:
   static_init: false
   # AR0234 硬件同步，固定时移由标定链 timeshift_cam_imu (+5.58 ms) 给出。
   online_timeoffset: false
-  # IMU 焊在 AR0234 相机板上，IMU 系 -> 机体系的安装旋转（度，ZYX 顺序）。
-  # 装机后按实际安装姿态更新；全 0 表示 IMU 与机体对齐。
-  imu_to_body_rpy: [0.0, 0.0, 0.0]
+  # IMU 焊在 AR0234 相机板上（T_imu_cam≈I，IMU 系为光学 RDF：+X右、+Y下、+Z前），
+  # 需映射到机体 FRD（+X前、+Y右、+Z下），顺序为 ZYX 欧拉角 [roll, pitch, yaw]（度）。
+  # 标定溯源：由 2026-12-26 实机静止 pose.csv 首帧四元数 + PX4 log_98 地面倾角（roll=+0.1°, pitch=-2.7°）
+  # 联合反算：相机正装朝前、相对机体上仰 +7.47°、横滚 +1.36°。
+  # （水平 0° 仰角正装朝前基准值为 [90.0, 0.0, 90.0]；如拆装改变支架角度需重新核验。）
+  imu_to_body_rpy: [97.47, -1.36, 89.93]
   input:
     shm_vio: /pure_uav_camera_vio
   pose:

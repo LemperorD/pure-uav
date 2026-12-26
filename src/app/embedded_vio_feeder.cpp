@@ -102,9 +102,11 @@ bool EmbeddedVioFeeder::loadConfig(const Config& cfg, std::string& error) {
         readKey(vio, "init_vel_zero", vio_opt_.init_vel_zero);
         readKey(vio, "static_init", vio_opt_.static_init);
         readKey(vio, "online_timeoffset", vio_opt_.estimate_camera_timeoffset);
+        imu_to_body_rpy_deg_ = {0.0, 0.0, 0.0};
         if (vio["imu_to_body_rpy"]) {
             const auto rpy = vio["imu_to_body_rpy"].as<std::vector<double>>();
             require(rpy.size() == 3U, "vio.imu_to_body_rpy must be [roll_deg, pitch_deg, yaw_deg]");
+            imu_to_body_rpy_deg_ = {rpy[0], rpy[1], rpy[2]};
             vio_opt_.R_imu_to_body = rpyDegToMatrix(rpy[0], rpy[1], rpy[2]);
         }
 
@@ -117,6 +119,7 @@ bool EmbeddedVioFeeder::loadConfig(const Config& cfg, std::string& error) {
         }
         if (cfg.imu_to_body_rpy_deg.has_value()) {
             const auto& rpy = *cfg.imu_to_body_rpy_deg;
+            imu_to_body_rpy_deg_ = rpy;
             vio_opt_.R_imu_to_body = rpyDegToMatrix(rpy[0], rpy[1], rpy[2]);
         }
 
@@ -166,12 +169,13 @@ void EmbeddedVioFeeder::printConfig() const {
         "  camera_config : %s (%dx%d@%d depth=%d)\n"
         "  vio_config    : %s\n"
         "  vio_calib_dir : %s\n"
-        "  vio_options   : static_init=%s online_timeoffset=%s init_vel_zero=%s send_odometry=%s\n"
+        "  vio_options   : static_init=%s online_timeoffset=%s init_vel_zero=%s send_odometry=%s imu_to_body_rpy=[%.2f,%.2f,%.2f]\n"
         "  vio_shm       : %s (timeout=%d ms, external_camera=%s)\n",
         resolved_camera_path_.c_str(), capture_.width, capture_.height, capture_.fps, capture_.use_depth ? 1 : 0,
         resolved_vio_path_.c_str(), vio_opt_.config_dir.c_str(),
         vio_opt_.static_init ? "true" : "false", vio_opt_.estimate_camera_timeoffset ? "true" : "false",
         vio_opt_.init_vel_zero ? "true" : "false", user_cfg_.send_odometry ? "true" : "false",
+        imu_to_body_rpy_deg_[0], imu_to_body_rpy_deg_[1], imu_to_body_rpy_deg_[2],
         shm_cfg_.channel.c_str(), shm_cfg_.timeout_ms, user_cfg_.external_camera ? "true" : "false");
 }
 
@@ -397,13 +401,16 @@ void EmbeddedVioFeeder::publisherLoop() {
             EstimatorStatus est;
             const bool est_ok = comm_->getEstimatorStatus(est, 1000);
             char pos_buf[64];
+            char vel_buf[64];
             if (snap_copy.pose.timestamp_us > 0) {
                 std::snprintf(pos_buf, sizeof(pos_buf), "(%+.2f,%+.2f,%+.2f)m", snap_copy.pose.x, snap_copy.pose.y, snap_copy.pose.z);
+                std::snprintf(vel_buf, sizeof(vel_buf), "(%+.2f,%+.2f,%+.2f)m/s", snap_copy.pose.vx, snap_copy.pose.vy, snap_copy.pose.vz);
             } else {
                 std::snprintf(pos_buf, sizeof(pos_buf), "(-,-,-)m");
+                std::snprintf(vel_buf, sizeof(vel_buf), "(-,-,-)m/s");
             }
-            std::printf("[VIO] 位置=%s 发飞控=%.1fHz IMU=%.1fHz Cam=%.1fHz | health=%s feat=%d sent=%llu err=%llu blk=%llu age=%.1fms ekf_flags=%d\n",
-                        pos_buf, out_hz, stats.imu_hz, cam_hz,
+            std::printf("[VIO] 位置=%s 速度=%s 发飞控=%.1fHz IMU=%.1fHz Cam=%.1fHz | health=%s feat=%d sent=%llu err=%llu blk=%llu age=%.1fms ekf_flags=%d\n",
+                        pos_buf, vel_buf, out_hz, stats.imu_hz, cam_hz,
                         toString(static_cast<VioHealthState>(snap_copy.health)), snap_copy.features,
                         static_cast<unsigned long long>(sent), static_cast<unsigned long long>(send_errors),
                         static_cast<unsigned long long>(non_dup_blocked), capture_age_ms,
