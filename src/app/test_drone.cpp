@@ -28,6 +28,9 @@
 
 #include "common/mavlink.h"
 #include "communicator.hpp"
+#ifdef PURE_TEST_DRONE_LIBRARY
+#include "test_drone_flight.hpp"
+#endif
 
 namespace {
 
@@ -496,8 +499,10 @@ class Logger {
 // ============================================================================
 
 struct TestContext {
+    explicit TestContext(Communicator& communicator) : comm(communicator) {
+    }
     TestDroneConfig cfg;
-    Communicator comm;
+    Communicator& comm;
     Logger log;
     std::uint64_t reconnect_count = 0;
     double ground_range_m = 0.0;  // 起飞点静止时采样的下视测距基准（m）
@@ -513,6 +518,10 @@ struct TestContext {
     bool no_pos = false;
     // 台架测试：BAT1_CAPACITY/BAT1_N_CELLS 没配时 PX4 会报 remaining=0%，但电压正常。
     bool ignore_battery = false;
+    // 由外部融合程序（test_drone_vio）提前打开同一条串口时置为 true。
+    bool comm_already_started = false;
+    // AR0234 使用相机内置硬件时钟，不依赖飞控 SYSTEM_TIME。
+    bool skip_system_time_check = false;
 };
 
 std::string fixed(double value, int precision = 2) {
@@ -644,21 +653,25 @@ void computeFlowHoldVelocity(const LocalPosition& position, double anchor_x, dou
 // ============================================================================
 
 bool waitLink(TestContext& ctx) {
-    const std::string path = findConfigFile("config/driver.yaml");
-    CommConfig comm_cfg;
-    if (!loadCommConfig(path, comm_cfg)) {
-        ctx.log.error(Phase::kWaitLink, "通信配置加载失败: " + path);
-        return false;
-    }
+    if (!ctx.comm_already_started) {
+        const std::string path = findConfigFile("config/driver.yaml");
+        CommConfig comm_cfg;
+        if (!loadCommConfig(path, comm_cfg)) {
+            ctx.log.error(Phase::kWaitLink, "通信配置加载失败: " + path);
+            return false;
+        }
 
-    ctx.comm.setSystemId(2);
-    ctx.comm.setComponentId(1);
-    if (!ctx.comm.start(comm_cfg)) {
-        ctx.log.error(Phase::kWaitLink, "串口打开失败: device=" + comm_cfg.device + " baud=" + std::to_string(comm_cfg.baudrate));
-        return false;
-    }
+        ctx.comm.setSystemId(2);
+        ctx.comm.setComponentId(1);
+        if (!ctx.comm.start(comm_cfg)) {
+            ctx.log.error(Phase::kWaitLink, "串口打开失败: device=" + comm_cfg.device + " baud=" + std::to_string(comm_cfg.baudrate));
+            return false;
+        }
 
-    ctx.log.info(Phase::kWaitLink, "串口已打开: device=" + comm_cfg.device + " baud=" + std::to_string(comm_cfg.baudrate));
+        ctx.log.info(Phase::kWaitLink, "串口已打开: device=" + comm_cfg.device + " baud=" + std::to_string(comm_cfg.baudrate));
+    } else {
+        ctx.log.info(Phase::kWaitLink, "复用已打开的飞控串口（与 VIO 共用同一 Communicator），复核遥测就绪…");
+    }
     const auto start = Clock::now();
     auto next_log = start;
     bool requested_streams = false;
@@ -681,9 +694,8 @@ bool waitLink(TestContext& ctx) {
         DistanceDown distance_down;
         const bool distance_down_ok = ctx.comm.getDistanceDown(distance_down, ctx.cfg.altitude_max_age_ms);
 
-        // --no-pos 不要求 SYSTEM_TIME：它是给 VIO 做时间同步的，台架测起飞用不上；
-        // 真机上有些链路配置根本不下发这条消息，硬等会让 WAIT_LINK 10 s 超时退出。
-        const bool system_ok = ctx.no_pos ? true : (system_age >= 0 && system_age <= ctx.cfg.system_time_max_age_ms);
+        // --no-pos 或使用相机内置 IMU 时不强制要求 SYSTEM_TIME。
+        const bool system_ok = (ctx.no_pos || ctx.skip_system_time_check) ? true : (system_age >= 0 && system_age <= ctx.cfg.system_time_max_age_ms);
         const bool ready = connected && locked && px4 && heartbeat_age >= 0 && heartbeat_age <= ctx.cfg.heartbeat_max_age_ms && attitude_age >= 0 && attitude_age <= ctx.cfg.attitude_max_age_ms && local_age >= 0 && local_age <= ctx.cfg.local_position_max_age_ms && distance_down_ok && system_ok && battery_seen;
         if (ready) {
             ctx.reconnect_count = ctx.comm.reconnectCount();
@@ -822,7 +834,7 @@ bool runPreflight(TestContext& ctx) {
     setCheck(checks, 3, "heartbeat_fresh", ctx.comm.lastHeartbeatAgeMs() >= 0 && ctx.comm.lastHeartbeatAgeMs() <= ctx.cfg.heartbeat_max_age_ms, "lastHeartbeatAgeMs=" + std::to_string(ctx.comm.lastHeartbeatAgeMs()));
     setCheck(checks, 4, "attitude_fresh", attitude_ok, "attitudeAgeMs=" + std::to_string(ctx.comm.attitudeAgeMs()));
     setCheck(checks, 5, "local_position_fresh", position_ok, "localPositionAgeMs=" + std::to_string(ctx.comm.localPositionAgeMs()));
-    setCheck(checks, 6, "system_time_fresh", ctx.no_pos || system_time_ok, "systemTimeAgeMs=" + std::to_string(ctx.comm.systemTimeAgeMs()));
+    setCheck(checks, 6, "system_time_fresh", ctx.no_pos || ctx.skip_system_time_check || system_time_ok, "systemTimeAgeMs=" + std::to_string(ctx.comm.systemTimeAgeMs()));
     setCheck(checks, 7, "not_armed", !ctx.comm.isArmed(), "isArmed=1");
     setCheck(checks, 8, "mode_safe", mode_safe, "mode=" + modeText(ctx.comm));
     setCheck(checks, 9, "battery_received", battery_ok, "batteryCount=" + std::to_string(ctx.comm.getCountBattery()));
@@ -2123,22 +2135,7 @@ bool parseArgs(int argc, char** argv, Args& args, std::string& error) {
     return true;
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
-    Args args;
-    std::string parse_error;
-    if (!parseArgs(argc, argv, args, parse_error)) {
-        std::fprintf(stderr, "%s\n", parse_error.c_str());
-        usage(argv[0]);
-        return 2;
-    }
-    if (args.help) {
-        usage(argv[0]);
-        return 0;
-    }
-
-    TestContext ctx;
+int runTestDroneFlow(TestContext& ctx, Args args, bool manage_comm_stop) {
     std::string log_error;
     if (!ctx.log.open(log_error)) {
         std::fprintf(stderr, "日志文件打开失败，继续使用控制台日志: %s\n", log_error.c_str());
@@ -2166,8 +2163,10 @@ int main(int argc, char** argv) {
         ctx.log.warn(Phase::kConfig, "无位置模式：不要求 VIO/绝对水平位置；光流局部 x/y 可用时自动用于水平保持，不可用时仅零速度会漂");
     }
 
-    std::signal(SIGINT, onSignal);
-    std::signal(SIGTERM, onSignal);
+    if (!ctx.comm_already_started) {
+        std::signal(SIGINT, onSignal);
+        std::signal(SIGTERM, onSignal);
+    }
 
     if (!waitLink(ctx)) {
         return 1;
@@ -2249,7 +2248,75 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    ctx.comm.stop();
+    if (manage_comm_stop) {
+        ctx.comm.stop();
+    }
     ctx.log.info(Phase::kDone, "test_drone 完成");
     return 0;
 }
+
+}  // namespace
+
+#ifndef PURE_TEST_DRONE_LIBRARY
+int main(int argc, char** argv) {
+    Args args;
+    std::string parse_error;
+    if (!parseArgs(argc, argv, args, parse_error)) {
+        std::fprintf(stderr, "%s\n", parse_error.c_str());
+        usage(argv[0]);
+        return 2;
+    }
+    if (args.help) {
+        usage(argv[0]);
+        return 0;
+    }
+
+    Communicator comm;
+    TestContext ctx(comm);
+    return runTestDroneFlow(ctx, args, true);
+}
+#else
+namespace pure_uav::test_drone_app {
+
+bool validateTestDroneConfigFile(const std::string& config_path, int& out_link_timeout_s, int& out_estimator_max_age_ms, std::string& resolved_path, std::string& error) {
+    resolved_path = findConfigFile(config_path);
+    TestDroneConfig cfg;
+    if (!loadConfig(resolved_path, cfg, error)) {
+        return false;
+    }
+    out_link_timeout_s = cfg.link_timeout_s;
+    out_estimator_max_age_ms = cfg.estimator_max_age_ms;
+    return true;
+}
+
+void installSignalHandlers() {
+    g_interrupted = 0;
+    std::signal(SIGINT, onSignal);
+    std::signal(SIGTERM, onSignal);
+    std::signal(SIGPIPE, SIG_IGN);
+}
+
+bool isInterrupted() {
+    return interrupted();
+}
+
+void requestStop() {
+    g_interrupted = 1;
+}
+
+int runFlightWithOpenLink(Communicator& comm, const FlightOptions& options) {
+    TestContext ctx(comm);
+    ctx.comm_already_started = true;
+    ctx.skip_system_time_check = options.skip_system_time_check;
+    Args args;
+    args.config = options.config;
+    args.self_takeoff = options.self_takeoff;
+    args.no_pos = options.no_pos;
+    args.ignore_battery = options.ignore_battery;
+    args.climb_out_x = options.climb_out_x;
+    args.climb_out_y = options.climb_out_y;
+    return runTestDroneFlow(ctx, args, false);
+}
+
+}  // namespace pure_uav::test_drone_app
+#endif

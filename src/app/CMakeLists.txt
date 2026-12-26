@@ -126,6 +126,34 @@ target_link_libraries(guidance_example PRIVATE guidance_application)
 add_executable(test_drone test_drone.cpp)
 target_link_libraries(test_drone PRIVATE communicate)
 
+# 单进程融合真机测试：内嵌 AR0234 VIO + test_drone 起飞流程，共用同一条飞控串口。
+if(TARGET app_support)
+  add_executable(
+    test_drone_vio test_drone_vio.cpp embedded_vio_feeder.cpp test_drone.cpp
+  )
+  target_compile_definitions(test_drone_vio PRIVATE PURE_TEST_DRONE_LIBRARY=1)
+  if(PURE_VIO_PERF_FLAGS)
+    target_compile_options(test_drone_vio PRIVATE ${PURE_VIO_PERF_FLAGS})
+  endif()
+  target_link_libraries(
+    test_drone_vio PRIVATE app_support pure_vio_runtime pure_camera_process
+  )
+  set_target_properties(
+    test_drone_vio PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/bin
+  )
+  if(TARGET camera_server)
+    add_dependencies(test_drone_vio camera_server)
+  endif()
+  add_test(
+    NAME test_drone_vio_config
+    COMMAND $<TARGET_FILE:test_drone_vio> --check-config
+  )
+  set_tests_properties(
+    test_drone_vio_config
+    PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 15
+  )
+endif()
+
 # 可执行文件统一放到 <仓库>/bin（与 test/CMakeLists.txt 的 TEST_OUTPUT_DIR 一致）， 这样文档里的
 # `./bin/main` / `./bin/guidance_example` / `./bin/test_drone` 在 Windows 与 WSL
 # 上都成立。
