@@ -37,9 +37,9 @@ struct Options {
     bool quiet = false;
 
     // 估计器开关：保留调试时使用的所有对照组合。
-    bool online_timeoffset = true;
+    bool online_timeoffset = false;
     int init_threads = 0;  // 0 使用配置文件；1 用于可复现回放。
-    bool use_depth_init = true;
+    bool use_depth_init = false;
     bool init_vel_zero = true;
     bool static_init = false;
     bool dump_params = false;

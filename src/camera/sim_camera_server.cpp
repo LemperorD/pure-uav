@@ -197,7 +197,7 @@ class Bridge {
             vio_meta.depth_bytes = static_cast<uint32_t>(depth_mm.size() * sizeof(uint16_t));
             vio_meta.flags = pure_uav::camera::kFrameHasDepth;
         }
-        const bool left_ok = vio_.publish(vio_meta, left_gray.data(), depth_mm.empty() ? nullptr : reinterpret_cast<const uint8_t*>(depth_mm.data()), nullptr);
+        const bool left_ok = vio_.publish(vio_meta, left_gray.data(), nullptr, nullptr, depth_mm.empty() ? nullptr : reinterpret_cast<const uint8_t*>(depth_mm.data()), nullptr);
 
         pure_uav::camera::FrameMeta right_meta;
         right_meta.seq = seq;
@@ -207,7 +207,7 @@ class Bridge {
         right_meta.gray_bytes = static_cast<uint32_t>(gray.size());
         right_meta.width = static_cast<uint32_t>(width);
         right_meta.height = static_cast<uint32_t>(height);
-        const bool right_ok = vio_right_.publish(right_meta, gray.data(), nullptr, nullptr);
+        const bool right_ok = vio_right_.publish(right_meta, gray.data(), nullptr, nullptr, nullptr, nullptr);
 
         if (!left_ok || !right_ok) {
             ++dropped_;
@@ -273,7 +273,7 @@ class Bridge {
             color_meta.depth_bytes = static_cast<uint32_t>(depth_mm.size() * sizeof(uint16_t));
             color_meta.flags = pure_uav::camera::kFrameHasDepth;
         }
-        if (!color_.publish(color_meta, nullptr, depth_mm.empty() ? nullptr : reinterpret_cast<const uint8_t*>(depth_mm.data()), rgb.data())) {
+        if (!color_.publish(color_meta, nullptr, nullptr, nullptr, depth_mm.empty() ? nullptr : reinterpret_cast<const uint8_t*>(depth_mm.data()), rgb.data())) {
             ++dropped_;
         } else {
             ++published_;

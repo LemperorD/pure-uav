@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <thread>
 
+#include "device_clock.hpp"
 #include "fcu_clock.hpp"
 #include "live_timing.hpp"
 
@@ -48,6 +49,7 @@ struct VioRuntime::Impl {
     mutable std::mutex publication_mutex;
     VioPoseSnapshot snapshot;
     FcuClock clock;
+    DeviceClock camera_clock;  // 相机内置 IMU/曝光同源时基
     mutable std::mutex stats_mutex;
     Stats cached_stats;
     std::mutex startup_mutex;
@@ -89,8 +91,11 @@ void VioRuntime::Impl::run() noexcept {
         VioEstimator estimator(options);
         if (!estimator.ok()) throw std::runtime_error(estimator.error());
         clock.reset();
+        camera_clock.reset();
+        const bool camera_imu = frames.cameraImu();
         ImuTimestampFilter filter;
         std::optional<VioFrame> pending;
+        std::optional<VioFrame> camera_pending;
         uint64_t mapped_us = 0, last_raw_us = 0, last_fed_us = 0, first_fed_us = 0, last_pose_us = 0;
         uint64_t session = imu.session();
         uint64_t source_drops = imu.dropped();
@@ -109,8 +114,10 @@ void VioRuntime::Impl::run() noexcept {
             ++st.timebase_resets;
             cutoff_ns = std::max(cutoff_ns, cutoff);
             clock.reset();
+            camera_clock.reset();
             filter.reset();
             pending.reset();
+            camera_pending.reset();
             frames.discardBefore(cutoff_ns);
             mapped_us = last_raw_us = last_fed_us = first_fed_us = last_pose_us = 0;
             rate_window.clear();
@@ -186,6 +193,10 @@ void VioRuntime::Impl::run() noexcept {
                 }
                 last_raw_us = item.imu.timestamp_us;
                 updateRate(item.imu.timestamp_us);
+                if (camera_imu) {
+                    // 相机内置 IMU 才是估计器输入；飞控 IMU 只用来建时钟映射与 ZUPT 解锁状态。
+                    continue;
+                }
                 ImuSample sample = item.imu;
                 // Never reconstruct the grid from the requested rate. Wait until
                 // the source timestamps provide an actual rate measurement.
@@ -208,6 +219,153 @@ void VioRuntime::Impl::run() noexcept {
                 if (first_fed_us == 0) first_fed_us = fcu_us;
             }
             if (imu.session() != session) continue;
+            const auto publishImage = [&](const VioFrame& frame, uint64_t image_unix_us, bool clock_ready) {
+                const int64_t image_host_ns = frame.host_ns;
+                const auto feed_t0 = std::chrono::steady_clock::now();
+                const bool fed = frame.gray_right.empty() ? estimator.feedImage(frame.gray, image_unix_us)
+                                                          : estimator.feedStereo(frame.gray, frame.gray_right, image_unix_us);
+                const auto feed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - feed_t0).count();
+                static const bool time_debug = std::getenv("PURE_VIO_TIME") != nullptr;
+                if (time_debug) {
+                    std::fprintf(stderr, "[viotime] feed=%.1f ms depth=%d frames_fed=%llu dropped=%llu\n", feed_ms, frame.depth_mm.empty() ? 0 : 1, static_cast<unsigned long long>(st.frames_fed), static_cast<unsigned long long>(st.frames_dropped));
+                }
+                if (fed)
+                    ++st.frames_fed;
+                else
+                    ++st.frames_dropped;
+                if (!estimator.ok()) throw std::runtime_error(estimator.error());
+                if (clock_ready && estimator.initialized()) recovering = false;
+                VisionPose pose;
+                const auto health = estimator.healthReport();
+                const bool can_publish = !recovering && clock_ready && estimator.publishable();
+                std::lock_guard<std::mutex> lock(publication_mutex);
+                snapshot.health = static_cast<int>(health.state);
+                snapshot.features = health.features;
+                if (fed && estimator.initialized() && estimator.getLatestPose(pose) && pose.timestamp_us != last_pose_us && imu.session() == session) {
+                    last_pose_us = pose.timestamp_us;
+                    snapshot.pose = pose;
+                    snapshot.rebuilds = estimator.rebuildCount();
+                    snapshot.session = session;
+                    snapshot.timebase_generation = generation.load();
+                    snapshot.sample_host_ns = image_host_ns;
+                    snapshot.produced_host_ns = nowNs();
+                    snapshot.valid = can_publish;
+                    const bool ok = health.state == VioHealthState::OK;
+                    snapshot.quality = ok ? policy.quality_ok : policy.quality_degraded;
+                    snapshot.pos_sigma_m = ok ? policy.pos_sigma_ok_m : policy.pos_sigma_degraded_m;
+                    snapshot.vel_sigma_mps = ok ? policy.vel_sigma_ok_mps : policy.vel_sigma_degraded_mps;
+                    ++st.poses;
+                    if (!can_publish) ++st.blocked;
+                }
+                // 【2026-12-06】2 s 一次的状态诊断：区分"视觉没更新"和"速度自己飞了"。
+                // 只在真机/仿真排查时看，开销可忽略（2 s 一行）。
+                {
+                    static int64_t dbg_last_ns = -1;
+                    static long long p_calls = 0, p_feat = 0, p_chi2 = 0, p_upd = 0, p_rows = 0, p_clean = 0, p_tri = 0;
+                    const int64_t now = nowNs();
+                    if (dbg_last_ns < 0 || now - dbg_last_ns > 2000000000LL) {
+                        const bool first = dbg_last_ns < 0;
+                        dbg_last_ns = now;
+                        long long calls = 0, feat = 0, chi2 = 0, upd = 0, rows = 0, clean = 0, tri = 0;
+                        estimator.msckfStats(calls, feat, chi2, upd, rows, clean, tri);
+                        VioEstimator::RawState raw;
+                        const bool has_raw = estimator.getLatestRawState(raw);
+                        const auto report = estimator.healthReport();
+                        const double vx = has_raw ? raw.v_IinG.x() : 0.0;
+                        const double vy = has_raw ? raw.v_IinG.y() : 0.0;
+                        const double vz = has_raw ? raw.v_IinG.z() : 0.0;
+                        const double bax = has_raw ? raw.bias_a.x() : 0.0;
+                        const double bay = has_raw ? raw.bias_a.y() : 0.0;
+                        const double baz = has_raw ? raw.bias_a.z() : 0.0;
+                        const double bgx = has_raw ? raw.bias_g.x() : 0.0;
+                        const double bgy = has_raw ? raw.bias_g.y() : 0.0;
+                        const double bgz = has_raw ? raw.bias_g.z() : 0.0;
+                        std::fprintf(stderr,
+                                     "[VIO-DBG] init=%d h=%d v=(%.2f,%.2f,%.2f) ba=(%.3f,%.3f,%.3f) bg=(%.3f,%.3f,%.3f) calls=%lld feat_in=%lld chi2=%lld upd=%lld rows=%lld clean=%lld tri=%lld\n",
+                                     estimator.initialized() ? 1 : 0, static_cast<int>(report.state), vx, vy, vz, bax, bay, baz, bgx, bgy, bgz,
+                                     first ? calls : calls - p_calls, first ? feat : feat - p_feat, first ? chi2 : chi2 - p_chi2,
+                                     first ? upd : upd - p_upd, first ? rows : rows - p_rows, first ? clean : clean - p_clean,
+                                     first ? tri : tri - p_tri);
+                        p_calls = calls;
+                        p_feat = feat;
+                        p_chi2 = chi2;
+                        p_upd = upd;
+                        p_rows = rows;
+                        p_clean = clean;
+                        p_tri = tri;
+                    }
+                }
+                if (!can_publish || snapshot.rebuilds != estimator.rebuildCount()) snapshot.valid = false;
+                clock_valid.store(clock_ready);
+                publishable.store(can_publish && snapshot.valid);
+            };
+            if (camera_imu) {
+                VioFrame frame;
+                if (frames.pop(frame, 1)) {
+                    did_work = true;
+                    if (frame.host_ns < cutoff_ns) {
+                        ++st.frames_dropped;
+                    } else {
+                        if (frame.gray.empty() || frame.gray.type() != CV_8UC1 || frame.host_ns <= 0 || frame.host_ns > nowNs()) {
+                            throw std::runtime_error("Invalid camera frame or host timestamp");
+                        }
+                        if (frame.exposure_mid_us > 0) {
+                            camera_clock.addSample(frame.host_ns, static_cast<uint64_t>(frame.exposure_mid_us));
+                        }
+                        const bool clock_ready = camera_clock.valid();
+                        if (clock_ready) {
+                            // 相机内置 IMU 与曝光同源：先按序喂完本帧全部 IMU，保证 IMU 流零缺口。
+                            for (const auto& camera_sample : frame.imu) {
+                                const uint64_t device_us = camera_sample.device_us;
+                                if (device_us <= last_fed_us) continue;
+                                uint64_t unix_us = 0;
+                                if (!camera_clock.deviceToUnixUs(device_us, unix_us)) continue;
+                                ImuSample sample;
+                                sample.timestamp_us = unix_us;
+                                sample.gx = camera_sample.gx;
+                                sample.gy = camera_sample.gy;
+                                sample.gz = camera_sample.gz;
+                                sample.ax = camera_sample.ax;
+                                sample.ay = camera_sample.ay;
+                                sample.az = camera_sample.az;
+                                estimator.feedImu(sample);
+                                ++st.imu_popped;
+                                updateRate(device_us);
+                                last_fed_us = device_us;
+                                if (first_fed_us == 0) first_fed_us = device_us;
+                            }
+                        }
+                        frame.imu.clear();
+
+                        // 释放上一帧缓冲的图像：本帧 IMU 到达后已覆盖 exposure_mid_us + timeshift_cam_imu。
+                        if (camera_pending) {
+                            uint64_t prev_unix_us = 0;
+                            const uint64_t prev_dev_us = camera_pending->exposure_mid_us > 0 ? static_cast<uint64_t>(camera_pending->exposure_mid_us) : 0;
+                            if (!clock_ready || prev_dev_us == 0 || !camera_clock.deviceToUnixUs(prev_dev_us, prev_unix_us) ||
+                                (first_fed_us != 0 && static_cast<double>(prev_dev_us) + estimator.cameraTimeOffsetSec() * 1e6 < static_cast<double>(first_fed_us)) ||
+                                !imuCoversImage(last_fed_us, prev_dev_us, estimator.cameraTimeOffsetSec())) {
+                                ++st.frames_dropped;
+                            } else {
+                                publishImage(*camera_pending, prev_unix_us, clock_ready);
+                            }
+                            camera_pending.reset();
+                        }
+
+                        uint64_t image_unix_us = 0;
+                        const uint64_t cur_dev_us = frame.exposure_mid_us > 0 ? static_cast<uint64_t>(frame.exposure_mid_us) : 0;
+                        if (!clock_ready || cur_dev_us == 0 || !camera_clock.deviceToUnixUs(cur_dev_us, image_unix_us)) {
+                            ++st.frames_dropped;
+                        } else if (first_fed_us != 0 && static_cast<double>(cur_dev_us) + estimator.cameraTimeOffsetSec() * 1e6 < static_cast<double>(first_fed_us)) {
+                            ++st.frames_dropped;
+                        } else if (imuCoversImage(last_fed_us, cur_dev_us, estimator.cameraTimeOffsetSec())) {
+                            publishImage(frame, image_unix_us, clock_ready);
+                        } else {
+                            // timeshift_cam_imu > 0 时延迟 1 帧，等待下一帧 IMU 覆盖。
+                            camera_pending = std::move(frame);
+                        }
+                    }
+                }
+            } else {
             if (!pending) {
                 VioFrame frame;
                 if (frames.pop(frame, 1)) {
@@ -226,8 +384,10 @@ void VioRuntime::Impl::run() noexcept {
                 if (pending->gray.empty() || pending->gray.type() != CV_8UC1 || pending->host_ns <= 0 || pending->host_ns > nowNs()) {
                     throw std::runtime_error("Invalid camera frame or host timestamp");
                 }
+                const bool clock_ready = clock.valid();
                 uint64_t image_unix_us = 0;
-                if (!clock.valid() || (mapped_us == 0 && !clock.hostToFcuUs(pending->host_ns, mapped_us)) || !clock.fcuToUnixUs(mapped_us, image_unix_us)) {
+                const bool have_image_time = (mapped_us != 0 || clock.hostToFcuUs(pending->host_ns, mapped_us)) && clock.fcuToUnixUs(mapped_us, image_unix_us);
+                if (!clock_ready || !have_image_time) {
                     if (waited > 2000000000LL) {
                         pending.reset();
                         ++st.frames_dropped;
@@ -264,90 +424,15 @@ void VioRuntime::Impl::run() noexcept {
                                 ++st.depth_frames_rejected;
                         } else if (options.use_depth_init)
                             ++st.depth_frames_rejected;
-                        const int64_t image_host_ns = pending->host_ns;
-                        const auto feed_t0 = std::chrono::steady_clock::now();
-                        const bool fed = estimator.feedStereo(pending->gray, pending->gray_right, image_unix_us);
-                        const auto feed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - feed_t0).count();
-                        static const bool time_debug = std::getenv("PURE_VIO_TIME") != nullptr;
-                        if (time_debug) {
-                            std::fprintf(stderr, "[viotime] feed=%.1f ms depth=%d frames_fed=%llu dropped=%llu\n", feed_ms, pending->depth_mm.empty() ? 0 : 1, static_cast<unsigned long long>(st.frames_fed), static_cast<unsigned long long>(st.frames_dropped));
-                        }
+                        publishImage(*pending, image_unix_us, clock_ready);
                         pending.reset();
-                        if (fed)
-                            ++st.frames_fed;
-                        else
-                            ++st.frames_dropped;
-                        if (!estimator.ok()) throw std::runtime_error(estimator.error());
-                        // 【2026-12-06】2 s 一次的状态诊断：区分"视觉没更新"和"速度自己飞了"。
-                        // 只在真机/仿真排查时看，开销可忽略（2 s 一行）。
-                        {
-                            static int64_t dbg_last_ns = -1;
-                            static long long p_calls = 0, p_feat = 0, p_chi2 = 0, p_upd = 0, p_rows = 0, p_clean = 0, p_tri = 0;
-                            const int64_t now = nowNs();
-                            if (dbg_last_ns < 0 || now - dbg_last_ns > 2000000000LL) {
-                                const bool first = dbg_last_ns < 0;
-                                dbg_last_ns = now;
-                                long long calls = 0, feat = 0, chi2 = 0, upd = 0, rows = 0, clean = 0, tri = 0;
-                                estimator.msckfStats(calls, feat, chi2, upd, rows, clean, tri);
-                                VioEstimator::RawState raw;
-                                const bool has_raw = estimator.getLatestRawState(raw);
-                                const auto report = estimator.healthReport();
-                                const double vx = has_raw ? raw.v_IinG.x() : 0.0;
-                                const double vy = has_raw ? raw.v_IinG.y() : 0.0;
-                                const double vz = has_raw ? raw.v_IinG.z() : 0.0;
-                                const double bax = has_raw ? raw.bias_a.x() : 0.0;
-                                const double bay = has_raw ? raw.bias_a.y() : 0.0;
-                                const double baz = has_raw ? raw.bias_a.z() : 0.0;
-                                const double bgx = has_raw ? raw.bias_g.x() : 0.0;
-                                const double bgy = has_raw ? raw.bias_g.y() : 0.0;
-                                const double bgz = has_raw ? raw.bias_g.z() : 0.0;
-                                std::fprintf(stderr,
-                                             "[VIO-DBG] init=%d h=%d v=(%.2f,%.2f,%.2f) ba=(%.3f,%.3f,%.3f) bg=(%.3f,%.3f,%.3f) calls=%lld feat_in=%lld chi2=%lld upd=%lld rows=%lld clean=%lld tri=%lld\n",
-                                             estimator.initialized() ? 1 : 0, static_cast<int>(report.state), vx, vy, vz, bax, bay, baz, bgx, bgy, bgz,
-                                             first ? calls : calls - p_calls, first ? feat : feat - p_feat, first ? chi2 : chi2 - p_chi2,
-                                             first ? upd : upd - p_upd, first ? rows : rows - p_rows, first ? clean : clean - p_clean,
-                                             first ? tri : tri - p_tri);
-                                p_calls = calls;
-                                p_feat = feat;
-                                p_chi2 = chi2;
-                                p_upd = upd;
-                                p_rows = rows;
-                                p_clean = clean;
-                                p_tri = tri;
-                            }
-                        }
-                        if (clock.valid() && estimator.initialized()) recovering = false;
-                        VisionPose pose;
-                        const auto health = estimator.healthReport();
-                        const bool can_publish = !recovering && clock.valid() && estimator.publishable();
-                        std::lock_guard<std::mutex> lock(publication_mutex);
-                        snapshot.health = static_cast<int>(health.state);
-                        snapshot.features = health.features;
-                        if (fed && estimator.initialized() && estimator.getLatestPose(pose) && pose.timestamp_us != last_pose_us && imu.session() == session) {
-                            last_pose_us = pose.timestamp_us;
-                            snapshot.pose = pose;
-                            snapshot.rebuilds = estimator.rebuildCount();
-                            snapshot.session = session;
-                            snapshot.timebase_generation = generation.load();
-                            snapshot.sample_host_ns = image_host_ns;
-                            snapshot.produced_host_ns = nowNs();
-                            snapshot.valid = can_publish;
-                            const bool ok = health.state == VioHealthState::OK;
-                            snapshot.quality = ok ? policy.quality_ok : policy.quality_degraded;
-                            snapshot.pos_sigma_m = ok ? policy.pos_sigma_ok_m : policy.pos_sigma_degraded_m;
-                            snapshot.vel_sigma_mps = ok ? policy.vel_sigma_ok_mps : policy.vel_sigma_degraded_mps;
-                            ++st.poses;
-                            if (!can_publish) ++st.blocked;
-                        }
-                        if (!can_publish || snapshot.rebuilds != estimator.rebuildCount()) snapshot.valid = false;
-                        clock_valid.store(clock.valid());
-                        publishable.store(can_publish && snapshot.valid);
                     }
                 }
             }
+            }
             {
                 std::lock_guard<std::mutex> lock(publication_mutex);
-                const bool valid_clock = clock.valid();
+                const bool valid_clock = camera_imu ? camera_clock.valid() : clock.valid();
                 clock_valid.store(valid_clock);
                 if (!valid_clock || imu.session() != session || !estimator.publishable()) {
                     publishable.store(false);

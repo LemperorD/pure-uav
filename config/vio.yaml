@@ -1,13 +1,16 @@
-# main 的 VIO 运行参数；相机规格、标定与就绪超时来自 camera.yaml，IMU 请求来自 driver.yaml。
+# main 的 VIO 运行参数；相机规格、标定与就绪超时来自 camera.yaml（AR0234 UVC 双目 + 内置 IMU），串口来自 driver.yaml。
 vio:
-  # 双目自带尺度，关闭深度初始化：深度相机与左目不同心，深度反投影会带系统偏差。
+  # AR0234 双目靠视差自带尺度，无深度图：关闭深度初始化。
   use_depth_init: false
   init_vel_zero: true
   static_init: false
-  online_timeoffset: true
+  # AR0234 硬件同步，固定时移由标定链 timeshift_cam_imu (+5.58 ms) 给出。
+  online_timeoffset: false
+  # IMU 焊在 AR0234 相机板上，IMU 系 -> 机体系的安装旋转（度，ZYX 顺序）。
+  # 装机后按实际安装姿态更新；全 0 表示 IMU 与机体对齐。
+  imu_to_body_rpy: [0.0, 0.0, 0.0]
   input:
     shm_vio: /pure_uav_camera_vio
-    shm_vio_right: /pure_uav_camera_vio_right
   pose:
     max_age_ms: 150
     quality_ok: 90

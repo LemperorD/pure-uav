@@ -12,18 +12,6 @@ if(UNIX AND NOT APPLE)
   target_link_libraries(shm_read PRIVATE rt)
 endif()
 
-add_executable(test_camera test_driver/test_camera.cpp)
-target_include_directories(
-  test_camera PUBLIC ${CMAKE_SOURCE_DIR}/src/driver/orbbec/include
-)
-target_link_libraries(
-  test_camera
-  # ${CMAKE_SOURCE_DIR}/src/driver/orbbec/lib/libOrbbecSDK.so
-  OrbbecSDK
-)
-
-message(${CMAKE_CURRENT_SOURCE_DIR})
-
 add_executable(test_math test_common/test_math.cpp)
 # 2026-10-20：删掉了指向 ${CMAKE_CURRENT_SOURCE_DIR}/common_libs/include 的**死路径**
 # （src/test/ 下并没有 common_libs 目录）；include 目录由 pure_math_tools 的 PUBLIC include
@@ -109,7 +97,6 @@ target_link_libraries(test_vision_pose_wire communicate)
 set_target_properties(
   shm_write
   shm_read
-  test_camera
   test_guidance
   test_mavlink_units
   test_state_adapter
@@ -166,6 +153,18 @@ set_target_properties(
 )
 add_test(NAME camera_shm COMMAND test_camera_shm)
 set_tests_properties(camera_shm PROPERTIES TIMEOUT 15)
+
+if(TARGET uvc_camera)
+  add_executable(test_uvc_camera test_driver/test_uvc_camera.cpp)
+  target_link_libraries(
+    test_uvc_camera PRIVATE uvc_camera pure_camera_ipc ${OpenCV_LIBS}
+  )
+  set_target_properties(
+    test_uvc_camera PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${TEST_OUTPUT_DIR}
+  )
+  add_test(NAME uvc_camera COMMAND test_uvc_camera)
+  set_tests_properties(uvc_camera PROPERTIES TIMEOUT 15)
+endif()
 
 # 检测配置：字段解析、严格白名单、范围校验与模型路径解析（无硬件）。
 find_package(yaml-cpp REQUIRED)
